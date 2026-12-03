@@ -81,13 +81,13 @@
     }
   },
   "devDependencies": {
-    "@deepseek-ai/cordis": "4.0.2",
+    "@deepseek-ai/cordis": "4.0.4",
     "@deepseek-ai/dsh-client-locale": "0.1.6-alpha.2",
     "@deepseek-ai/dsh-client-ui-plugin-manager": "0.1.6-alpha.2",
     "@deepseek-ai/dsh-client-ui-renderer": "0.1.6-alpha.2",
     "@deepseek-ai/dsh-client-ui-slots": "0.1.6-alpha.2",
     "@deepseek-ai/dsh-host-webserver": "0.1.6-alpha.2",
-    "@openviking/dsh-memory-plugin": "0.5.44",
+    "@openviking/dsh-memory-plugin": "1.0.0",
     "@playwright/test": "1.63.0",
     "@types/node": "22.20.4",
     "@types/react": "18.3.31",

@@ -1,0 +1,74 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { mkdtemp, mkdir, realpath, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+const runner = fileURLToPath(new URL("../fixtures/openviking-flow-runner.mjs", import.meta.url));
+
+// No official or manager import in this process: both have import-time home
+// defaults. Every case gets a fresh process, cwd, credentials and state roots.
+const cases = [
+  ["lifecycle", "official flow restores disabled start/compact/end context, deduplicates profiles and retries failures"],
+  ["capture", "official flow snapshots queued captures and gates end commits independently of the active step"],
+  ["deferred", "official flow recovers deferred starts and already-existing agents without a fabricated start"],
+  ["official-first", "real official + manager apply work in official-first order through dispose/reapply"],
+  ["manager-first", "real official + manager apply work in manager-first order through dispose/reapply"],
+];
+
+for (const [scenario, title] of cases) {
+  test(title, { timeout: 45_000 }, async context => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "ovm-real-flow-")));
+    const cwd = join(root, "workspace");
+    await mkdir(cwd);
+    try {
+      const result = await new Promise((resolve, reject) => {
+        const child = spawn(process.execPath, [runner, scenario], {
+          cwd,
+          // Deliberately do not inherit OPENVIKING_*, DSH_*, proxy variables,
+          // NODE_OPTIONS, HOME, or credentials from the developer's shell.
+          env: {
+            PATH: process.env.PATH || "",
+            HOME: root,
+            USERPROFILE: root,
+            TMPDIR: root,
+            DSH_HOME: join(root, "dsh"),
+            OPENVIKING_HOME: join(root, "ov"),
+            OPENVIKING_CLI_CONFIG_FILE: join(root, "ov", "ovcli.conf"),
+            OPENVIKING_CONFIG_FILE: join(root, "ov", "ov.conf"),
+            OPENVIKING_HOOK_STATE_DIR: join(root, "hooks"),
+            OPENVIKING_PENDING_DIR: join(root, "pending"),
+            OPENVIKING_STATE_DIR: join(root, "state"),
+            OPENVIKING_DEBUG_LOG: join(root, "logs", "flow.log"),
+            OPENVIKING_INTEGRATION_ROOT: root,
+          },
+          stdio: ["ignore", "pipe", "pipe"],
+          timeout: 35_000,
+        });
+        let stdout = "";
+        let stderr = "";
+        child.stdout.setEncoding("utf8").on("data", chunk => { stdout += chunk; });
+        child.stderr.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
+        child.once("error", reject);
+        child.once("close", (code, signal) => resolve({ code, signal, stdout, stderr }));
+      });
+      assert.equal(result.code, 0, `${scenario}: signal=${result.signal}\n${result.stdout}\n${result.stderr}`);
+      const summary = JSON.parse(result.stdout.trim());
+      assert.equal(summary.scenario, scenario);
+      assert.equal(summary.officialVersion, "1.0.0");
+      assert.equal(summary.unknownRequests, 0);
+      assert.equal(summary.forbiddenRequests, 0);
+      assert.ok(summary.requests > 0, "a skip-only fake host is not integration evidence");
+      assert.ok(summary.profileReads > 0, "the real profile path must have made HTTP reads");
+      assert.ok(summary.assertions.length > 0);
+      context.diagnostic(`${scenario}: HTTP=${summary.requests}, profileReads=${summary.profileReads}, unknown=0, forbidden=0; ${summary.assertions.join(" | ")}`);
+    } finally {
+      // Only remove the exact disposable directory created above.
+      assert.equal(await realpath(root), root);
+      assert.ok(root.startsWith(join(await realpath(tmpdir()), "ovm-real-flow-")));
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+}

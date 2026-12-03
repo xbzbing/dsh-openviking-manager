@@ -62,8 +62,8 @@ function fibersOf(runtime: PluginRuntimeLike | undefined): RestartableFiber[] {
 async function officialModule(): Promise<unknown | undefined> {
   try {
     // Resolved through the entry URL rather than a bare specifier because the
-    // package's `exports` map only publishes "." — the same trick the runtime
-    // gate uses to reach ./runtime.mjs.
+    // package's exports map only publishes its entry and metadata; the gate
+    // separately reaches its version-checked runtime/host compatibility seam.
     const href = import.meta.resolve("@openviking/dsh-memory-plugin");
     return await import(href) as unknown;
   } catch {

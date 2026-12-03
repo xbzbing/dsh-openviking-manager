@@ -110,6 +110,8 @@ export const en: Record<TranslationKey, string> = {
   toggleStateOff: "OpenViking memory is off for this session",
   toggleAction: "Toggle OpenViking memory for this session",
   toggleFailed: "Unable to update the OpenViking toggle.",
+  toggleLoading: "Checking the OpenViking memory toggle for this session…",
+  toggleUnavailable: "The OpenViking memory toggle is unavailable for this session; it cannot confirm that memory is off. Return to this page to recheck after availability is restored.",
   inputPillTitle: "Composer pill",
   inputPillLabel: "OpenViking pill in the input box",
   inputPillShow: "Show",

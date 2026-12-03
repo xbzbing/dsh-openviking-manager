@@ -9,8 +9,9 @@ import {
 } from "./session-toggle.js";
 import { stripOpenVikingInjectedMessages } from "./ov-prestep.js";
 import { openVikingToolDenialReason } from "./ov-tool-guard.js";
-import { installOpenVikingRuntimeGate } from "./openviking-gate.js";
-import { restartOfficialOpenViking } from "./openviking-restart.js";
+import { installOpenVikingSessionGate } from "./openviking-gate.js";
+import { restartOfficialOpenViking, type RegistryLike } from "./openviking-restart.js";
+import { registerSessionGateStatus } from "./session-gate-status.js";
 import {
   RememberToolRestriction,
   type RememberToolAgent,
@@ -30,6 +31,7 @@ type AgentLike = {
   ctx?: { tools?: { restrict?(filter: { deny: readonly string[] }): () => void } };
 };
 type HostContext = {
+  registry?: RegistryLike;
   effect(setup: () => void | (() => void), label: string): void;
   on(
     event: "agent/pre-step",
@@ -126,6 +128,19 @@ function rememberAgentsOf(host: HostContext): RememberToolAgent[] {
  * against version drift or an already-queued official injection. */
 export function apply(ctx: Context): void {
   const host = ctx as unknown as HostContext;
+  host.effect(() => {
+    const gate = installOpenVikingSessionGate(host.registry, isSessionOpenVikingEnabled, isOpenVikingEnabledForActiveStep);
+    let warned = false;
+    const removeStatus = registerSessionGateStatus(() => {
+      const status = gate.status();
+      if (!status.available && status.reason !== "plugin-unavailable" && !warned) {
+        warned = true;
+        host.logger?.warn?.("openviking-manager: session toggle unavailable (%s)", status.reason);
+      }
+      return status;
+    });
+    return () => { removeStatus(); gate.dispose(); };
+  }, "openviking-manager: version-checked OpenViking session gate");
   // The tool guard is synchronous, so the MCP remember policy is loaded once
   // here and kept current by the preferences route after a save. A malformed or
   // missing file keeps the default: explicit writes stay blocked.
@@ -185,14 +200,6 @@ export function apply(ctx: Context): void {
     () => () => rememberRestriction.dispose(),
     "openviking-manager: lift remember tool restrictions",
   );
-
-  host.effect(() => {
-    const restore = installOpenVikingRuntimeGate(
-      isSessionOpenVikingEnabled,
-      isOpenVikingEnabledForActiveStep,
-    );
-    return () => restore?.();
-  }, "openviking-manager: OpenViking runtime gate");
 
   host.effect(() => {
     const dispose = host.on(

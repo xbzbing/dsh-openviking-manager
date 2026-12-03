@@ -7,9 +7,11 @@ export const DEFAULT_TOGGLE_API_PREFIX = "/plugins/dsh-openviking-manager/api";
 
 interface ToggleEnvelope {
   ok?: boolean;
-  value?: { sessionId: string; enabled: boolean };
-  error?: string;
+  value?: { sessionId?: unknown; enabled?: unknown; available?: unknown };
+  code?: string;
 }
+
+type ToggleResult = { kind: "available"; enabled: boolean } | { kind: "unavailable" } | { kind: "failed" };
 
 export interface OpenVikingToggleProps {
   sessionId: string;
@@ -21,86 +23,114 @@ export interface OpenVikingToggleProps {
 async function requestToggle(
   fetchFn: typeof fetch,
   url: string,
+  sessionId: string,
   init?: RequestInit,
-): Promise<boolean | undefined> {
+): Promise<ToggleResult> {
   const response = await fetchFn(url, init);
   const json = (await response.json()) as ToggleEnvelope;
-  if (!response.ok || !json.ok || typeof json.value?.enabled !== "boolean") return undefined;
-  return json.value.enabled;
+  // Older or malformed responses cannot establish that the gate works.
+  if (json.code === "session-gate-unavailable" || json.value?.available !== true) return { kind: "unavailable" };
+  if (!response.ok || json.ok !== true || json.value.sessionId !== sessionId || typeof json.value.enabled !== "boolean") return { kind: "failed" };
+  return { kind: "available", enabled: json.value.enabled };
 }
 
 export function OpenVikingToggle({ sessionId, t, apiPrefix = DEFAULT_TOGGLE_API_PREFIX, fetchFn = fetch }: OpenVikingToggleProps) {
-  const [enabled, setEnabled] = useState(true);
+  const [state, setState] = useState({ sessionId, enabled: true, available: false });
   const [busy, setBusy] = useState(true);
   const [failed, setFailed] = useState(false);
   const generation = useRef(0);
   const loadAbort = useRef<AbortController | undefined>(undefined);
+  const mutationGeneration = useRef<number | undefined>(undefined);
+  const available = state.sessionId === sessionId && state.available;
+  const pending = busy || state.sessionId !== sessionId;
 
   useEffect(() => {
-    const current = ++generation.current;
-    loadAbort.current?.abort();
-    const controller = new AbortController();
-    loadAbort.current = controller;
-    setEnabled(true);
-    setBusy(true);
-    setFailed(false);
-    void (async () => {
-      try {
-        const value = await requestToggle(fetchFn, `${apiPrefix}/session-toggle?sessionId=${encodeURIComponent(sessionId)}`, {
-          signal: controller.signal,
-        });
-        if (generation.current !== current) return;
-        if (value === undefined) setFailed(true);
-        else setEnabled(value);
-      } catch {
-        if (generation.current === current && !controller.signal.aborted) setFailed(true);
-      } finally {
-        if (generation.current === current) setBusy(false);
-      }
-    })();
+    mutationGeneration.current = undefined;
+    setState({ sessionId, enabled: true, available: false });
+    const load = () => {
+      // A focus change must not race a write already in flight.
+      if (mutationGeneration.current !== undefined) return;
+      const current = ++generation.current;
+      loadAbort.current?.abort();
+      const controller = new AbortController();
+      loadAbort.current = controller;
+      setState((previous) => ({ ...previous, available: false }));
+      setBusy(true);
+      setFailed(false);
+      void (async () => {
+        try {
+          const value = await requestToggle(fetchFn, `${apiPrefix}/session-toggle?sessionId=${encodeURIComponent(sessionId)}`, sessionId, {
+            signal: controller.signal,
+          });
+          if (generation.current !== current) return;
+          if (value.kind === "available") setState({ sessionId, enabled: value.enabled, available: true });
+        } catch {
+          // Leave the gate unavailable; raw server diagnostics are never UI copy.
+        } finally {
+          if (generation.current === current) setBusy(false);
+        }
+      })();
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") load();
+    };
+    load();
+    window.addEventListener("focus", load);
+    document.addEventListener("visibilitychange", onVisibility);
     return () => {
-      controller.abort();
+      ++generation.current;
+      loadAbort.current?.abort();
+      window.removeEventListener("focus", load);
+      document.removeEventListener("visibilitychange", onVisibility);
     };
   }, [apiPrefix, fetchFn, sessionId]);
 
   const toggle = async (): Promise<void> => {
-    if (busy) return;
-    const next = !enabled;
+    if (pending || !available) return;
+    const next = !state.enabled;
     const current = ++generation.current;
+    mutationGeneration.current = current;
     loadAbort.current?.abort();
+    const controller = new AbortController();
+    loadAbort.current = controller;
     setBusy(true);
-    setEnabled(next);
     try {
-      const value = await requestToggle(fetchFn, `${apiPrefix}/session-toggle`, {
+      const value = await requestToggle(fetchFn, `${apiPrefix}/session-toggle`, sessionId, {
         method: "PUT",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ sessionId, enabled: next }),
+        signal: controller.signal,
       });
       if (generation.current !== current) return;
-      if (value === undefined) throw new Error("toggle rejected");
-      setEnabled(value);
+      if (value.kind === "unavailable") {
+        setState((previous) => ({ ...previous, available: false }));
+        return;
+      }
+      if (value.kind === "failed") throw new Error("toggle rejected");
+      setState({ sessionId, enabled: value.enabled, available: true });
       setFailed(false);
     } catch {
-      if (generation.current === current) {
-        setEnabled(!next);
-        setFailed(true);
-      }
+      if (generation.current === current) setFailed(true);
     } finally {
+      if (mutationGeneration.current === current) mutationGeneration.current = undefined;
       if (generation.current === current) setBusy(false);
     }
   };
 
-  const stateHint = failed ? t("toggleFailed") : enabled ? t("toggleStateOn") : t("toggleStateOff");
+  const stateHint = !available
+    ? t(pending ? "toggleLoading" : "toggleUnavailable")
+    : failed ? t("toggleFailed") : state.enabled ? t("toggleStateOn") : t("toggleStateOff");
 
   return (
     <button
       type="button"
-      className={`ovm-ovToggle${enabled ? "" : " ovm-ovToggleOff"}`}
-      aria-pressed={enabled}
-      aria-busy={busy}
+      className={`ovm-ovToggle${available && !state.enabled ? " ovm-ovToggleOff" : ""}`}
+      aria-pressed={available ? state.enabled : undefined}
+      aria-busy={pending}
       aria-label={t("toggleAction")}
       data-ovm-tip={stateHint}
-      disabled={busy}
+      title={stateHint}
+      disabled={pending || !available}
       onClick={() => void toggle()}
     >
       <span className="ovm-ovToggleDot" aria-hidden="true" />

@@ -1,0 +1,91 @@
+import { randomUUID } from "node:crypto";
+import type { GateSessionEnabled } from "./openviking-gate.js";
+
+/** The narrow, version-checked 1.0.0 seam. It is NOT a public OpenViking API. */
+export interface FlowRead extends Record<string, unknown> {
+  skip?: string;
+  defer?: boolean;
+  compaction?: unknown;
+}
+
+export interface FlowHost {
+  read(event: string, payload: Record<string, unknown>, extra?: unknown): FlowRead;
+}
+
+export interface FlowGate {
+  isInstalled(): boolean;
+  dispose(): void;
+}
+
+const STEP_EVENTS = new Set(["agent/pre-step", "session/event", "compaction/start"]);
+const LIVE_EVENTS = new Set(["agent/created", "session/dispose"]);
+
+interface SharedGate {
+  original: FlowHost["read"];
+  wrapper: FlowHost["read"];
+  live: GateSessionEnabled;
+  step: GateSessionEnabled;
+  owners: number;
+}
+
+const installed = new WeakMap<FlowHost, SharedGate>();
+
+/** Snapshot policy before the flow takes a lock or queues a request. A refresh
+ * token is only an input to the official flow: it owns profile construction,
+ * hook-state persistence and failed-profile retries. We never acknowledge an
+ * injection from read(), because its network work has not happened yet. */
+export function wrapOpenVikingFlow(
+  host: FlowHost,
+  isEnabled: GateSessionEnabled,
+  isEnabledForStep: GateSessionEnabled = isEnabled,
+): FlowGate {
+  let shared = installed.get(host);
+  if (shared && (host.read !== shared.wrapper || shared.live !== isEnabled || shared.step !== isEnabledForStep)) {
+    throw new Error("OpenViking flow gate already has a different owner or read adapter");
+  }
+  if (!shared) {
+    const original = host.read;
+    // null means a normal start was observed; a string is an outstanding
+    // refresh revision. UUIDs cannot collide with persisted earlier revisions.
+    const contexts = new Map<string, string | null>();
+    const wrapper: FlowHost["read"] = function (this: FlowHost, event, payload, extra) {
+      const read = original.call(this, event, payload, extra);
+      const id = typeof payload.session_id === "string" ? payload.session_id : undefined;
+      if (!id || (!STEP_EVENTS.has(event) && !LIVE_EVENTS.has(event))) return read;
+      const enabled = LIVE_EVENTS.has(event) ? isEnabled(id) : isEnabledForStep(id);
+
+      if (event === "agent/created") {
+        if (!enabled || read.defer) contexts.set(id, randomUUID());
+        else if (!contexts.has(id)) contexts.set(id, null);
+      } else if (event === "session/dispose") {
+        // Release ended-session state. Official restart disposes its open
+        // sessions too; their next prompt then takes the lazy refresh path.
+        contexts.delete(id);
+      } else if (event === "compaction/start" && !enabled) {
+        contexts.set(id, randomUUID());
+      }
+      if (!enabled) return { ...read, skip: read.skip || "openviking-manager-disabled" };
+      if (event !== "agent/pre-step") return read;
+      if (!contexts.has(id)) contexts.set(id, randomUUID());
+      const refresh = contexts.get(id);
+      return refresh ? { ...read, compaction: refresh } : read;
+    };
+    host.read = wrapper;
+    shared = { original, wrapper, live: isEnabled, step: isEnabledForStep, owners: 0 };
+    installed.set(host, shared);
+  }
+  shared.owners += 1;
+  const owned = shared;
+  let disposed = false;
+  return {
+    isInstalled: () => !disposed && host.read === owned.wrapper,
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      if (--owned.owners !== 0) return;
+      // Do not overwrite a later extension's replacement.
+      if (host.read === owned.wrapper) host.read = owned.original;
+      installed.delete(host);
+    },
+  };
+}

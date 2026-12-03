@@ -38,7 +38,7 @@ dsh plugin --profile web add https://github.com/xbzbing/dsh-openviking-manager/r
 - 本机发现：读取 `~/.openviking/ov.conf` 的非敏感状态，例如认证模式、是否存在 root key；`ovcli.conf` 始终优先；
 - 临时使用 `root_api_key` 调用官方 Admin API：列账号、列用户、创建账号/用户、重新生成用户 Key；
 - 根据当前 endpoint 推导 Studio 地址（`<endpoint>/studio`），允许用户手工改为反向代理地址；
-- 会话级 OpenViking 开关：对话输入框左侧的「OpenViking」胶囊（会话默认开启）。胶囊本身默认隐藏，可在配置页「输入框胶囊」卡片中选择显示；隐藏胶囊不会关闭记忆。关闭某个会话后，本插件会拦截官方插件在该会话的上下文注入、记忆写入/提交，并拒绝其 `mcp__openviking__*` 工具调用，使该会话不再读写 OpenViking；
+- 会话级 OpenViking 开关：对话输入框左侧的「OpenViking」胶囊（会话默认开启）。胶囊本身默认隐藏，可在配置页「输入框胶囊」卡片中选择显示；隐藏胶囊不会关闭记忆。关闭会阻止后续禁用 step 的新上下文注入、记忆写入/客户端提交及 `mcp__openviking__*` 工具调用；不撤销已获准任务、离线队列或服务端自动提交。适配不可用时按钮明确禁用，不显示虚假的“已关闭”；
 - MCP `remember` 开关（**默认禁止**）：配置页「MCP remember」卡片默认禁止 agent 显式调用 `mcp__openviking__remember`，避免它把内容写进用户级空间、与其他项目混在一起。禁止后该工具会从每个会话的工具列表中移除（不只是拒绝调用），自动捕获照常按会话的项目 peer 写入；可在配置页改回允许，设置对所有会话生效，保存在本插件自己的 `preferences.json`；
 - 项目记忆隔离（**默认开启**）：写入 `plugin.dsh.recallPeerScope`，首次打开配置页且没有任何层定义该值时自动写入 `actor` 并重载。`actor` 只召回本项目 peer 的记忆；peer 由官方插件按每个会话所在 workspace 的 git 身份（远端优先、无远端用仓库根）推导，于是**同一项目跨 agent、跨机器、跨 clone/worktree 共享一份记忆，不同项目即使同机同 agent 也互相隔离**。关闭开关写 `plugin.dsh.recallPeerScope: "all"`，回到官方默认的「本项目优先、跨项目降权」；写的是 DSH 作用域，不会改动本机其他 harness 的共享 `plugin` 段；
 - 项目隔离规则：在「Memory isolation rule」卡片选择哪些目录算同一个项目。默认「仓库优先，其次目录」——同一仓库的克隆共享记忆，仓库外的普通目录各自独立；也可一键切回官方 `git` 预设。仓库自己声明了 `peer.source` 时卡片只读，并标明来自工作区层。
@@ -65,7 +65,7 @@ dsh plugin --profile web add https://github.com/xbzbing/dsh-openviking-manager/r
 - 所有管理路由只接受本服务实际响应的 Host（回环地址加绑定源），浏览器带 Origin 时要求其与 Host 一致，响应使用 `no-store`，且不在日志中记录请求头。反向代理部署可通过 `DSH_OPENVIKING_MANAGER_ALLOWED_HOSTS` 追加公网主机名。更改端点源会清除已存储的用户 Key，避免把它转发给新服务器。
 - 会话开关状态仅保存在插件进程内存中，重启 DSH 后所有会话恢复默认开启。
 - 「输入框胶囊」的显示设置和「MCP remember」开关属于本插件自身的界面偏好，保存在 `$DSH_HOME/plugin-data/dsh-openviking-manager/preferences.json`（默认 `~/.dsh`），不写入 `ovcli.conf`；remember 开关保存后立即从当前会话的工具列表中摘除（新会话在创建时应用），重启后从该文件恢复。
-- 关闭只对之后的 agent step 生效：历史消息里已注入的 OpenViking 上下文在被压缩前仍留在该会话中；关闭期间官方插件此前排队的待提交写入仍可能由其全局恢复逻辑补发。本插件不启动、停止或修改 OpenViking 服务端，也不替换官方记忆插件。
+- 关闭只对之后的 agent step 生效：历史消息里已注入的 OpenViking 上下文仍留在该会话中；不撤销已获准任务、共享离线队列或服务端自动提交，所以之前的写入仍可能由其他开启会话的恢复流程补发。debug 开启时官方还可能记录 skip 日志。本插件不启动、停止或修改 OpenViking 服务端，也不替换官方记忆插件。
 - 隔离开关只写官方声明的 `plugin.dsh.recallPeerScope` 键（`actor` / `all` 都显式写入，避免删键回落到共享段的值），只作用于 DSH，不改动共享 `plugin` 段里其他 harness 的设置，`ovcli.conf` 中的其余键（含凭据）一律保留。保存后的自动重载只经宿主 Cordis 公开机制重载官方插件使其重读配置，不修改官方代码；副作用是对打开的会话做一次提交归档并短暂重建 MCP 工具（卡片文案已提示）。`OPENVIKING_RECALL_PEER_SCOPE` 与工作区层优先级更高，页面会显示覆盖来源。
 - 工作区配置（`.openviking/config.json`、`config.local.json`、`~/.openviking/workspaces/<slot>.json`）**只读不写**：本插件把它们当作高于 `ovcli.conf` 的声明展示，并标出会破坏隔离的项；编辑工作区配置仍是用户/仓库自己的事。生效值由官方解析器（`shared/plugin-config.mjs`）算出，不自行重写合并规则。
 - 召回调优只写官方声明的 `scoreThreshold`、`recallLimit`、`recallQueryExpansion`、`recallExcludeUris`、`recallEventsDecayProtection`、`timeoutMs`、`recallContextTimeoutMs` 七个键到 `plugin.dsh`，键名取自官方 config-schema；`recallEventsDecayProtection` 另外按服务端时长语法与官方 loader 的 `off` 哨兵校验，越界或格式错误的请求被拒绝且不落盘。产品默认（`scoreThreshold` 0.5、`recallQueryExpansion` off、`timeoutMs` 15000）只在首次打开配置页时写入一个官方键，不修改官方默认；文件、工作区层或环境变量的取值仍然优先。`OPENVIKING_SCORE_THRESHOLD`、`OPENVIKING_RECALL_LIMIT`、`OPENVIKING_RECALL_QUERY_EXPANSION`、`OPENVIKING_RECALL_EXCLUDE_URIS`、`OPENVIKING_RECALL_EVENTS_DECAY_PROTECTION`、`OPENVIKING_TIMEOUT_MS`、`OPENVIKING_RECALL_CONTEXT_TIMEOUT_MS` 优先级更高，被覆盖的字段只读并显示警告。
@@ -76,7 +76,15 @@ dsh plugin --profile web add https://github.com/xbzbing/dsh-openviking-manager/r
 - Node.js `>= 22`
 - DSH `>= 0.1.6-alpha.2 < 0.3.0-0`
 - 一个可访问的 OpenViking 服务
-- 官方 `@openviking/dsh-memory-plugin` `>= 0.5.29`（不设上限；本仓库已完整测试至 `0.5.44`，并对 `0.5.20` / `0.5.29` / `0.5.34` / `0.5.44` 逐项核对了本插件所依赖的 runtime 接口、工作区层与配置面）
+- 官方 `@openviking/dsh-memory-plugin`：测试基线为 `1.0.0`，另有真实 `0.5.44` 隔离兼容用例。会话开关的适配范围为 `0.5.29–0.5.44` 的完整 runtime 接口或已核对源码指纹的 `1.0.0`；未知版本/接口不宣称兼容。官方 `1.0.0` 本身要求 DSH `>= 0.1.7-rc.2 < 1.0.0-0`。
+
+## 官方插件 1.0.0 的会话开关适配
+
+- `1.0.0` 删除了旧 `runtime.mjs`，改为共享 flow。会话门使用已核对的 `host.read`/`read.skip` **内部兼容接口**，不是官方公开 API；旧版仍走 runtime 门。版本、消费方指纹、Cordis 模块 callback 身份或包装健康不符时，输入框胶囊显示“会话开关不可用”、拒绝修改，避免假“已关闭”。焦点回到页面时重新核对状态。
+- 启动/结束按实时会话开关判断；prompt、捕获与压缩使用当前 step 快照，无活动 step 时回落到实时值。中途开关不改变已经获准的 step；启动恢复也不能绕过禁用。
+- 跳过启动或关闭期间的压缩后，下一次获准的用户输入通过官方既有 `read.compaction` 标记触发 profile 恢复；实际读取、注入、持久化和失败重试仍由官方负责。manager 不写 hook-state、不伪造压缩事件、不自行实现召回。普通后续输入不会重复读取 profile。
+- 官方重载后存量 agent 的下一次 prompt 也会刷新上下文，但本次不修复官方 `1.0.0` 重载后未重新注册存量 agent end 回调的独立限制，不把重载当作自动重新启动所有 agent。
+- 自动化覆盖真实官方 flow/entry 与临时 HTTP、HOME、状态目录；完整门禁仍是 `npm run check`。旧版夹具从固定 `0.5.44` npm tarball 读取并验证 SHA-512，不执行安装脚本，也不访问用户服务。测试基线需要 Cordis `4.0.4` 以满足官方最低 DSH peer；没有真实 profile/桌面验收，不以隔离测试冒充运行中已升级。
 
 ## 服务端兼容性
 
@@ -147,7 +155,9 @@ src/
   ui-preferences.ts     本插件偏好（输入框胶囊、MCP remember 开关）的读写
   ov-prestep.ts         识别并剥离官方插件注入的 pre-step 消息
   ov-tool-guard.ts      关闭会话对 mcp__openviking__* 工具的拒绝
-  openviking-gate.ts    对官方 OpenVikingRuntime 的按会话短路包装
+  openviking-gate.ts    有界官方适配、模块身份和包装健康检查
+  openviking-flow-gate.ts  1.0.0 flow 会话门与上下文恢复标记
+  session-gate-status.ts  会话门能力状态（不可用时禁止虚假关闭）
   client/               DSH Web 页面、输入框开关按钮、样式和 i18n
 ```
 

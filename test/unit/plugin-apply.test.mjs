@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { apply } from "../../lib/index.js";
-import { openVikingRuntimePrototype } from "../../lib/openviking-gate.js";
+import { resolvedOpenVikingAdapter } from "../../lib/openviking-gate.js";
 import { setOpenVikingEnabled } from "../../lib/session-toggle.js";
 
 // apply() reads the plugin's own preferences synchronously for the tool guard;
@@ -42,16 +42,9 @@ function createHost() {
   return { host, handlers, guard: () => guard, dispose: () => cleanups.reverse().forEach((cleanup) => cleanup()) };
 }
 
-test("official OpenViking runtime is resolvable for the integration fixture", (t) => {
-  // The official runtime (0.5.29+) imports host packages such as
-  // @deepseek-ai/dsh-llm, which a bare checkout does not carry. When they are
-  // absent the gate degrades to the pre-step strip from the boolean, which the
-  // tests below still cover — so skip rather than fail on the environment.
-  if (openVikingRuntimePrototype === undefined) {
-    t.skip("host packages for the official runtime are not installed here");
-    return;
-  }
-  assert.ok(openVikingRuntimePrototype);
+test("the installed official 1.0.0 adapter is resolvable; missing peers must fail", () => {
+  assert.equal(resolvedOpenVikingAdapter.kind, "flow");
+  assert.equal(typeof resolvedOpenVikingAdapter.host.read, "function");
 });
 
 test("apply gates real Agent.id for pre-step injection and monotonic MCP guard", async () => {
