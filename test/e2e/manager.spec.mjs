@@ -7,6 +7,15 @@ import { test, expect } from "@playwright/test";
 
 const root = fileURLToPath(new URL("../..", import.meta.url));
 
+/** The pill's accessible reason: aria-describedby resolves to a visually
+ * hidden copy of the same hint the styled bubble shows. */
+async function describedReason(toggle) {
+  return toggle.evaluate((element) => {
+    const id = element.getAttribute("aria-describedby");
+    return id ? document.getElementById(id)?.textContent ?? "" : "";
+  });
+}
+
 async function startManagerFixture({
   openVikingUrl = "http://127.0.0.1:8008",
   sessionToggleGetDelayMs = 0,
@@ -143,10 +152,10 @@ test("keeps the toggle unavailable while its initial state read is pending", asy
   try {
     await page.goto(fixture.url);
     const toggle = page.getByRole("button", { name: "Toggle OpenViking memory for this session" });
-    await expect(toggle).toBeDisabled();
+    await expect(toggle).toHaveAttribute("aria-disabled", "true");
     await expect(toggle).not.toHaveAttribute("aria-pressed");
     await expect(toggle).not.toHaveClass(/ovm-ovToggleOff/);
-    await expect(toggle).toBeEnabled();
+    await expect(toggle).toHaveAttribute("aria-disabled", "false");
     await expect(toggle).toHaveAttribute("aria-pressed", "true");
 
     await toggle.click();
@@ -176,24 +185,30 @@ test("disables an unavailable session gate without claiming the stored off state
     await page.goto(fixture.url);
     const toggle = page.getByRole("button", { name: "Toggle OpenViking memory for this session" });
     await expect(toggle).toHaveAttribute("aria-busy", "false");
-    await expect(toggle).toBeDisabled();
+    await expect(toggle).toHaveAttribute("aria-disabled", "true");
     await expect(toggle).not.toHaveAttribute("aria-pressed");
     await expect(toggle).not.toHaveClass(/ovm-ovToggleOff/);
-    await expect(toggle).toHaveAttribute("title", /unavailable/);
+    expect(await describedReason(toggle)).toMatch(/unavailable/);
     await expect(toggle).toHaveAttribute("data-ovm-tip", /cannot confirm/);
+    await expect(toggle).not.toHaveAttribute("title");
     const state = await page.request.get(`${fixture.url}/plugins/dsh-openviking-manager/api/session-toggle?sessionId=standalone-session`);
     expect(await state.json()).toMatchObject({ ok: true, value: { enabled: false, available: false, reason: "unsupported-version" } });
     await page.setViewportSize({ width: 320, height: 820 });
     await expect(toggle).toBeVisible();
-    await expect(toggle).toHaveAttribute("title", /unavailable/);
+    expect(await describedReason(toggle)).toMatch(/unavailable/);
     await expect(toggle.locator(".ovm-ovToggleDot")).toBeVisible();
-    // A disabled pill cannot submit a write, including keyboard activation.
+    // An unavailable pill stays focusable so keyboard users reach the reason,
+    // but activation still cannot submit a write.
     let writes = 0;
     page.on("request", (request) => {
       if (request.url().includes("/session-toggle") && request.method() === "PUT") writes++;
     });
-    await page.keyboard.press("Tab");
-    expect(await toggle.evaluate((element) => element === document.activeElement)).toBe(false);
+    await toggle.focus();
+    expect(await toggle.evaluate((element) => element === document.activeElement)).toBe(true);
+    await expect(toggle).toHaveAttribute("aria-disabled", "true");
+    await page.keyboard.press("Enter");
+    await page.keyboard.press("Space");
+    await page.waitForTimeout(100);
     expect(writes).toBe(0);
   } finally {
     await fixture.close();
@@ -220,7 +235,7 @@ test("keeps the last confirmed state while a PUT is pending and never shows off 
     });
     await page.goto(fixture.url);
     const toggle = page.getByRole("button", { name: "Toggle OpenViking memory for this session" });
-    await expect(toggle).toBeEnabled();
+    await expect(toggle).toHaveAttribute("aria-disabled", "false");
     await expect(toggle).toHaveAttribute("aria-pressed", "true");
     available = false;
     const rejected = page.waitForResponse((response) => response.url().endsWith("/session-toggle") && response.request().method() === "PUT");
@@ -239,13 +254,42 @@ test("keeps the last confirmed state while a PUT is pending and never shows off 
     expect(response.status()).toBe(409);
     expect(await response.json()).toMatchObject({ ok: false, code: "session-gate-unavailable", value: { enabled: true, available: false } });
     await expect(toggle).toHaveAttribute("aria-busy", "false");
-    await expect(toggle).toBeDisabled();
+    await expect(toggle).toHaveAttribute("aria-disabled", "true");
     await expect(toggle).not.toHaveAttribute("aria-pressed");
     await expect(toggle).not.toHaveClass(/ovm-ovToggleOff/);
-    await expect(toggle).toHaveAttribute("title", /unavailable/);
+    expect(await describedReason(toggle)).toMatch(/unavailable/);
     expect(readsDuringPut).toBe(0);
   } finally {
     releasePut();
+    await fixture.close();
+  }
+});
+
+test("a transport failure during a write stays retryable instead of becoming unavailable", async ({ page }) => {
+  const fixture = await startManagerFixture({ showInputToggle: true });
+  try {
+    await page.goto(fixture.url);
+    const toggle = page.getByRole("button", { name: "Toggle OpenViking memory for this session" });
+    await expect(toggle).toHaveAttribute("aria-disabled", "false");
+    await expect(toggle).toHaveAttribute("aria-pressed", "true");
+    await page.route("**/session-toggle", (route) => route.request().method() === "PUT"
+      ? route.fulfill({ status: 500, contentType: "text/html", body: "<html>upstream boom</html>" })
+      : route.continue());
+    await toggle.click();
+    await expect(toggle).toHaveAttribute("aria-busy", "false");
+    // A transient 500 must not disable the pill or claim the gate is gone.
+    await expect(toggle).toHaveAttribute("aria-disabled", "false");
+    await expect(toggle).toHaveAttribute("aria-pressed", "true");
+    await expect(toggle).toHaveAttribute("data-ovm-tip", /Unable to update/);
+    expect(await describedReason(toggle)).toMatch(/Unable to update/);
+    await expect(page.locator("body")).not.toContainText("upstream boom");
+    // The same pill retries and confirms the real state again.
+    await page.unroute("**/session-toggle");
+    await toggle.click();
+    await expect(toggle).toHaveAttribute("aria-busy", "false");
+    await expect(toggle).toHaveAttribute("aria-pressed", "false");
+    await expect(toggle).toHaveAttribute("data-ovm-tip", /is off/);
+  } finally {
     await fixture.close();
   }
 });
@@ -260,11 +304,12 @@ for (const [label, available] of [["missing", undefined], ["string", "true"], ["
       await page.goto(fixture.url);
       const toggle = page.getByRole("button", { name: "Toggle OpenViking memory for this session" });
       await expect(toggle).toHaveAttribute("aria-busy", "false");
-      await expect(toggle).toBeDisabled();
+      await expect(toggle).toHaveAttribute("aria-disabled", "true");
       await expect(toggle).not.toHaveAttribute("aria-pressed");
       await expect(toggle).not.toHaveClass(/ovm-ovToggleOff/);
-      await expect(toggle).toHaveAttribute("title", /unavailable/);
+      expect(await describedReason(toggle)).toMatch(/unavailable/);
       await expect(toggle).not.toHaveAttribute("data-ovm-tip", /private diagnostic|keep-this-secret/);
+      expect(await describedReason(toggle)).not.toMatch(/private diagnostic|keep-this-secret/);
       await expect(page.locator("body")).not.toContainText("private diagnostic");
     } finally {
       await fixture.close();
@@ -284,9 +329,9 @@ test("explains an unavailable gate in Chinese without claiming memory is off", a
     await page.goto(fixture.url);
     const toggle = page.getByRole("button", { name: "切换本会话的 OpenViking 记忆开关" });
     await expect(toggle).toHaveAttribute("aria-busy", "false");
-    await expect(toggle).toBeDisabled();
+    await expect(toggle).toHaveAttribute("aria-disabled", "true");
     await expect(toggle).not.toHaveAttribute("aria-pressed");
-    await expect(toggle).toHaveAttribute("title", /开关不可用，无法确认记忆已关闭/);
+    expect(await describedReason(toggle)).toMatch(/开关不可用，无法确认记忆已关闭/);
     await expect(toggle).toHaveAttribute("data-ovm-tip", /开关不可用/);
   } finally {
     await fixture.close();
@@ -305,7 +350,7 @@ test("rechecks availability on window focus and visibility, then confirms the cu
     await page.goto(fixture.url);
     const toggle = page.getByRole("button", { name: "Toggle OpenViking memory for this session" });
     await expect(toggle).toHaveAttribute("aria-busy", "false");
-    await expect(toggle).toBeDisabled();
+    await expect(toggle).toHaveAttribute("aria-disabled", "true");
     available = true;
     await page.request.put(`${fixture.url}/plugins/dsh-openviking-manager/api/session-toggle`, {
       data: { sessionId: "standalone-session", enabled: true },
@@ -316,7 +361,7 @@ test("rechecks availability on window focus and visibility, then confirms the cu
     const focusRead = page.waitForRequest((request) => request.method() === "GET" && request.url().includes("session-toggle?sessionId=standalone-session"));
     await page.evaluate(() => window.dispatchEvent(new Event("focus")));
     await focusRead;
-    await expect(toggle).toBeEnabled();
+    await expect(toggle).toHaveAttribute("aria-disabled", "false");
     await expect(toggle).toHaveAttribute("aria-pressed", "true");
     // Recovered pills remain keyboard-operable.
     await toggle.focus();
@@ -327,7 +372,7 @@ test("rechecks availability on window focus and visibility, then confirms the cu
     await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
     await visibilityRead;
     await expect(toggle).toHaveAttribute("aria-busy", "false");
-    await expect(toggle).toBeDisabled();
+    await expect(toggle).toHaveAttribute("aria-disabled", "true");
     await expect(toggle).not.toHaveAttribute("aria-pressed");
     await expect(toggle).not.toHaveClass(/ovm-ovToggleOff/);
   } finally {

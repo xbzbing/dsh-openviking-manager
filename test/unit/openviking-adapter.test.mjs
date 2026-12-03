@@ -23,6 +23,12 @@ test("1.0.0 with a modified seam is rejected before importing that seam", async 
   const official = new URL("../../node_modules/@openviking/dsh-memory-plugin/", import.meta.url);
   await writeFile(join(pkg.directory, "index.mjs"), await readFile(new URL("index.mjs", official)));
   await writeFile(join(pkg.directory, "host.mjs"), 'throw new Error("this unverified module must never execute");');
+  assert.deepEqual(await resolveOpenVikingAdapter(pkg.entry), { kind: "unavailable", reason: "fingerprint-mismatch" });
+});
+
+test("an unreadable official copy is a damaged install, not a new artifact", async (t) => {
+  const pkg = await tempPackage(t, "1.0.0");
+  // package.json resolves but none of the fingerprinted files exist.
   assert.deepEqual(await resolveOpenVikingAdapter(pkg.entry), { kind: "unavailable", reason: "adapter-unavailable" });
 });
 

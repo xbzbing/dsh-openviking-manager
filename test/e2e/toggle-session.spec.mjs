@@ -31,6 +31,15 @@ function latch() {
   return { promise, resolve };
 }
 
+/** Resolves the pill's aria-describedby target: a visually hidden copy of the
+ * hint, so the reason is reachable without the native title tooltip. */
+async function describedReason(toggle) {
+  return toggle.evaluate((element) => {
+    const id = element.getAttribute("aria-describedby");
+    return id ? document.getElementById(id)?.textContent ?? "" : "";
+  });
+}
+
 async function fixture({ holdGet = false, holdPut = false, wrongSession = false, secondEnabled = true } = {}) {
   const getArrived = latch(), putArrived = latch(), releaseGet = latch(), releasePut = latch();
   const getFinished = latch(), putFinished = latch();
@@ -74,10 +83,11 @@ test("a delayed GET from the previous session cannot overwrite the current sessi
     await page.goto(f.url); await f.getArrived.promise;
     await page.getByRole("button", { name: "Switch session" }).click();
     const toggle = page.getByRole("button", { name: "Toggle OpenViking memory for this session" });
-    await expect(toggle).toBeEnabled(); await expect(toggle).toHaveAttribute("aria-pressed", "false");
+    await expect(toggle).toHaveAttribute("aria-disabled", "false"); await expect(toggle).toHaveAttribute("aria-pressed", "false");
     f.releaseGet.resolve(); await f.getFinished.promise;
     await expect(toggle).toHaveAttribute("aria-pressed", "false");
-    await expect(toggle).toHaveAttribute("title", /is off/);
+    await expect(toggle).toHaveAttribute("data-ovm-tip", /is off/);
+    await expect(toggle).not.toHaveAttribute("title");
   } finally { await f.close(); }
 });
 
@@ -86,9 +96,9 @@ test("a previous session's delayed PUT never changes the new session's UI or pol
   try {
     await page.goto(f.url);
     const toggle = page.getByRole("button", { name: "Toggle OpenViking memory for this session" });
-    await expect(toggle).toBeEnabled(); await toggle.click(); await f.putArrived.promise;
+    await expect(toggle).toHaveAttribute("aria-disabled", "false"); await toggle.click(); await f.putArrived.promise;
     await page.getByRole("button", { name: "Switch session" }).click();
-    await expect(toggle).toBeEnabled(); await expect(toggle).toHaveAttribute("aria-pressed", "true");
+    await expect(toggle).toHaveAttribute("aria-disabled", "false"); await expect(toggle).toHaveAttribute("aria-pressed", "true");
     f.releasePut.resolve(); await f.putFinished.promise;
     await expect(toggle).toHaveAttribute("aria-pressed", "true");
     expect(f.states.get("B")).toBe(true); expect(f.writes).toEqual([{ sessionId: "A", enabled: false }]);
@@ -100,8 +110,9 @@ test("a response for a different session cannot establish toggle availability", 
   try {
     await page.goto(f.url);
     const toggle = page.getByRole("button", { name: "Toggle OpenViking memory for this session" });
-    await expect(toggle).toBeDisabled(); await expect(toggle).not.toHaveAttribute("aria-pressed");
-    await expect(toggle).toHaveAttribute("title", /unavailable/);
+    await expect(toggle).toHaveAttribute("aria-disabled", "true"); await expect(toggle).not.toHaveAttribute("aria-pressed");
+    expect(await describedReason(toggle)).toMatch(/unavailable/);
+    await expect(toggle).not.toHaveAttribute("title");
     expect(f.writes).toEqual([]);
   } finally { await f.close(); }
 });

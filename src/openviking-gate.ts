@@ -40,6 +40,18 @@ const FLOW_CONTRACT = {
 
 const RUNTIME_METHODS = ["initialize", "profileMessage", "recallMessage", "capture", "maybeCommit", "flush", "dispose"];
 
+let warnedUnavailable: string | undefined;
+/** One-shot, version-only diagnostic so an upgrade failure distinguishes "the
+ * official package changed" from "the installed copy is damaged". Never logs
+ * paths, import errors or other free-form data. */
+function warnUnavailable(reason: SessionGateReason, version: unknown): void {
+  const label = typeof version === "string" && /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(version)
+    ? version : "unknown";
+  if (warnedUnavailable !== undefined) return;
+  warnedUnavailable = label;
+  console.warn(`[dsh-openviking-manager] session gate unavailable (${reason}) for @openviking/dsh-memory-plugin@${label}`);
+}
+
 /** Exported for isolated contract tests; never resolve from a browser path. */
 export async function resolveOpenVikingAdapter(entry?: string): Promise<Adapter> {
   try {
@@ -49,21 +61,35 @@ export async function resolveOpenVikingAdapter(entry?: string): Promise<Adapter>
   }
   try {
     const manifest = JSON.parse(readFileSync(new URL("./package.json", entry), "utf8")) as { version?: unknown };
-    const legacy = typeof manifest.version === "string" && /^0\.5\.(?:29|3\d|4[0-4])$/.test(manifest.version);
-    if (!legacy && manifest.version !== "1.0.0") return { kind: "unavailable", reason: "unsupported-version" };
+    const version = manifest.version;
+    const legacy = typeof version === "string" && /^0\.5\.(?:29|3\d|4[0-4])$/.test(version);
+    if (!legacy && version !== "1.0.0") {
+      warnUnavailable("unsupported-version", version);
+      return { kind: "unavailable", reason: "unsupported-version" };
+    }
     if (!legacy) {
+      // Fingerprint or interface mismatch: a new official artifact, so refuse
+      // before importing it. A missing/unreadable file is a damaged install
+      // and falls through to the generic adapter-unavailable catch below.
       for (const [file, digest] of Object.entries(FLOW_CONTRACT)) {
         const actual = createHash("sha256").update(readFileSync(new URL(file, entry))).digest("hex");
-        if (actual !== digest) return { kind: "unavailable", reason: "adapter-unavailable" };
+        if (actual !== digest) {
+          warnUnavailable("fingerprint-mismatch", version);
+          return { kind: "unavailable", reason: "fingerprint-mismatch" };
+        }
       }
       const { default: host } = await import(new URL("host.mjs", entry).href) as { default: FlowHost };
-      if (typeof host?.read !== "function") return { kind: "unavailable", reason: "adapter-unavailable" };
+      if (typeof host?.read !== "function") {
+        warnUnavailable("fingerprint-mismatch", version);
+        return { kind: "unavailable", reason: "fingerprint-mismatch" };
+      }
       return { kind: "flow", plugin: await import(entry), host };
     }
     const mod = await import(new URL("runtime.mjs", entry).href) as { OpenVikingRuntime?: { prototype?: Record<string, unknown> } };
     const prototype = mod.OpenVikingRuntime?.prototype;
     if (!prototype || !RUNTIME_METHODS.every((method) => typeof prototype[method] === "function")) {
-      return { kind: "unavailable", reason: "adapter-unavailable" };
+      warnUnavailable("fingerprint-mismatch", version);
+      return { kind: "unavailable", reason: "fingerprint-mismatch" };
     }
     return { kind: "legacy", plugin: await import(entry), prototype };
   } catch {
@@ -161,39 +187,53 @@ export function installOpenVikingSessionGate(
   isEnabledForStep: GateSessionEnabled = isEnabled,
   adapter: Adapter = resolvedOpenVikingAdapter,
 ): { status(): SessionGateStatus; dispose(): void } {
+  // An unresolvable adapter never reaches the wrapping path: its reason is the
+  // whole status, so `failure` only ever describes a failed wrap below.
+  if (adapter.kind === "unavailable") {
+    const reason = adapter.reason;
+    let disposed = false;
+    return {
+      status() {
+        if (disposed) return { available: false, kind: "unavailable", reason: "adapter-unavailable" };
+        return { available: false, kind: "unavailable", reason };
+      },
+      dispose() { disposed = true; },
+    };
+  }
+  const kind = adapter.kind;
   let disposed = false;
   let release = () => {};
   let matches = () => false;
-  let failure = adapter.kind === "unavailable" ? adapter.reason : undefined;
-  if (adapter.kind !== "unavailable") {
-    try {
-      if (adapter.kind === "flow") {
-        const gate = wrapOpenVikingFlow(adapter.host, isEnabled, isEnabledForStep);
-        release = gate.dispose;
-        matches = gate.isInstalled;
-      } else {
-        release = wrapOpenVikingRuntime(adapter.prototype, isEnabled, isEnabledForStep);
-        matches = () => runtimeGates.get(adapter.prototype)?.matches.every((match) => match()) === true;
-      }
-    } catch { failure = "adapter-unavailable"; }
-  }
+  let failure: SessionGateReason | undefined;
+  try {
+    if (adapter.kind === "flow") {
+      const gate = wrapOpenVikingFlow(adapter.host, isEnabled, isEnabledForStep);
+      release = gate.dispose;
+      matches = gate.isInstalled;
+    } else {
+      release = wrapOpenVikingRuntime(adapter.prototype, isEnabled, isEnabledForStep);
+      matches = () => runtimeGates.get(adapter.prototype)?.matches.every((match) => match()) === true;
+    }
+  } catch { failure = "adapter-unavailable"; }
   return {
     status() {
       if (disposed) return { available: false, kind: "unavailable", reason: "adapter-unavailable" };
       if (failure) return { available: false, kind: "unavailable", reason: failure };
       if (!matches()) return { available: false, kind: "unavailable", reason: "adapter-replaced" };
-      if (adapter.kind === "unavailable") return { available: false, kind: "unavailable", reason: adapter.reason };
       let exact = false;
       let another = false;
       try {
-        exact = Boolean(registry?.get?.(adapter.plugin));
+        // One lookup: identity is proven by the live callback, not by a
+        // second resolve per registered runtime.
+        const live = registry?.get?.(adapter.plugin);
+        exact = Boolean(live);
         registry?.forEach?.((runtime) => {
-          if (runtime.name === "openviking-memory" && runtime !== registry.get?.(adapter.plugin)) another = true;
+          if (runtime.name === "openviking-memory" && runtime !== live) another = true;
         });
       } catch { return { available: false, kind: "unavailable", reason: "module-mismatch" }; }
       if (another) return { available: false, kind: "unavailable", reason: "module-mismatch" };
       if (!exact) return { available: false, kind: "unavailable", reason: "plugin-unavailable" };
-      return { available: true, kind: adapter.kind };
+      return { available: true, kind };
     },
     dispose() { if (!disposed) { disposed = true; release(); } },
   };

@@ -2,7 +2,7 @@
 
 ## 目标与范围
 
-已批准方案：恢复会话开关在官方插件 1.0.0 下的上下文、捕获与提交门控，保留 0.5.x 兼容；不能在门控失效时显示虚假的“已关闭”。本次只实现、测试和本地评审，不升级真实 profile、不推送、不创建 PR、不发版。
+已批准方案：恢复会话开关在官方插件 1.0.0 下的上下文、捕获与提交门控，保留 0.5.x 兼容；不能在门控失效时显示虚假的“已关闭”。决策记录：方案批准时的范围是只实现、测试和本地评审，不升级真实 profile、不推送、不创建 PR、不发版；实现随后经单独批准进入 PR #5，发版仍只走 workflow。
 
 ## 宿主与边界
 
@@ -31,16 +31,20 @@
 ## 能力/API/UI
 
 - 会话门状态是显式的 `legacy` / `flow` / `unavailable`，非布尔默认成功。
-- `/session-toggle` 的 value 添加 `available: boolean` 和有界 `reason`；GET 即使不可用仍返回真实存储状态，客户端不可把它渲染成成功关闭。
+- `/session-toggle` 的 value 添加 `available: boolean` 和有界 `reason`（`plugin-unavailable` / `unsupported-version` / `fingerprint-mismatch` / `adapter-unavailable` / `module-mismatch` / `adapter-replaced`）；GET 即使不可用仍返回真实存储状态，客户端不可把它渲染成成功关闭。
 - PUT 不可用返回 409、`code: "session-gate-unavailable"` 和当前 value，不修改开关；恢复可用时可重新加载。
-- 客户端解析未知/缺失 available 为不可用；按钮禁用并用中英文显示原因提示，不乐观显示未经服务端确认的关闭。
+- 客户端把能力不可用与请求失败分开：只有服务端明确的 `session-gate-unavailable`，或 2xx `ok:true` 但 `available !== true`（含未知/缺失）判为不可用；非 2xx、非 JSON、`ok !== true` 判为可重试失败并显示 `toggleFailed`，不把一次瞬时 500 折算成永久不可用。按钮用 `aria-disabled` 而非 `disabled`，保持可聚焦，`aria-describedby` 指向视觉隐藏的原因文本，不用 `title`（避免与 `data-ovm-tip` 气泡叠出两个提示）；不乐观显示未经服务端确认的关闭。
 - 已有路由的同源检查、输入验证、`no-store` 与密钥边界不变。
 
 ## 兼容与恢复
 
 0.5.x 保留 runtime 门，连启动时先行调用的 initialize 也门控；完整所需方法必须存在。1.0.0 使用版本、接口、消费方指纹核对的 flow 门。卸载只恢复自己仍持有的包装，不能覆盖后来安装的其他包装；重复/多个所有者不能互相拆除。官方 reload 不要求 manager 重装适配。
 
-依赖矩阵：官方 1.0.0 的最低 DSH peer 要求 Cordis ~4.0.4，测试基线随之固定 4.0.4。npm 的预发布 peer 范围与 DSH 不同，0.5.44 alias 不能与最低 0.1.7-rc.2 peers 共同解析，因此旧版测试读取固定 npm tarball，验证发布的 SHA-512 后在临时 HOME 运行，无安装脚本、无真实服务。不能用 --force/--legacy-peer-deps 掩盖不完整矩阵。
+失败原因必须可诊断：指纹或接口不符报 `fingerprint-mismatch`（意味着官方产物变了或本地包被改过），文件读取/导入失败报 `adapter-unavailable`（安装损坏），两者不共用一个码；不可用解析时一次性 warn 已解析的语义版本号，不输出路径或导入错误。
+
+新增支持版本的复核清单：下载该版本发布产物，逐文件重算 `FLOW_CONTRACT` 六个 sha256（`index.mjs`、`host.mjs`、`shared/flow/{index,prompt,pointer,start}.mjs`）；确认 `host.read` 仍在 `runStage` 加锁/入队前同步调用、`read.compaction` 只参与 `profileStale`/`profileCompaction`、`OPENVIKING_PLUGIN_KIND` 与 `agent/pre-step` prepend 顺序未变；再跑 flow 与 legacy 两套真实集成用例，全部通过后才更新白名单与本清单。
+
+依赖矩阵：官方 1.0.0 的最低 DSH peer 要求 Cordis ~4.0.4，测试基线随之固定 4.0.4。npm 的预发布 peer 范围与 DSH 不同，0.5.44 alias 不能与最低 0.1.7-rc.2 peers 共同解析，因此旧版测试读取固定 npm tarball，验证发布的 SHA-512 后在临时 HOME 运行，无安装脚本、无真实服务。不能用 --force/--legacy-peer-deps 掩盖不完整矩阵。夹具获取优先读 `OPENVIKING_LEGACY_TGZ` 指向的已校验 tarball（命中即不联网）；未设置才访问固定 registry URL，取不到时以“fixture 不可获取（非兼容性失败）”的明确错误失败，而不是让网络抖动伪装成代码问题。
 
 ## 验证与命令
 

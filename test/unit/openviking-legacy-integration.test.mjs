@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtemp, mkdir, writeFile, symlink, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, writeFile, symlink, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -13,17 +13,44 @@ const ROOT = fileURLToPath(new URL("../../", import.meta.url));
 // An npm alias cannot share 0.1.7-rc.2 peers with the old npm range (npm's
 // prerelease rules differ from DSH's). Fetch immutable test source, verify its
 // published integrity, and run it against the installed host dependencies.
+// OPENVIKING_LEGACY_TGZ points at an already verified copy so the gate does
+// not depend on registry.npmjs.org being reachable on every run.
 const URL_044 = "https://registry.npmjs.org/@openviking/dsh-memory-plugin/-/dsh-memory-plugin-0.5.44.tgz";
 const INTEGRITY_044 = "62EBY3udvbmkemY2ZFAi8ClnX2Wt8AWByzb+K2Bms/kBr02dAyn7CG3EXmbeHh2bOdZRqWkefkpdhW9C6KzzCQ==";
+const HINT = "set OPENVIKING_LEGACY_TGZ to a cached copy of the pinned tarball";
+
+async function legacyArchive() {
+  const cached = process.env.OPENVIKING_LEGACY_TGZ;
+  if (cached) {
+    const archive = await readFile(cached);
+    assert.equal(
+      createHash("sha512").update(archive).digest("base64"), INTEGRITY_044,
+      "OPENVIKING_LEGACY_TGZ must be the pinned 0.5.44 tarball",
+    );
+    return archive;
+  }
+  // A missing fixture is a fixture problem, never a compatibility failure:
+  // say so instead of failing on a bare response.ok assertion.
+  let response;
+  try {
+    response = await fetch(URL_044, { signal: AbortSignal.timeout(60_000) });
+  } catch (error) {
+    throw new Error(`legacy fixture unavailable from registry.npmjs.org (${error.message}); ${HINT}`);
+  }
+  if (!response.ok) throw new Error(`legacy fixture unavailable: HTTP ${response.status} from registry.npmjs.org; ${HINT}`);
+  const archive = Buffer.from(await response.arrayBuffer());
+  assert.ok(archive.length < 1_000_000, "the pinned legacy fixture must stay below 1MB");
+  assert.equal(
+    createHash("sha512").update(archive).digest("base64"), INTEGRITY_044,
+    "registry returned an unexpected artifact for the pinned legacy fixture",
+  );
+  return archive;
+}
 
 test("real 0.5.44 startup/runtime remains gated with the new adapter", { timeout: 120_000 }, async (t) => {
   const home = await mkdtemp(join(tmpdir(), "ovm-official-legacy-"));
   t.after(() => rm(home, { recursive: true, force: true }));
-  const response = await fetch(URL_044, { signal: AbortSignal.timeout(60_000) });
-  assert.equal(response.ok, true, "the pinned legacy compatibility fixture must be available, never skipped");
-  const archive = Buffer.from(await response.arrayBuffer());
-  assert.ok(archive.length < 1_000_000);
-  assert.equal(createHash("sha512").update(archive).digest("base64"), INTEGRITY_044);
+  const archive = await legacyArchive();
   const tgz = join(home, "legacy.tgz");
   const legacy = join(home, "legacy");
   await writeFile(tgz, archive);

@@ -7,7 +7,8 @@
 ## 关键约束
 
 - `ovcli.conf` 是官方配置真源：读写必须与 `@openviking/dsh-memory-plugin` 的 config-schema 兼容。只写官方声明的 `plugin.dsh` 键，保留未知键与共享 `plugin` 段，不发明自有键。
-- 本插件不实现记忆同步/召回，不修改 `ov.conf`，不编排 OpenViking 服务，也不修改官方插件代码；官方插件只通过宿主 Cordis 公开机制重载。
+- 本插件不实现记忆同步/召回，不修改 `ov.conf`，不编排 OpenViking 服务，也不修改官方插件代码；重载官方插件只通过宿主 Cordis 公开机制。
+- 会话开关对官方插件的适配是**内部缝隙**而非公开 API：支持范围为完整 runtime 接口的 `0.5.29–0.5.44` 与源码指纹已核验的 `1.0.0`；版本、消费方指纹、Cordis registry callback 身份、包装健康度任一不符即报告不可用并拒绝 PUT（409），不落开关状态；卸载只还原自己仍持有的包装，不触碰 hook-state。进程内包装官方 `host.read` 属于已批准的 adapter 边界（新增支持版本的指纹复核清单见 `docs/specs/memory-plugin-1.0.0-session-gate.md`），与上一条「重载只走公开机制」不冲突。
 - 密钥：`root_api_key` 只用于一次性 Admin API 操作，不得写入 `ovcli.conf`、日志、错误文本、浏览器存储或测试快照；`user_key` 不得从服务端回传给浏览器，已有 key 只掩码展示，新 key 只在当前表单内等待保存。
 - 路由：新增 HTTP 路由必须同源检查、`no-store`、输入验证。Host 白名单只接受回环地址、宿主 `webServer.getOrigin()` 的绑定源和 `DSH_OPENVIKING_MANAGER_ALLOWED_HOSTS` 追加项；端点源变化时不得把旧 `api_key` 转发给新源。
 - 隔离以项目（peer）为单位，默认 `actor`，peer 由官方按 workspace 的 git 身份推导；不得用机器级 pin 实现隔离，目录不在 git 仓库时必须提示 peer 为空。

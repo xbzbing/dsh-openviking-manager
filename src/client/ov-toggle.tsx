@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import type { Translate } from "@deepseek-ai/dsh-client-ui-slots";
 import type { TranslationKey } from "./i18n.js";
 import { useShowInputToggle } from "./ui-preferences.js";
@@ -27,10 +27,19 @@ async function requestToggle(
   init?: RequestInit,
 ): Promise<ToggleResult> {
   const response = await fetchFn(url, init);
-  const json = (await response.json()) as ToggleEnvelope;
-  // Older or malformed responses cannot establish that the gate works.
-  if (json.code === "session-gate-unavailable" || json.value?.available !== true) return { kind: "unavailable" };
-  if (!response.ok || json.ok !== true || json.value.sessionId !== sessionId || typeof json.value.enabled !== "boolean") return { kind: "failed" };
+  let json: ToggleEnvelope | undefined;
+  try {
+    json = (await response.json()) as ToggleEnvelope;
+  } catch {
+    json = undefined;
+  }
+  // The server's explicit capability refusal is the only "unavailable" claim;
+  // transport failures stay retryable instead of permanently disabling the pill.
+  if (json?.code === "session-gate-unavailable") return { kind: "unavailable" };
+  if (!response.ok || !json || json.ok !== true) return { kind: "failed" };
+  // Unknown or missing availability: a 2xx that cannot prove the gate works.
+  if (json.value?.available !== true) return { kind: "unavailable" };
+  if (json.value.sessionId !== sessionId || typeof json.value.enabled !== "boolean") return { kind: "failed" };
   return { kind: "available", enabled: json.value.enabled };
 }
 
@@ -120,6 +129,12 @@ export function OpenVikingToggle({ sessionId, t, apiPrefix = DEFAULT_TOGGLE_API_
   const stateHint = !available
     ? t(pending ? "toggleLoading" : "toggleUnavailable")
     : failed ? t("toggleFailed") : state.enabled ? t("toggleStateOn") : t("toggleStateOff");
+  // aria-disabled keeps the pill focusable so keyboard and screen-reader users
+  // reach the reason; toggle() itself refuses the write. The reason travels via
+  // aria-describedby on a visually hidden node, not `title`, which would stack a
+  // second native tooltip on the styled bubble.
+  const described = pending || !available || failed;
+  const hintId = useId();
 
   return (
     <button
@@ -128,13 +143,14 @@ export function OpenVikingToggle({ sessionId, t, apiPrefix = DEFAULT_TOGGLE_API_
       aria-pressed={available ? state.enabled : undefined}
       aria-busy={pending}
       aria-label={t("toggleAction")}
+      aria-describedby={described ? hintId : undefined}
+      aria-disabled={pending || !available}
       data-ovm-tip={stateHint}
-      title={stateHint}
-      disabled={pending || !available}
       onClick={() => void toggle()}
     >
       <span className="ovm-ovToggleDot" aria-hidden="true" />
       <span className="ovm-ovToggleLabel">{t("toggleLabel")}</span>
+      {described ? <span id={hintId} className="ovm-vh">{stateHint}</span> : null}
     </button>
   );
 }
