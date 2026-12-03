@@ -294,6 +294,40 @@ test("a transport failure during a write stays retryable instead of becoming una
   }
 });
 
+test("a transient read failure says it could not read instead of claiming the gate is gone", async ({ page }) => {
+  const fixture = await startManagerFixture({ showInputToggle: true });
+  try {
+    // Session state is process-wide: seed the state this assertion depends on
+    // instead of inheriting whatever an earlier test left behind.
+    const seed = await page.request.put(`${fixture.url}/plugins/dsh-openviking-manager/api/session-toggle`, {
+      data: { sessionId: "standalone-session", enabled: true },
+    });
+    expect(seed.ok()).toBe(true);
+    await page.route("**/session-toggle?*", (route) => route.fulfill({
+      status: 500, contentType: "text/html", body: "<html>read boom</html>",
+    }));
+    await page.goto(fixture.url);
+    const toggle = page.getByRole("button", { name: "Toggle OpenViking memory for this session" });
+    await expect(toggle).toHaveAttribute("aria-busy", "false");
+    await expect(toggle).toHaveAttribute("aria-disabled", "true");
+    await expect(toggle).not.toHaveAttribute("aria-pressed");
+    expect(await describedReason(toggle)).toMatch(/Could not read/);
+    expect(await describedReason(toggle)).not.toMatch(/unavailable/);
+    await expect(toggle).toHaveAttribute("data-ovm-tip", /Could not read/);
+    await expect(page.locator("body")).not.toContainText("read boom");
+    // A later read (focus) replaces the failure with the confirmed state.
+    await page.unroute("**/session-toggle?*");
+    const focusRead = page.waitForRequest((request) => request.method() === "GET" && request.url().includes("session-toggle?sessionId="));
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await focusRead;
+    await expect(toggle).toHaveAttribute("aria-disabled", "false");
+    await expect(toggle).toHaveAttribute("aria-pressed", "true");
+    await expect(toggle).toHaveAttribute("data-ovm-tip", /is on/);
+  } finally {
+    await fixture.close();
+  }
+});
+
 for (const [label, available] of [["missing", undefined], ["string", "true"], ["number", 1], ["null", null]]) {
   test(`treats ${label} available data as unavailable and does not expose the server error`, async ({ page }) => {
     const fixture = await startManagerFixture({ showInputToggle: true });

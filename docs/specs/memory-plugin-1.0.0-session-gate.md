@@ -33,7 +33,7 @@
 - 会话门状态是显式的 `legacy` / `flow` / `unavailable`，非布尔默认成功。
 - `/session-toggle` 的 value 添加 `available: boolean` 和有界 `reason`（`plugin-unavailable` / `unsupported-version` / `fingerprint-mismatch` / `adapter-unavailable` / `module-mismatch` / `adapter-replaced`）；GET 即使不可用仍返回真实存储状态，客户端不可把它渲染成成功关闭。
 - PUT 不可用返回 409、`code: "session-gate-unavailable"` 和当前 value，不修改开关；恢复可用时可重新加载。
-- 客户端把能力不可用与请求失败分开：只有服务端明确的 `session-gate-unavailable`，或 2xx `ok:true` 但 `available !== true`（含未知/缺失）判为不可用；非 2xx、非 JSON、`ok !== true` 判为可重试失败并显示 `toggleFailed`，不把一次瞬时 500 折算成永久不可用。按钮用 `aria-disabled` 而非 `disabled`，保持可聚焦，`aria-describedby` 指向视觉隐藏的原因文本，不用 `title`（避免与 `data-ovm-tip` 气泡叠出两个提示）；不乐观显示未经服务端确认的关闭。
+- 客户端把能力不可用与请求失败分开：只有服务端明确的 `session-gate-unavailable`，或 2xx `ok:true` 但 `available !== true`（含未知/缺失）判为不可用；非 2xx、非 JSON、`ok !== true` 判为可重试失败——写路径显示 `toggleFailed`，读路径显示 `toggleReadFailed`，都不冒充能力不可用，也不把一次瞬时 500 折算成永久禁用，靠 focus/visibilitychange 重读恢复。按钮用 `aria-disabled` 而非 `disabled`，保持可聚焦，`aria-describedby` 指向视觉隐藏的原因文本，不用 `title`（避免与 `data-ovm-tip` 气泡叠出两个提示）；不乐观显示未经服务端确认的关闭。
 - 已有路由的同源检查、输入验证、`no-store` 与密钥边界不变。
 
 ## 兼容与恢复

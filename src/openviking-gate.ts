@@ -22,9 +22,9 @@ function sessionIdOf(session: unknown): unknown {
 }
 
 type Adapter =
-  | { kind: "legacy"; plugin: unknown; prototype: Record<string, unknown> }
-  | { kind: "flow"; plugin: unknown; host: FlowHost }
-  | { kind: "unavailable"; reason: SessionGateReason };
+  | { kind: "legacy"; plugin: unknown; prototype: Record<string, unknown>; version?: string }
+  | { kind: "flow"; plugin: unknown; host: FlowHost; version?: string }
+  | { kind: "unavailable"; reason: SessionGateReason; version?: string };
 
 // npm @openviking/dsh-memory-plugin@1.0.0. Changes to read.skip, profile
 // invalidation or module wiring need a fresh compatibility review, not an
@@ -40,16 +40,14 @@ const FLOW_CONTRACT = {
 
 const RUNTIME_METHODS = ["initialize", "profileMessage", "recallMessage", "capture", "maybeCommit", "flush", "dispose"];
 
-let warnedUnavailable: string | undefined;
-/** One-shot, version-only diagnostic so an upgrade failure distinguishes "the
- * official package changed" from "the installed copy is damaged". Never logs
- * paths, import errors or other free-form data. */
-function warnUnavailable(reason: SessionGateReason, version: unknown): void {
-  const label = typeof version === "string" && /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(version)
-    ? version : "unknown";
-  if (warnedUnavailable !== undefined) return;
-  warnedUnavailable = label;
-  console.warn(`[dsh-openviking-manager] session gate unavailable (${reason}) for @openviking/dsh-memory-plugin@${label}`);
+/** A version label safe to carry into diagnostics: semantic versions only, so
+ * a malformed manifest value can never smuggle a path or free-form text. */
+function versionLabel(version: unknown): string {
+  return typeof version === "string" && /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(version) ? version : "unknown";
+}
+
+function unavailable(reason: SessionGateReason, version?: string): Adapter {
+  return version === undefined ? { kind: "unavailable", reason } : { kind: "unavailable", reason, version };
 }
 
 /** Exported for isolated contract tests; never resolve from a browser path. */
@@ -57,43 +55,34 @@ export async function resolveOpenVikingAdapter(entry?: string): Promise<Adapter>
   try {
     entry ??= import.meta.resolve("@openviking/dsh-memory-plugin");
   } catch {
-    return { kind: "unavailable", reason: "plugin-unavailable" };
+    return unavailable("plugin-unavailable");
   }
+  let version: string | undefined;
   try {
     const manifest = JSON.parse(readFileSync(new URL("./package.json", entry), "utf8")) as { version?: unknown };
-    const version = manifest.version;
-    const legacy = typeof version === "string" && /^0\.5\.(?:29|3\d|4[0-4])$/.test(version);
-    if (!legacy && version !== "1.0.0") {
-      warnUnavailable("unsupported-version", version);
-      return { kind: "unavailable", reason: "unsupported-version" };
-    }
+    version = versionLabel(manifest.version);
+    const legacy = typeof manifest.version === "string" && /^0\.5\.(?:29|3\d|4[0-4])$/.test(manifest.version);
+    if (!legacy && manifest.version !== "1.0.0") return unavailable("unsupported-version", version);
     if (!legacy) {
       // Fingerprint or interface mismatch: a new official artifact, so refuse
       // before importing it. A missing/unreadable file is a damaged install
       // and falls through to the generic adapter-unavailable catch below.
       for (const [file, digest] of Object.entries(FLOW_CONTRACT)) {
         const actual = createHash("sha256").update(readFileSync(new URL(file, entry))).digest("hex");
-        if (actual !== digest) {
-          warnUnavailable("fingerprint-mismatch", version);
-          return { kind: "unavailable", reason: "fingerprint-mismatch" };
-        }
+        if (actual !== digest) return unavailable("fingerprint-mismatch", version);
       }
       const { default: host } = await import(new URL("host.mjs", entry).href) as { default: FlowHost };
-      if (typeof host?.read !== "function") {
-        warnUnavailable("fingerprint-mismatch", version);
-        return { kind: "unavailable", reason: "fingerprint-mismatch" };
-      }
-      return { kind: "flow", plugin: await import(entry), host };
+      if (typeof host?.read !== "function") return unavailable("fingerprint-mismatch", version);
+      return { kind: "flow", plugin: await import(entry), host, version };
     }
     const mod = await import(new URL("runtime.mjs", entry).href) as { OpenVikingRuntime?: { prototype?: Record<string, unknown> } };
     const prototype = mod.OpenVikingRuntime?.prototype;
     if (!prototype || !RUNTIME_METHODS.every((method) => typeof prototype[method] === "function")) {
-      warnUnavailable("fingerprint-mismatch", version);
-      return { kind: "unavailable", reason: "fingerprint-mismatch" };
+      return unavailable("fingerprint-mismatch", version);
     }
-    return { kind: "legacy", plugin: await import(entry), prototype };
+    return { kind: "legacy", plugin: await import(entry), prototype, version };
   } catch {
-    return { kind: "unavailable", reason: "adapter-unavailable" };
+    return unavailable("adapter-unavailable", version);
   }
 }
 

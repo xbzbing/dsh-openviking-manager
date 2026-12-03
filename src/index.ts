@@ -9,7 +9,7 @@ import {
 } from "./session-toggle.js";
 import { stripOpenVikingInjectedMessages } from "./ov-prestep.js";
 import { openVikingToolDenialReason } from "./ov-tool-guard.js";
-import { installOpenVikingSessionGate } from "./openviking-gate.js";
+import { installOpenVikingSessionGate, resolvedOpenVikingAdapter } from "./openviking-gate.js";
 import { restartOfficialOpenViking, type RegistryLike } from "./openviking-restart.js";
 import { registerSessionGateStatus } from "./session-gate-status.js";
 import {
@@ -135,7 +135,13 @@ export function apply(ctx: Context): void {
       const status = gate.status();
       if (!status.available && status.reason !== "plugin-unavailable" && !warned) {
         warned = true;
-        host.logger?.warn?.("openviking-manager: session toggle unavailable (%s)", status.reason);
+        // One line, one logger: the resolved official version tells a new
+        // upstream artifact apart from a damaged local install.
+        host.logger?.warn?.(
+          "openviking-manager: session toggle unavailable (%s) for @openviking/dsh-memory-plugin@%s",
+          status.reason,
+          resolvedOpenVikingAdapter.version ?? "unknown",
+        );
       }
       return status;
     });

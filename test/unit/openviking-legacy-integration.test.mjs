@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtemp, mkdir, readFile, writeFile, symlink, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, stat, writeFile, symlink, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -19,14 +19,24 @@ const URL_044 = "https://registry.npmjs.org/@openviking/dsh-memory-plugin/-/dsh-
 const INTEGRITY_044 = "62EBY3udvbmkemY2ZFAi8ClnX2Wt8AWByzb+K2Bms/kBr02dAyn7CG3EXmbeHh2bOdZRqWkefkpdhW9C6KzzCQ==";
 const HINT = "set OPENVIKING_LEGACY_TGZ to a cached copy of the pinned tarball";
 
+/** Both acquisition paths share one integrity gate: size first, then the
+ * published SHA-512, so a bad cache entry fails like a bad download. */
+function verifyFixture(archive) {
+  assert.ok(archive.length < 1_000_000, "the pinned legacy fixture must stay below 1MB");
+  assert.equal(
+    createHash("sha512").update(archive).digest("base64"), INTEGRITY_044,
+    "the pinned legacy fixture must match the published integrity",
+  );
+}
+
 async function legacyArchive() {
   const cached = process.env.OPENVIKING_LEGACY_TGZ;
   if (cached) {
+    // Stat first: a wrong path must not pull an oversized file into memory
+    // before the size gate can reject it.
+    assert.ok((await stat(cached)).size < 1_000_000, "OPENVIKING_LEGACY_TGZ must be the pinned 0.5.44 tarball (size)");
     const archive = await readFile(cached);
-    assert.equal(
-      createHash("sha512").update(archive).digest("base64"), INTEGRITY_044,
-      "OPENVIKING_LEGACY_TGZ must be the pinned 0.5.44 tarball",
-    );
+    verifyFixture(archive);
     return archive;
   }
   // A missing fixture is a fixture problem, never a compatibility failure:
@@ -39,11 +49,7 @@ async function legacyArchive() {
   }
   if (!response.ok) throw new Error(`legacy fixture unavailable: HTTP ${response.status} from registry.npmjs.org; ${HINT}`);
   const archive = Buffer.from(await response.arrayBuffer());
-  assert.ok(archive.length < 1_000_000, "the pinned legacy fixture must stay below 1MB");
-  assert.equal(
-    createHash("sha512").update(archive).digest("base64"), INTEGRITY_044,
-    "registry returned an unexpected artifact for the pinned legacy fixture",
-  );
+  verifyFixture(archive);
   return archive;
 }
 

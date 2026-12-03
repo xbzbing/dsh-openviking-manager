@@ -15,7 +15,12 @@ async function tempPackage(t, version) {
 
 test("unknown official versions are unsupported even if they might have a read method", async (t) => {
   const pkg = await tempPackage(t, "1.0.1");
-  assert.deepEqual(await resolveOpenVikingAdapter(pkg.entry), { kind: "unavailable", reason: "unsupported-version" });
+  assert.deepEqual(await resolveOpenVikingAdapter(pkg.entry), { kind: "unavailable", reason: "unsupported-version", version: "1.0.1" });
+});
+
+test("a manifest version that is not a semantic version is reported as unknown", async (t) => {
+  const pkg = await tempPackage(t, "../../etc/passwd");
+  assert.deepEqual(await resolveOpenVikingAdapter(pkg.entry), { kind: "unavailable", reason: "unsupported-version", version: "unknown" });
 });
 
 test("1.0.0 with a modified seam is rejected before importing that seam", async (t) => {
@@ -23,13 +28,13 @@ test("1.0.0 with a modified seam is rejected before importing that seam", async 
   const official = new URL("../../node_modules/@openviking/dsh-memory-plugin/", import.meta.url);
   await writeFile(join(pkg.directory, "index.mjs"), await readFile(new URL("index.mjs", official)));
   await writeFile(join(pkg.directory, "host.mjs"), 'throw new Error("this unverified module must never execute");');
-  assert.deepEqual(await resolveOpenVikingAdapter(pkg.entry), { kind: "unavailable", reason: "fingerprint-mismatch" });
+  assert.deepEqual(await resolveOpenVikingAdapter(pkg.entry), { kind: "unavailable", reason: "fingerprint-mismatch", version: "1.0.0" });
 });
 
 test("an unreadable official copy is a damaged install, not a new artifact", async (t) => {
   const pkg = await tempPackage(t, "1.0.0");
   // package.json resolves but none of the fingerprinted files exist.
-  assert.deepEqual(await resolveOpenVikingAdapter(pkg.entry), { kind: "unavailable", reason: "adapter-unavailable" });
+  assert.deepEqual(await resolveOpenVikingAdapter(pkg.entry), { kind: "unavailable", reason: "adapter-unavailable", version: "1.0.0" });
 });
 
 test("adapter status uses live registry identity, not installed-package presence", () => {

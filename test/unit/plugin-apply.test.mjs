@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { apply } from "../../lib/index.js";
 import { resolvedOpenVikingAdapter } from "../../lib/openviking-gate.js";
+import { getSessionGateStatus } from "../../lib/session-gate-status.js";
 import { setOpenVikingEnabled } from "../../lib/session-toggle.js";
 
 // apply() reads the plugin's own preferences synchronously for the tool guard;
@@ -45,6 +46,35 @@ function createHost() {
 test("the installed official 1.0.0 adapter is resolvable; missing peers must fail", () => {
   assert.equal(resolvedOpenVikingAdapter.kind, "flow");
   assert.equal(typeof resolvedOpenVikingAdapter.host.read, "function");
+});
+
+test("an unavailable session gate logs one bounded reason with the official version", () => {
+  const logs = [];
+  const fixture = createHost();
+  fixture.host.logger = { warn: (...args) => logs.push(args) };
+  // Registry identity resolves, but a second same-named runtime claims the
+  // slot: module-mismatch is a status-only failure with a resolvable package.
+  const live = { name: "manager-fixture" };
+  const other = { name: "openviking-memory" };
+  fixture.host.registry = {
+    get: (key) => (key === resolvedOpenVikingAdapter.plugin ? live : undefined),
+    forEach: (visit) => visit(other),
+  };
+  try {
+    apply(fixture.host);
+    const status = getSessionGateStatus();
+    assert.deepEqual(status, { available: false, kind: "unavailable", reason: "module-mismatch" });
+    assert.equal(logs.length, 1, "exactly one warning per install");
+    const [message, reason, version] = logs[0];
+    assert.match(message, /session toggle unavailable/);
+    assert.equal(reason, "module-mismatch");
+    assert.equal(version, "1.0.0", "the resolved official version, not a path or import error");
+    assert.ok(!logs.flat().some((part) => String(part).includes("node_modules")), "no package paths in logs");
+    getSessionGateStatus();
+    assert.equal(logs.length, 1, "later status reads stay silent");
+  } finally {
+    fixture.dispose();
+  }
 });
 
 test("apply gates real Agent.id for pre-step injection and monotonic MCP guard", async () => {

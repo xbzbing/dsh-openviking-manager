@@ -111,7 +111,10 @@ test("a response for a different session cannot establish toggle availability", 
     await page.goto(f.url);
     const toggle = page.getByRole("button", { name: "Toggle OpenViking memory for this session" });
     await expect(toggle).toHaveAttribute("aria-disabled", "true"); await expect(toggle).not.toHaveAttribute("aria-pressed");
-    expect(await describedReason(toggle)).toMatch(/unavailable/);
+    // A response for another session is a read we could not complete, not a
+    // server claim that the gate is gone.
+    expect(await describedReason(toggle)).toMatch(/Could not read/);
+    expect(await describedReason(toggle)).not.toMatch(/unavailable/);
     await expect(toggle).not.toHaveAttribute("title");
     expect(f.writes).toEqual([]);
   } finally { await f.close(); }

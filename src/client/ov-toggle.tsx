@@ -73,6 +73,9 @@ export function OpenVikingToggle({ sessionId, t, apiPrefix = DEFAULT_TOGGLE_API_
           });
           if (generation.current !== current) return;
           if (value.kind === "available") setState({ sessionId, enabled: value.enabled, available: true });
+          // A read failure is retryable, but it must not masquerade as the
+          // capability being gone; focus/visibilitychange re-reads clear it.
+          else if (value.kind === "failed") setFailed(true);
         } catch {
           // Leave the gate unavailable; raw server diagnostics are never UI copy.
         } finally {
@@ -126,9 +129,14 @@ export function OpenVikingToggle({ sessionId, t, apiPrefix = DEFAULT_TOGGLE_API_
     }
   };
 
-  const stateHint = !available
-    ? t(pending ? "toggleLoading" : "toggleUnavailable")
-    : failed ? t("toggleFailed") : state.enabled ? t("toggleStateOn") : t("toggleStateOff");
+  // pending > failed > unavailable: a failed write on a known state says
+  // "could not update", a failed read says "could not read", and only a
+  // server-confirmed unavailability claims the gate is gone.
+  const stateHint = pending
+    ? t("toggleLoading")
+    : failed ? t(available ? "toggleFailed" : "toggleReadFailed")
+      : !available ? t("toggleUnavailable")
+        : state.enabled ? t("toggleStateOn") : t("toggleStateOff");
   // aria-disabled keeps the pill focusable so keyboard and screen-reader users
   // reach the reason; toggle() itself refuses the write. The reason travels via
   // aria-describedby on a visually hidden node, not `title`, which would stack a
