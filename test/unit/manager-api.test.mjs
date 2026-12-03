@@ -5,13 +5,14 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { makeManagerRoutes } from "../../lib/manager-api.js";
+import { isSessionOpenVikingEnabled } from "../../lib/session-toggle.js";
 
 const ADMIN_PATH = "/plugins/dsh-openviking-manager/api/admin";
 const SESSION_TOGGLE_PATH = "/plugins/dsh-openviking-manager/api/session-toggle";
 const VERSION_PATH = "/plugins/dsh-openviking-manager/api/version";
 
 async function withRoutes(t, ovcliPath, options = {}) {
-  const routes = new Map(makeManagerRoutes({ ovcliPath, ...options }).map((route) => [route.path, route.handler]));
+  const routes = new Map(makeManagerRoutes({ ovcliPath, sessionGateStatus: () => ({ available: true, kind: "flow" }), ...options }).map((route) => [route.path, route.handler]));
   const server = createServer((req, res) => {
     const path = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
     const handler = routes.get(path);
@@ -85,7 +86,7 @@ test("session-toggle reads the default and applies validated updates", async (t)
   const initial = await fetch(`${base}${SESSION_TOGGLE_PATH}${qs}`);
   assert.equal(initial.status, 200);
   assert.equal(initial.headers.get("cache-control"), "no-store");
-  assert.deepEqual(await initial.json(), { ok: true, value: { sessionId, enabled: true } });
+  assert.deepEqual(await initial.json(), { ok: true, value: { sessionId, enabled: true, available: true } });
 
   const disable = await fetch(`${base}${SESSION_TOGGLE_PATH}`, {
     method: "PUT",
@@ -93,7 +94,7 @@ test("session-toggle reads the default and applies validated updates", async (t)
     body: JSON.stringify({ sessionId, enabled: false }),
   });
   assert.equal(disable.status, 200);
-  assert.deepEqual(await disable.json(), { ok: true, value: { sessionId, enabled: false } });
+  assert.deepEqual(await disable.json(), { ok: true, value: { sessionId, enabled: false, available: true } });
 
   const afterDisable = await fetch(`${base}${SESSION_TOGGLE_PATH}${qs}`);
   assert.equal((await afterDisable.json()).value.enabled, false);
@@ -118,6 +119,37 @@ test("session-toggle reads the default and applies validated updates", async (t)
 
   const oversized = await fetch(`${base}${SESSION_TOGGLE_PATH}?sessionId=${"x".repeat(513)}`);
   assert.equal(oversized.status, 400);
+});
+
+test("an unavailable session gate reports capability and rejects PUT without changing state", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "dsh-ovm-gate-unavailable-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const sessionId = `unavailable-${process.pid}`;
+  let available = false;
+  const base = await withRoutes(t, join(directory, "ovcli.conf"), {
+    sessionGateStatus: () => available
+      ? { available: true, kind: "flow" }
+      : { available: false, kind: "unavailable", reason: "unsupported-version" },
+  });
+  const initial = await fetch(`${base}${SESSION_TOGGLE_PATH}?sessionId=${sessionId}`);
+  assert.equal(initial.headers.get("cache-control"), "no-store");
+  assert.deepEqual((await initial.json()).value, { sessionId, enabled: true, available: false, reason: "unsupported-version" });
+  const put = async (enabled) => fetch(`${base}${SESSION_TOGGLE_PATH}`, {
+    method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ sessionId, enabled }),
+  });
+  const rejected = await put(false);
+  assert.equal(rejected.status, 409);
+  assert.equal((await rejected.json()).code, "session-gate-unavailable");
+  assert.equal(isSessionOpenVikingEnabled(sessionId), true);
+  available = true;
+  assert.equal((await put(false)).status, 200);
+  assert.equal(isSessionOpenVikingEnabled(sessionId), false);
+  available = false;
+  const lost = await put(true);
+  assert.equal(lost.status, 409);
+  assert.deepEqual((await lost.json()).value, { sessionId, enabled: false, available: false, reason: "unsupported-version" });
+  assert.equal(isSessionOpenVikingEnabled(sessionId), false);
+  // Losing the capability does not rewrite the user's policy.
 });
 
 test("version returns the local version view without a remote check by default", async (t) => {

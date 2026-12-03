@@ -34,6 +34,7 @@ import type { RestartResult } from "./openviking-restart.js";
 import { probeOpenViking } from "./openviking-client.js";
 import { createAccount, createUser, listAccounts, listUsers, rotateUserKey } from "./openviking-admin.js";
 import { isSessionOpenVikingEnabled, normalizeSessionId, setOpenVikingEnabled } from "./session-toggle.js";
+import { getSessionGateStatus, type SessionGateStatus } from "./session-gate-status.js";
 import { isRequestAllowed, normalizedAllowedHosts } from "./http-security.js";
 import { checkLatestVersion, readVersionInfo } from "./version.js";
 import {
@@ -89,6 +90,9 @@ export interface ManagerApiOptions {
   /** Called after a preferences save so the host can apply the MCP remember
    * policy to its synchronous tool guard without restarting the plugin. */
   onPreferencesSaved?: (preferences: UiPreferences) => void;
+  /** Live adapter health, injected by isolated fixtures instead of assuming
+   * that an installed package means a working per-session gate. */
+  sessionGateStatus?: () => SessionGateStatus;
   /** Authorities (host names, optionally with a port) this process serves in
    * addition to loopback. The host passes its own bound origin here; a reverse
    * proxy deployment can add its public name through
@@ -439,7 +443,11 @@ export function makeManagerRoutes(options: ManagerApiOptions = {}): WebRoute[] {
             writeJson(res, 400, { ok: false, error: "sessionId must be a non-empty string" });
             return;
           }
-          writeJson(res, 200, { ok: true, value: { sessionId, enabled: isSessionOpenVikingEnabled(sessionId) } });
+          const status = (options.sessionGateStatus ?? getSessionGateStatus)();
+          writeJson(res, 200, { ok: true, value: {
+            sessionId, enabled: isSessionOpenVikingEnabled(sessionId), available: status.available,
+            ...(!status.available ? { reason: status.reason } : {}),
+          } });
           return;
         }
         if (req.method !== "PUT") {
@@ -457,8 +465,15 @@ export function makeManagerRoutes(options: ManagerApiOptions = {}): WebRoute[] {
             writeJson(res, 400, { ok: false, error: "enabled must be a boolean" });
             return;
           }
+          const status = (options.sessionGateStatus ?? getSessionGateStatus)();
+          if (!status.available) {
+            writeJson(res, 409, { ok: false, code: "session-gate-unavailable", error: "The OpenViking session gate is unavailable", value: {
+              sessionId, enabled: isSessionOpenVikingEnabled(sessionId), available: false, reason: status.reason,
+            } });
+            return;
+          }
           setOpenVikingEnabled(sessionId, (body as { enabled: boolean }).enabled);
-          writeJson(res, 200, { ok: true, value: { sessionId, enabled: isSessionOpenVikingEnabled(sessionId) } });
+          writeJson(res, 200, { ok: true, value: { sessionId, enabled: isSessionOpenVikingEnabled(sessionId), available: true } });
         } catch (error) {
           writeJson(res, 400, { ok: false, error: error instanceof Error ? error.message : "Unable to update the session toggle" });
         }

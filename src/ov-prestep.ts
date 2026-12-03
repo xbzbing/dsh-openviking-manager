@@ -1,7 +1,7 @@
 /** Identifies messages the official OpenViking memory plugin injects through
  * the `agent/pre-step` waterfall. Mirrors `OPENVIKING_PLUGIN_SOURCE` and the
- * `source.kind === "plugin"` tagging in @openviking/dsh-memory-plugin
- * (runtime.mjs pluginMessage / capture.mjs). */
+ * producer-owned source kind in @openviking/dsh-memory-plugin. Legacy
+ * sessions still carry kind="plugin" plus the plugin name. */
 
 export const OPENVIKING_PLUGIN_SOURCE = "openviking-memory";
 
@@ -10,7 +10,9 @@ export interface MaybeSourcedMessage {
 }
 
 export function isOpenVikingInjectedMessage(message: MaybeSourcedMessage): boolean {
-  return message?.source?.kind === "plugin" && message.source.plugin === OPENVIKING_PLUGIN_SOURCE;
+  const source = message?.source;
+  return source?.kind === `plugin:${OPENVIKING_PLUGIN_SOURCE}`
+    || (source?.kind === "plugin" && source.plugin === OPENVIKING_PLUGIN_SOURCE);
 }
 
 export function stripOpenVikingInjectedMessages<T extends MaybeSourcedMessage>(

@@ -21,7 +21,7 @@ test("uses Simplified Chinese when the browser language is Chinese", async ({ pa
       return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true, value: { showInputToggle: true } }));
     }
     if (req.url?.startsWith("/plugins/dsh-openviking-manager/api/session-toggle") && req.method === "GET") {
-      return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true, value: { sessionId: "standalone-session", enabled: true } }));
+      return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true, value: { sessionId: "standalone-session", enabled: true, available: true } }));
     }
     res.writeHead(404).end();
   });
