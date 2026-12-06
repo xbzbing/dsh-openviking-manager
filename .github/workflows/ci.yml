@@ -33,8 +33,14 @@ jobs:
           node-version: ${{ matrix.node }}
           cache: npm
 
-      - name: Install
-        run: npm ci
+      - name: Pin npm
+        run: npm install --global npm@11.21.3 --ignore-scripts
+
+      - name: Install without dependency hooks
+        run: npm ci --ignore-scripts
+
+      - name: Audit dependencies
+        run: npm audit
 
       - name: Cache Playwright browsers
         uses: actions/cache@v6
