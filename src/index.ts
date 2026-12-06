@@ -22,6 +22,7 @@ import { SessionAdmissionRegistry, type AdmissionSession } from "./session-admis
 import type { FlowPolicy } from "./openviking-flow-gate.js";
 import { createNativeOpenVikingReader, type NativeReadAgent } from "./openviking-native-read.js";
 import { nativeReadBindings } from "./openviking-read-bindings.js";
+import { officialConfigBinding } from "./openviking-config-bindings.js";
 import { readOnlyOpenVikingToolDenial } from "./ov-read-tool-policy.js";
 import { loadSessionModesSync, saveSessionMode } from "./session-mode-preferences.js";
 import type { MemoryAdmission, MemoryMode } from "./session-admission.js";
@@ -145,16 +146,13 @@ export function apply(ctx: Context): void {
   const host = ctx as unknown as HostContext;
   const preferencesPath = resolveUiPreferencesPath();
   const configuredModes = new Map<string, MemoryMode>();
-  const admission = new SessionAdmissionRegistry(isSessionOpenVikingEnabled, id => configuredModes.get(id));
   let preferenceError = false;
+  const failedPreferencePolicy: MemoryAdmission = { mode: "read-only", reason: "preferences-unavailable", canRead: true, canWrite: false };
+  const admission = new SessionAdmissionRegistry(isSessionOpenVikingEnabled, id => configuredModes.get(id), () => preferenceError ? failedPreferencePolicy : undefined);
   try {
     for (const [id, mode] of Object.entries(loadSessionModesSync(preferencesPath))) configuredModes.set(id, mode);
   } catch { preferenceError = true; }
-  const failedPreferencePolicy: MemoryAdmission = { mode: "read-only", reason: "preferences-unavailable", canRead: true, canWrite: false };
-  const policyFor = (id: string, event: string, subagent = false): MemoryAdmission => {
-    const policy = admission.forEvent(id, event, subagent);
-    return preferenceError && policy.mode !== "off" ? failedPreferencePolicy : policy;
-  };
+  const policyFor = (id: string, event: string, subagent = false): MemoryAdmission => admission.forEvent(id, event, subagent);
   // Legacy initialize/profile/recall share session creation and pending replay
   // with writes. Without a native read-only seam, only full admits any runtime
   // work. Consume the same persisted/derived policy and step snapshot as flow;
@@ -170,8 +168,13 @@ export function apply(ctx: Context): void {
   let readerReloading = false;
   const activeOfficialFiber = (): PublicFiber | undefined => {
     try {
-      if (!gateStatus().available || resolvedOpenVikingAdapter.kind !== "flow") return undefined;
-      const runtime = host.registry?.get?.(resolvedOpenVikingAdapter.plugin);
+      if (!officialConfigBinding) return undefined;
+      const runtime = host.registry?.get?.(officialConfigBinding.plugin);
+      let another = false;
+      host.registry?.forEach?.(candidate => {
+        if (candidate.name === "openviking-memory" && candidate !== runtime) another = true;
+      });
+      if (another) return undefined;
       const fibers = runtime?.fibers;
       if (!fibers || typeof (fibers as Iterable<unknown>)[Symbol.iterator] !== "function") return undefined;
       // Fiber.config and Fiber.state are public Cordis instance properties.
@@ -180,8 +183,9 @@ export function apply(ctx: Context): void {
       return active.length === 1 ? active[0] : undefined;
     } catch { return undefined; }
   };
+  const activeNativeFiber = () => gateStatus().available && resolvedOpenVikingAdapter.kind === "flow" ? activeOfficialFiber() : undefined;
   const officialInput = (): unknown | undefined => {
-    const fiber = activeOfficialFiber();
+    const fiber = activeNativeFiber();
     return !readerReloading && fiber && fiber === trackedFiber ? fiber.config ?? {} : undefined;
   };
   const makeReader = () => nativeReadBindings ? createNativeOpenVikingReader({
@@ -189,11 +193,11 @@ export function apply(ctx: Context): void {
   }) : undefined;
   let reader = makeReader();
   const resetReader = () => {
-    trackedFiber = activeOfficialFiber();
+    trackedFiber = activeNativeFiber();
     reader?.dispose();
     reader = makeReader();
   };
-  const ensureReader = () => { if (activeOfficialFiber() !== trackedFiber) resetReader(); };
+  const ensureReader = () => { if (activeNativeFiber() !== trackedFiber) resetReader(); };
   const nativeAgent = (agent: AgentLike): NativeReadAgent | undefined =>
     agent.session?.id && agent.session.header && typeof agent.status === "string" ? agent as NativeReadAgent : undefined;
   const flowPolicy: FlowPolicy = {
@@ -284,14 +288,34 @@ export function apply(ctx: Context): void {
       workspacePaths: () => workspacePathsOf(host),
       allowedHosts: allowedHostsOf(host),
       preferencesPath,
+      commitContext: () => {
+        const fiber = !readerReloading && activeOfficialFiber();
+        const input = fiber && fiber.config;
+        return officialConfigBinding && input && typeof input === "object" && !Array.isArray(input)
+          ? { input: input as Record<string, unknown>, officialPackageDir: officialConfigBinding.officialPackageDir, cwd: process.cwd() }
+          : undefined;
+      },
       sessionAdmission: {
         get: id => policyFor(id, "agent/created"),
+        preview: (id, mode) => admission.preview(id, mode),
         setMode: async (id, mode) => {
           await saveSessionMode(preferencesPath, id, mode);
-          if (mode === "full") configuredModes.delete(id); else configuredModes.set(id, mode);
-          admission.setMode(id, mode);
+          try {
+            // Read the complete repaired table before publishing any capability
+            // change. A failed verification never lifts the fail-closed latch.
+            const loaded = loadSessionModesSync(preferencesPath);
+            configuredModes.clear();
+            for (const [sessionId, selected] of Object.entries(loaded)) configuredModes.set(sessionId, selected);
+            preferenceError = false;
+          } catch (error) { preferenceError = true; throw error; }
         },
-        readOnlyAvailable: () => !preferenceError && !readerReloading && Boolean(reader && gateStatus().available && gateStatus().kind === "flow" && activeOfficialFiber()),
+        readOnlyAvailable: id => {
+          ensureReader();
+          if (preferenceError || readerReloading || !reader || !gateStatus().available || gateStatus().kind !== "flow" || !activeNativeFiber()) return false;
+          const agent = id ? liveAgents.get(id) : undefined;
+          const native = agent && nativeAgent(agent);
+          return !native || reader.status(native).kind === "ready";
+        },
       },
       onPreferencesSaved: (preferences) => {
         rememberPolicy.blocked = preferences.disableMcpRemember;

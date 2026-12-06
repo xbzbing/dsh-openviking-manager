@@ -40,10 +40,9 @@ await writeFile(process.env.OPENVIKING_CLI_CONFIG_FILE, JSON.stringify({ url: en
 await writeFile(process.env.OPENVIKING_CONFIG_FILE, "{}");
 const entry = process.env.OPENVIKING_OFFICIAL_ENTRY || import.meta.resolve("@openviking/dsh-memory-plugin");
 const { default: host } = await import(new URL("host.mjs", entry));
-const { runStage } = await import(new URL("shared/flow/index.mjs", entry));
 const { resolveConfig } = await import(new URL("config.mjs", entry));
 const { profileBlock, archiveBlock } = await import(new URL("shared/flow/start.mjs", entry));
-const { enqueueAgentPending, replayAgentPending, makeAgentFetchJSON, shouldBypassAgent } = await import(new URL("shared/agent-hook-runtime.mjs", entry));
+const { enqueueAgentPending, replayAgentPending, makeAgentFetchJSON, shouldBypassAgent, recallDetailsForPrompt } = await import(new URL("shared/agent-hook-runtime.mjs", entry));
 const { isCaptureEnabled } = await import(new URL("shared/capture-utils.mjs", entry));
 // The official producer guarantees a valid shared pending write. Verify a
 // positive replay control afterwards so an invalid queue cannot fake zero.
@@ -55,13 +54,13 @@ const { createNativeOpenVikingReader } = await import(process.env.OPENVIKING_NAT
 const input = { endpoint, apiKey: "dummy", mcpEnabled: false, skillCatalog: false, workspacePeer: false, peerSource: "none", recallLedger: false, recallCompress: "off", recallQueryExpansion: "off", recallDedupTurns: 0, autoRecall: true, autoCapture: true, timeoutMs: 3000, debug: false };
 const originalRead = host.read;
 let humanStages = 0, humanProfileExtraReads = 0;
-const trackedRunStage = (nativeHost, event, payload, options) => {
-  if (event === "agent/pre-step" && payload.prompt?.startsWith("human readonly turn ")) humanStages += 1;
-  return runStage(nativeHost, event, payload, options);
+const trackedRecall = (fetchJSON, cfg, prompt, cwd, log, options) => {
+  if (prompt.startsWith("human readonly turn ")) humanStages += 1;
+  return recallDetailsForPrompt(fetchJSON, cfg, prompt, cwd, log, options);
 };
-const reader = createNativeOpenVikingReader({ host, originalRead, runStage: trackedRunStage, resolveConfig, profileBlock, archiveBlock, makeAgentFetchJSON, shouldBypassAgent, getInput: () => input });
+const reader = createNativeOpenVikingReader({ host, originalRead, recallDetailsForPrompt: trackedRecall, resolveConfig, profileBlock, archiveBlock, makeAgentFetchJSON, shouldBypassAgent, getInput: () => input });
 const archiveInput = { ...input, resumeArchiveInject: true };
-const archiveReader = createNativeOpenVikingReader({ host, originalRead, runStage, resolveConfig, profileBlock, archiveBlock, makeAgentFetchJSON, shouldBypassAgent, getInput: () => archiveInput });
+const archiveReader = createNativeOpenVikingReader({ host, originalRead, recallDetailsForPrompt, resolveConfig, profileBlock, archiveBlock, makeAgentFetchJSON, shouldBypassAgent, getInput: () => archiveInput });
 const a = { session: { id: "real-native-child", header: { cwd: process.cwd(), origin: "subagent" } }, status: "idle", ctx: {} };
 const message = (kind, text) => ({ role: "user", source: { kind }, content: [{ type: "text", text }] });
 try {
@@ -69,7 +68,7 @@ try {
   assert.equal(isCaptureEnabled({ ...resolveConfig(input, process.env, process.cwd()), autoCapture: false, syncTurns: false }), false);
   for (const disabled of [{ enabled: false }, { skipSubagentSessions: true }, { bypassSession: true }, { bypassSessionPatterns: ["real-native-*"] }]) {
     const disabledInput = { ...input, ...disabled };
-    const disabledReader = createNativeOpenVikingReader({ host, originalRead, runStage, resolveConfig, profileBlock, archiveBlock, makeAgentFetchJSON, shouldBypassAgent, getInput: () => disabledInput });
+    const disabledReader = createNativeOpenVikingReader({ host, originalRead, recallDetailsForPrompt, resolveConfig, profileBlock, archiveBlock, makeAgentFetchJSON, shouldBypassAgent, getInput: () => disabledInput });
     const before = requests.length;
     assert.deepEqual(await disabledReader.read("agent/created", a, { source: "startup" }), { kind: "unavailable", reason: "disabled" });
     assert.equal(requests.length, before, "official disabled/bypass configuration must not issue any profile HTTP");

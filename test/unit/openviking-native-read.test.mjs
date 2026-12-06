@@ -25,11 +25,11 @@ after(async () => {
 const agent = id => ({ session: { id, header: { cwd: workspace, origin: "subagent" } }, status: "idle", ctx: {} });
 const message = (kind, text) => ({ role: "user", source: { kind }, content: [{ type: "text", text }] });
 function fixture(extra = {}) {
-  const calls = [], emissions = [], configs = [];
+  const calls = [], emissions = [], configs = [], profiles = [], meta = {};
   const input = { endpoint: "https://example.invalid", apiKey: "dummy", autoCapture: true, nested: { keep: true } };
   const host = {
     events: { "agent/created": "start", "agent/pre-step": "prompt" },
-    read(event, payload) { assert.equal(this, host); return { sessionId: payload.session_id, cwd: payload.cwd, prompt: payload.prompt, note: "must not capture" }; },
+    read(event, payload) { assert.equal(this, host); meta.payload = payload; meta.read = { sessionId: payload.session_id, cwd: payload.cwd, prompt: payload.prompt, note: "must not capture" }; return meta.read; },
     emit(event, output, payload) { assert.equal(this, host); const result = { event, text: output.context, source: { kind: "plugin:openviking-memory" } }; emissions.push({ result, payload }); return result; },
   };
   const originalRead = host.read;
@@ -37,13 +37,13 @@ function fixture(extra = {}) {
   const options = {
     host, originalRead, getInput: () => input,
     resolveConfig(value, env, cwd) { configs.push({ value, env, cwd }); return resolved; },
-    async runStage(clone, event, payload, { cfg }) { calls.push({ clone, event, payload, cfg, read: clone.read(event, payload) }); return { context: "OFFICIAL_CONTEXT" }; },
+    async recallDetailsForPrompt(fetchJSON, cfg, prompt, cwd, log, recallOptions) { calls.push({ event: "agent/pre-step", payload: meta.payload, cfg, read: meta.read, fetchJSON, cwd, log, recallOptions }); assert.equal(prompt, meta.payload.prompt); return { block: "OFFICIAL_CONTEXT" }; },
     makeAgentFetchJSON: () => ({ fetchJSON: () => {} }),
     shouldBypassAgent: () => false,
-    async profileBlock(ctx) { calls.push({ clone: ctx.host, event: ctx.event, payload: ctx.payload, cfg: ctx.cfg, read: ctx.read }); return "OFFICIAL_CONTEXT"; },
+    async profileBlock(ctx) { profiles.push(ctx); if (ctx.event === "agent/created") calls.push({ clone: ctx.host, event: ctx.event, payload: ctx.payload, cfg: ctx.cfg, read: ctx.read }); return "OFFICIAL_PROFILE"; },
     ...extra,
   };
-  return { reader: createNativeOpenVikingReader(options), calls, emissions, configs, host, originalRead, input, resolved };
+  return { reader: createNativeOpenVikingReader(options), calls, emissions, configs, profiles, meta, host, originalRead, input, resolved };
 }
 
 test("compilable baseline rejects unsupported events and absent live input without fallback", async () => {
@@ -94,13 +94,13 @@ test("successful pure profile needs no compaction marker on two human turns, but
   const prompts = f.calls.filter(call => call.event === "agent/pre-step");
   assert.equal(prompts.length, 2);
   assert.ok(prompts.every(call => !Object.hasOwn(call.read, "compaction")), "a successfully delivered pure profile must not cause first-turn duplicate profile refresh");
-  assert.notEqual(prompts[0].read.eventId, prompts[1].read.eventId, "native invocation dedup still uses private unique ids");
+  assert.equal(f.profiles.length, 1, "recall success does not trigger another profile read");
   assert.equal(JSON.stringify(messages), before);
   f.reader.invalidateProfile(a);
   await f.reader.read("agent/pre-step", a, { messages: [message("user", "human turn after compact")] });
   await f.reader.read("agent/pre-step", a, { messages: [message("user", "next human turn after compact")] });
-  assert.equal(typeof f.calls[3].read.compaction, "string");
-  assert.equal(f.calls[3].read.compaction, f.calls[4].read.compaction, "pending profile retries retain one opaque revision, not alternating turn markers");
+  assert.equal(f.profiles.length, 2, "the pure profile helper acknowledges exactly one refreshed profile");
+  assert.ok(f.calls.slice(3).every(call => !Object.hasOwn(call.read, "compaction")), "do not manufacture mixed-flow acknowledgement markers");
 });
 
 test("only known real task text blocks form prompt; actual sources and original messages remain unchanged", async () => {
@@ -114,15 +114,18 @@ test("only known real task text blocks form prompt; actual sources and original 
   assert.equal(f.calls[0].payload.messages, messages);
 });
 
-test("only frozen first configuration is used; changing public fiber input fails closed", async () => {
+test("the frozen configuration stays stable until a public input revision resolves a new snapshot", async () => {
   const f = fixture(), a = agent("snapshot");
   await f.reader.read("agent/created", a);
   await f.reader.read("agent/pre-step", a, { messages: [message("schedule", "work")] });
   assert.equal(f.configs.length, 1, "do not reread file/env mid-session or pretend to access official cached config");
   assert.notEqual(f.configs[0].value, f.input);
   f.input.endpoint = "https://new.invalid";
-  assert.deepEqual(await f.reader.read("agent/pre-step", a, { messages: [message("schedule", "other")] }), { kind: "unavailable", reason: "config-changed" });
-  assert.equal(f.calls.length, 2);
+  assert.deepEqual(f.reader.status(a), { kind: "unavailable", reason: "config-changed" });
+  assert.equal((await f.reader.read("agent/pre-step", a, { messages: [message("schedule", "other")] })).kind, "ready");
+  assert.equal(f.calls.length, 3);
+  assert.equal(f.configs.length, 2);
+  assert.equal(f.configs[1].value.endpoint, "https://new.invalid");
 });
 
 test("nested public input and session cwd revisions invalidate snapshots without leaking config", async () => {
@@ -130,12 +133,14 @@ test("nested public input and session cwd revisions invalidate snapshots without
   await f.reader.read("agent/created", a);
   f.input.nested.keep = false;
   const changed = await f.reader.read("agent/pre-step", a, { messages: [message("schedule", "new task")] });
-  assert.deepEqual(changed, { kind: "unavailable", reason: "config-changed" });
+  assert.equal(changed.kind, "ready");
   assert.doesNotMatch(JSON.stringify(changed), /dummy|https:|apiKey/);
   f.input.nested.keep = true;
   a.session.header.cwd = root;
-  assert.deepEqual(await f.reader.read("agent/created", a), { kind: "unavailable", reason: "config-changed" });
-  assert.equal(f.calls.length, 1);
+  assert.deepEqual(f.reader.status(a), { kind: "unavailable", reason: "config-changed" });
+  assert.equal((await f.reader.read("agent/created", a)).kind, "ready");
+  assert.equal(f.configs.length, 3);
+  assert.equal(f.configs[2].cwd, root);
 });
 
 test("env snapshot is fixed at reader creation and resolution receives deeply frozen input", async () => {
@@ -157,11 +162,12 @@ test("env snapshot is fixed at reader creation and resolution receives deeply fr
 });
 
 test("policy changes do not retroactively alter the caller's captured step admission", async () => {
-  let complete;
+  let complete, entered;
+  const pendingRead = new Promise(done => { entered = done; });
   const policy = { enabled: true }, snapshot = { enabled: policy.enabled };
-  const f = fixture({ runStage: async () => { await new Promise(done => { complete = done; }); return { context: "ADMITTED_STEP_CONTEXT" }; } });
+  const f = fixture({ recallDetailsForPrompt: async () => { await new Promise(done => { complete = done; entered(); }); return { block: "ADMITTED_STEP_CONTEXT" }; } });
   const pending = f.reader.read("agent/pre-step", agent("snapshot-step"), { messages: [message("schedule", "admitted task")], isCurrent: () => snapshot.enabled });
-  await Promise.resolve();
+  await pendingRead;
   policy.enabled = false;
   complete();
   assert.equal((await pending).kind, "ready");
@@ -169,7 +175,7 @@ test("policy changes do not retroactively alter the caller's captured step admis
 });
 
 test("already-aborted requests and internal failures expose only bounded state", async () => {
-  const f = fixture({ runStage: async () => { throw new Error("SECRET_API_KEY_failure"); } });
+  const f = fixture({ recallDetailsForPrompt: async () => { throw new Error("SECRET_API_KEY_failure"); } });
   const controller = new AbortController();
   controller.abort();
   assert.deepEqual(await f.reader.read("agent/pre-step", agent("aborted"), { messages: [message("schedule", "task")], signal: controller.signal }), { kind: "unavailable", reason: "cancelled" });
@@ -180,10 +186,11 @@ test("already-aborted requests and internal failures expose only bounded state",
 });
 
 test("mid-flight input revision rejects old completion without emitting config or credentials", async () => {
-  let complete;
-  const f = fixture({ runStage: async () => { await new Promise(done => { complete = done; }); return { context: "OLD_ENDPOINT_RESULT" }; } });
+  let complete, entered;
+  const pendingRead = new Promise(done => { entered = done; });
+  const f = fixture({ recallDetailsForPrompt: async () => { await new Promise(done => { complete = done; entered(); }); return { block: "OLD_ENDPOINT_RESULT" }; } });
   const pending = f.reader.read("agent/pre-step", agent("input-revision"), { messages: [message("schedule", "task")] });
-  await Promise.resolve();
+  await pendingRead;
   f.input.endpoint = "https://new.invalid";
   complete();
   assert.deepEqual(await pending, { kind: "unavailable", reason: "config-changed" });
@@ -198,7 +205,7 @@ test("late cwd changes reject old profile and recall completions without rewriti
       await new Promise(done => { complete = done; });
       return "OLD_CWD_CONTEXT";
     };
-    const f = fixture({ profileBlock: ctx => wait(ctx.payload), runStage: async (_host, _event, payload) => ({ context: await wait(payload) }) });
+    const f = fixture({ profileBlock: ctx => wait(ctx.payload), recallDetailsForPrompt: async () => ({ block: "RECALL" }) });
     const a = agent(`cwd-${event}`);
     const messages = [message("agent-message", "real delegated task")];
     const before = JSON.stringify(messages);
@@ -213,20 +220,48 @@ test("late cwd changes reject old profile and recall completions without rewriti
     assert.equal(captured.resumed, "resume");
     assert.equal(captured.messages, messages);
     assert.equal(JSON.stringify(messages), before);
-    assert.deepEqual(await f.reader.read(event, a, { messages }), { kind: "unavailable", reason: "config-changed" });
-    assert.equal(f.configs.length, 1, "new cwd requires caller reload, not silent snapshot replacement");
+    const recovered = f.reader.read(event, a, { messages });
+    await Promise.resolve();
+    complete();
+    assert.equal((await recovered).kind, "ready");
+    assert.equal(f.configs.length, 2, "the subsequent invocation resolves current cwd without reusing the rejected config");
   }
 });
 
-test("compaction refresh is opaque and cannot be set by message source, payload fields or task text", async () => {
+test("a late recall from an old cwd is discarded before a fresh current-cwd invocation recovers", async () => {
+  let release, entered;
+  const pendingRead = new Promise(done => { entered = done; });
+  let first = true;
+  const f = fixture({ recallDetailsForPrompt: async (_fetchJSON, _cfg, _prompt, cwd) => {
+    if (first) { first = false; assert.equal(cwd, workspace); entered(); await new Promise(done => { release = done; }); }
+    return { block: cwd === workspace ? "OLD_RECALL" : "NEW_RECALL" };
+  } });
+  const a = agent("late-recall-cwd");
+  await f.reader.read("agent/created", a);
+  const delivered = f.emissions.length;
+  const old = f.reader.read("agent/pre-step", a, { messages: [message("agent-message", "task")] });
+  await pendingRead;
+  a.session.header.cwd = root;
+  assert.deepEqual(f.reader.status(a), { kind: "unavailable", reason: "config-changed" });
+  release();
+  assert.deepEqual(await old, { kind: "unavailable", reason: "config-changed" });
+  assert.equal(f.emissions.length, delivered, "old-cwd recall is not emitted");
+  const fresh = await f.reader.read("agent/pre-step", a, { messages: [message("agent-message", "task")] });
+  assert.match(fresh.message.text, /NEW_RECALL/);
+  assert.doesNotMatch(fresh.message.text, /OLD_RECALL/);
+  assert.equal(f.configs[1].cwd, root);
+  assert.equal(f.reader.status(a).kind, "ready");
+});
+
+test("profile refresh acknowledgement cannot be set by message source, payload fields or task text", async () => {
   const f = fixture(), a = agent("compact");
   await f.reader.read("agent/pre-step", a, { messages: [message("agent-message", "first")], compaction: "MODEL_MARKER", nonce: "MODEL_NONCE" });
   f.reader.invalidateProfile(a);
   await f.reader.read("agent/pre-step", a, { messages: [message("schedule", "second")], compaction: "MODEL_MARKER" });
   assert.equal(f.calls.length, 2);
-  assert.equal(typeof f.calls[0].read.compaction, "string");
-  assert.notEqual(f.calls[0].read.compaction, f.calls[1].read.compaction);
-  assert.notEqual(f.calls[1].read.compaction, "MODEL_MARKER");
+  assert.equal(f.profiles.length, 2);
+  assert.ok(f.calls.every(call => !Object.hasOwn(call.read, "compaction")), "model marker never controls native profile acknowledgement");
+  assert.equal((await f.reader.read("agent/pre-step", a, { messages: [] })).message, undefined, "a delivered pure profile is not injected again on an empty continuation");
 });
 
 test("compacted empty batches run only the native profile start, without a fake prompt or query", async () => {
@@ -236,11 +271,11 @@ test("compacted empty batches run only the native profile start, without a fake 
   const messages = [message("plugin:other", "not a task")];
   const result = await f.reader.read("agent/pre-step", a, { messages });
   assert.ok(result.message, "compacted empty batch still needs its native profile");
-  assert.equal(f.calls.length, 2);
-  assert.equal(f.calls[1].event, "agent/created");
-  assert.equal(f.calls[1].payload.prompt, undefined, "no constant or fabricated human query");
-  assert.equal(f.calls[1].payload.messages, messages);
-  assert.equal(f.calls[1].read.resumed, "compact", "internal native context refresh defeats duplicate-start suppression, not model source spoofing");
+  assert.equal(f.profiles.length, 2);
+  assert.equal(f.calls.length, 1, "empty refresh does not call native recall");
+  assert.equal(f.profiles[1].payload.prompt, undefined, "no constant or fabricated human query");
+  assert.equal(f.profiles[1].payload.messages, messages);
+  assert.equal(f.profiles[1].read.resumed, undefined, "pure profile refresh needs no spoofed resume metadata");
   assert.equal(f.emissions[1].result.event, "agent/pre-step");
 });
 
@@ -258,22 +293,24 @@ test("archive-only success never clears pending profile, and an unavailable arch
   assert.equal(missing.emissions.length, 0);
 });
 
-test("pending step cancelled or invalidated cannot emit; failed delivery retains refresh revision for retry", async () => {
-  let complete;
-  const f = fixture({ runStage: async (host, event, payload) => { f.calls.push(host.read(event, payload)); await new Promise(done => { complete = done; }); return { context: "LATE_CONTEXT" }; } });
+test("pending step cancelled or invalidated cannot emit; failed delivery retains pure profile for retry", async () => {
+  let complete, entered;
+  let pendingRead = new Promise(done => { entered = done; });
+  const f = fixture({ recallDetailsForPrompt: async () => { f.calls.push(f.meta.read); await new Promise(done => { complete = done; entered(); }); return { block: "LATE_CONTEXT" }; } });
   const a = agent("cancel"), signal = new AbortController();
   let current = true;
   const pending = f.reader.read("agent/pre-step", a, { messages: [message("schedule", "work")], signal: signal.signal, isCurrent: () => current });
-  await Promise.resolve();
+  await pendingRead;
   assert.equal(typeof complete, "function", "native read must actually become pending");
-  const marker = f.calls[0].compaction;
+  assert.equal(f.profiles.length, 1);
   current = false;
   complete();
   assert.deepEqual(await pending, { kind: "unavailable", reason: "cancelled" });
   assert.equal(f.emissions.length, 0);
+  pendingRead = new Promise(done => { entered = done; });
   const retry = f.reader.read("agent/pre-step", a, { messages: [message("schedule", "retry")] });
-  await Promise.resolve();
-  assert.notEqual(f.calls[1].compaction, marker, "official hook-state may have acknowledged discarded profile, so retry needs a fresh marker");
+  await pendingRead;
+  assert.equal(f.profiles.length, 2, "discarded delivery must retry the profile even for the same query");
   complete();
   assert.equal((await retry).kind, "ready");
   assert.equal(f.emissions.length, 1);
@@ -290,6 +327,114 @@ test("unload generation rejects late completion and emits nothing", async () => 
   assert.deepEqual(await pending, { kind: "unavailable", reason: "disposed" });
   assert.equal(f.emissions.length, 0);
 });
+
+test("a superseded read cannot re-mark an already delivered newer profile as pending", async () => {
+  let release, entered;
+  const waiting = new Promise(done => { entered = done; });
+  let first = true;
+  const f = fixture({ recallDetailsForPrompt: async () => {
+    if (first) { first = false; entered(); await new Promise(done => { release = done; }); }
+    return { block: "RECALL" };
+  } });
+  const a = agent("superseded-profile");
+  const old = f.reader.read("agent/pre-step", a, { messages: [message("user", "old")] });
+  await waiting;
+  assert.equal((await f.reader.read("agent/pre-step", a, { messages: [message("user", "new")] })).kind, "ready");
+  const deliveredProfiles = f.profiles.length;
+  release();
+  assert.equal((await old).kind, "unavailable");
+  assert.equal((await f.reader.read("agent/pre-step", a, { messages: [] })).message, undefined);
+  assert.equal(f.profiles.length, deliveredProfiles, "late cancellation must not invalidate a newer profile acknowledgement");
+});
+
+test("direct native recall preserves the official compressor and session-aware configuration", async () => {
+  const f = fixture(), a = agent("compressor-context"), controller = new AbortController();
+  Object.assign(f.resolved, { recallLedger: true, recallQueryExpansion: "auto", recallQueryFilters: [{ match: "task" }] });
+  const compressor = { marker: "official compressor" };
+  let compressedContext;
+  f.host.compress = async (cfg, log, ctx) => { compressedContext = ctx; assert.equal(cfg, ctx.cfg); assert.equal(log, ctx.log); return compressor; };
+  const task = message("agent-message", "task");
+  await f.reader.read("agent/pre-step", a, { messages: [task], signal: controller.signal });
+  const call = f.calls[0];
+  assert.equal(call.recallOptions.sessionId, a.session.id);
+  assert.equal(call.recallOptions.runCompressor, compressor);
+  assert.equal(call.cfg.recallLedger, true);
+  assert.equal(call.cfg.recallQueryExpansion, "auto");
+  assert.deepEqual(call.cfg.recallQueryFilters, f.resolved.recallQueryFilters);
+  assert.equal(compressedContext.payload.agent, a);
+  assert.equal(compressedContext.payload.signal, controller.signal);
+  assert.equal(compressedContext.payload.messages[0], task);
+  assert.equal(call.cfg.autoCapture, false);
+});
+
+test("the last delivered same-query recall is reused without storing failed or cancelled results", async () => {
+  const f = fixture(), a = agent("same-query");
+  const first = await f.reader.read("agent/pre-step", a, { messages: [message("user", "repeat this task")] });
+  const second = await f.reader.read("agent/pre-step", a, { messages: [message("user", "repeat this task")] });
+  assert.match(first.message.text, /OFFICIAL_CONTEXT/);
+  assert.match(second.message.text, /OFFICIAL_CONTEXT/);
+  assert.equal(f.calls.length, 1, "preserve official prompt's same-query recall reuse with one bounded per-agent entry");
+  assert.equal(f.profiles.length, 1);
+});
+
+test("same-query cache excludes cancelled results and has a fixed retained byte budget", async () => {
+  const controller = new AbortController();
+  let calls = 0;
+  const f = fixture({ recallDetailsForPrompt: async () => {
+    if (++calls === 1) controller.abort();
+    return { block: "RECALL" };
+  } });
+  const a = agent("cancel-cache"), messages = [message("user", "task")];
+  assert.equal((await f.reader.read("agent/pre-step", a, { messages, signal: controller.signal })).kind, "unavailable");
+  assert.equal((await f.reader.read("agent/pre-step", a, { messages })).kind, "ready");
+  assert.equal(calls, 2, "cancelled same-query results cannot enter the delivered cache");
+  let largeCalls = 0;
+  const large = fixture({ recallDetailsForPrompt: async () => { largeCalls++; return { block: "x".repeat(256 * 1024) }; } });
+  const b = agent("large-cache");
+  for (let i = 0; i < 2; i++) assert.equal((await large.reader.read("agent/pre-step", b, { messages })).kind, "ready");
+  assert.equal(largeCalls, 2, "oversized context is delivered but not retained in the per-agent cache");
+});
+
+for (const held of ["profile", "archive", "compressor"]) {
+  for (const cancellation of ["abort", "dispose"]) {
+    test(`${cancellation} during ${held} does not dispatch a new native read stage after settlement`, async () => {
+      let entered, release;
+      const started = new Promise(done => { entered = done; });
+      let holdOnce = true;
+      const stages = [];
+      const stage = async name => {
+        stages.push(name);
+        if (name === held && holdOnce) { holdOnce = false; entered(); await new Promise(done => { release = done; }); }
+      };
+      const f = fixture({
+        profileBlock: async () => { await stage("profile"); return "OFFICIAL_PROFILE"; },
+        archiveBlock: async () => { await stage("archive"); return "EXISTING_ARCHIVE"; },
+        recallDetailsForPrompt: async () => { await stage("recall"); return { block: "RECALL" }; },
+      });
+      f.resolved.resumeArchiveInject = true;
+      f.host.compress = async () => { await stage("compressor"); return null; };
+      const a = agent(`cancel-${held}-${cancellation}`), controller = new AbortController();
+      const messages = [message("agent-message", "real task")];
+      const pending = f.reader.read("agent/pre-step", a, { messages, signal: controller.signal });
+      await started;
+      const issued = [...stages];
+      if (cancellation === "abort") controller.abort(); else f.reader.dispose();
+      assert.equal((await pending).reason, cancellation === "abort" ? "cancelled" : "disposed");
+      release();
+      await new Promise(done => setImmediate(done));
+      assert.deepEqual(stages, issued, "only already-issued work may finish after cancellation");
+      assert.equal(f.emissions.length, 0);
+      if (cancellation === "abort") {
+        const retry = await f.reader.read("agent/pre-step", a, { messages });
+        assert.match(retry.message.text, /OFFICIAL_PROFILE/);
+        const profileCalls = stages.filter(value => value === "profile").length;
+        assert.equal(profileCalls, 2, "the discarded profile was not acknowledged");
+        assert.equal((await f.reader.read("agent/pre-step", a, { messages: [] })).message, undefined);
+        assert.equal(stages.filter(value => value === "profile").length, profileCalls);
+      }
+    });
+  }
+}
 
 test("real official native stages read child/task profile and recall, refresh after compact and never replay", { timeout: 30000 }, async () => {
   const isolated = join(root, "real");

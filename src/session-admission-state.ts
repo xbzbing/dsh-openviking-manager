@@ -31,6 +31,7 @@ export class SessionAdmissionRegistry {
   constructor(
     private readonly enabled: (id: string) => boolean = () => true,
     private readonly selected: (id: string) => MemoryMode | undefined = () => undefined,
+    private readonly fallback: () => MemoryAdmission | undefined = () => undefined,
   ) {}
 
   private state(id: string): SessionState {
@@ -123,14 +124,25 @@ export class SessionAdmissionRegistry {
   }
 
   live(id: string, subagent = false): MemoryAdmission {
+    return this.resolve(id, subagent);
+  }
+
+  /** Pure prospective policy; full clears the explicit choice and boolean off. */
+  preview(id: string, mode: MemoryMode): MemoryAdmission {
+    return this.resolve(id, false, mode);
+  }
+
+  private resolve(id: string, subagent: boolean, nextMode?: MemoryMode): MemoryAdmission {
     const state = this.states.get(id);
-    return resolveMemoryAdmission({
-      enabled: this.enabled(id),
-      requestedMode: state?.requested ?? this.selected(id),
+    const policy = resolveMemoryAdmission({
+      enabled: nextMode === undefined ? this.enabled(id) : true,
+      requestedMode: nextMode ?? state?.requested ?? this.selected(id),
       origin: subagent ? "subagent" : state?.origin,
       parentMode: this.parentIsOff(id, subagent) ? "off" : undefined,
       automation: state?.automation,
     });
+    const fallback = nextMode === undefined ? this.fallback() : undefined;
+    return fallback && policy.mode !== "off" ? fallback : policy;
   }
 
   private parentIsOff(id: string, subagent: boolean): boolean {

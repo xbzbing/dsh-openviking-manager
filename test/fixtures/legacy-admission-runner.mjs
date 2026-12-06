@@ -9,6 +9,7 @@ import { pathToFileURL } from "node:url";
 const home = process.env.TEST_HOME;
 const scenario = process.env.TEST_SCENARIO;
 const lateChild = scenario === "late-child-with-parent-off";
+const legacyConfig = scenario === "legacy-config";
 assert.equal(homedir(), home);
 const requests = [];
 let forbiddenRequests = 0;
@@ -35,11 +36,12 @@ globalThis.fetch = (input, init) => {
   return fetch(input, { ...init, redirect: "error" });
 };
 await mkdir(process.env.OPENVIKING_HOME, { recursive: true });
-await writeFile(process.env.OPENVIKING_CLI_CONFIG_FILE, JSON.stringify({ url: endpoint, user: "fixture", account: "fixture", api_key: "dummy" }));
-await writeFile(process.env.OPENVIKING_CONFIG_FILE, "{}");
+await writeFile(process.env.OPENVIKING_CLI_CONFIG_FILE, JSON.stringify({ url: endpoint, user: "fixture", account: "fixture", api_key: "dummy",
+  ...(legacyConfig ? { plugin: { dsh: { scoreThreshold: 0.62, recallPeerScope: "actor", peerId: "file-peer" } } } : {}) }));
+await writeFile(process.env.OPENVIKING_CONFIG_FILE, legacyConfig ? '{"dsh":{"recallLimit":17}}' : "{}");
 const preferences = join(process.env.DSH_HOME, "plugin-data", "dsh-openviking-manager", "preferences.json");
 await mkdir(dirname(preferences), { recursive: true });
-const modes = scenario === "persisted-off" ? { subject: "off" }
+const modes = scenario === "persisted-off" || legacyConfig ? { subject: "off" }
   : scenario === "read-only" ? { subject: "read-only" }
   : scenario === "parent-off" || lateChild ? { parent: "off" } : {};
 await writeFile(preferences, scenario === "bad-preferences" ? "{broken" : JSON.stringify({ sessionModes: modes }));
@@ -57,10 +59,14 @@ const handlers = new Map();
 const officialCleanup = [], managerCleanup = [], agentCleanup = [], routes = [], guards = [];
 let cleaning = officialCleanup;
 let runtime;
-const fiber = { name: "openviking-memory" };
+const input = { endpoint, apiKey: "dummy", mcpEnabled: false, autoCapture: true, autoRecall: true, skipSubagentSessions: false, workspacePeer: false, peerSource: "none", skillCatalog: false, recallCompress: "off", recallQueryExpansion: "off", timeoutMs: 3000,
+  ...(legacyConfig ? { peerId: "host-peer" } : {}) };
+const fiber = { name: "openviking-memory", fibers: new Set([{ state: 2, config: input }]) };
+let liveFiber = fiber;
+let registeredPlugin = official;
 const ctx = {
   logger: { warn() {}, debug() {} },
-  registry: { get: key => key === official ? fiber : undefined, forEach: visit => visit(fiber, official) },
+  registry: { get: key => key === registeredPlugin ? liveFiber : undefined, forEach: visit => { if (liveFiber) visit(liveFiber, registeredPlugin); } },
   provide: (name, value) => { if (name === "openvikingMemory") runtime = value; },
   effect: setup => { const dispose = setup(); if (typeof dispose === "function") cleaning.push(dispose); },
   webServer: { register: route => { routes.push(route); return () => {}; }, getOrigin: () => endpoint },
@@ -73,7 +79,7 @@ const ctx = {
     return () => { const at = list.indexOf(fn); if (at >= 0) list.splice(at, 1); };
   },
 };
-official.apply(ctx, { endpoint, apiKey: "dummy", mcpEnabled: false, autoCapture: true, autoRecall: true, skipSubagentSessions: false, workspacePeer: false, peerSource: "none", skillCatalog: false, recallCompress: "off", recallQueryExpansion: "off", timeoutMs: 3000 });
+official.apply(ctx, input);
 cleaning = managerCleanup;
 manager.apply(ctx);
 const emit = async (event, ...args) => { for (const fn of handlers.get(event) ?? []) await fn(...args); };
@@ -104,6 +110,16 @@ const capture = async () => {
   await runtime.states.get(session.id)?.writes;
 };
 const writes = () => requests.filter(r => r.method === "POST").length;
+const getConfig = async suffix => {
+  const target = routes.find(candidate => candidate.path.endsWith(suffix));
+  assert.ok(target, suffix);
+  const req = Readable.from([]);
+  Object.assign(req, { method: "GET", url: `${target.path}?cwd=${encodeURIComponent(home)}`, headers: { host: "127.0.0.1" } });
+  let text = "", status;
+  const res = { setHeader() {}, writeHead: code => { status = code; }, end: value => { text += value; } };
+  await target.handler(req, res);
+  return { status, ...JSON.parse(text) };
+};
 try {
   // Restored sessions do not necessarily emit session/created again. No live
   // agent registry is supplied, so agent/created must hydrate before legacy
@@ -111,7 +127,7 @@ try {
   if (!lateChild) await emit("session/created", session);
   const initial = await toggle();
   assert.equal(initial.status, 200);
-  if (scenario === "persisted-off" || scenario === "parent-off") {
+  if (scenario === "persisted-off" || scenario === "parent-off" || legacyConfig) {
     assert.equal(initial.value.mode, "off");
     assert.equal(initial.value.available, true);
     assert.equal(initial.value.canRead, false);
@@ -121,6 +137,50 @@ try {
     assert.equal(initial.value.available, false);
     assert.equal(initial.value.reason, "read-only-unavailable");
     assert.equal((await toggle("read-only")).status, 409);
+  }
+  if (legacyConfig) {
+    const scope = await getConfig("/recall-scope");
+    assert.equal(scope.status, 200, "legacy config remains independent of unavailable native read-only binding");
+    assert.equal(scope.value.scope, "actor");
+    assert.equal(scope.value.source, "plugin.dsh");
+    const tuning = await getConfig("/recall-tuning");
+    assert.equal(tuning.status, 200);
+    assert.equal(tuning.value.scoreThreshold.value, 0.62);
+    assert.equal(tuning.value.scoreThreshold.source, "plugin.dsh");
+    assert.equal(tuning.value.timeoutMs.value, input.timeoutMs);
+    assert.equal(tuning.value.timeoutMs.source, "host");
+    assert.equal(tuning.value.recallLimit.value, 17);
+    assert.equal(tuning.value.recallLimit.source, "ov.conf");
+    const peer = await getConfig("/recall-peer");
+    assert.equal(peer.status, 200);
+    assert.equal(peer.value.peerId, "host-peer");
+    assert.equal(peer.value.source, "host");
+    assert.equal((await getConfig("/peer-source")).status, 200);
+    const commit = await getConfig("/commit-tuning");
+    assert.equal(commit.status, 200);
+    assert.equal(commit.value.kind, "unavailable", "absent legacy commitIdleSeconds only disables the new commit card");
+    const { officialConfigBinding } = await import(new URL("openviking-config-bindings.js", managerBase));
+    const { nativeReadBindings } = await import(new URL("openviking-read-bindings.js", managerBase));
+    assert.equal(officialConfigBinding.plugin, official);
+    assert.equal(officialConfigBinding.officialPackageDir, process.env.LEGACY_FIXTURE);
+    assert.equal(nativeReadBindings, undefined, "legacy configuration binding never grants native read-only capability");
+    const active = [...fiber.fibers][0];
+    for (const unavailable of ["absent", "ambiguous", "foreign"]) {
+      if (unavailable === "absent") liveFiber = undefined;
+      else if (unavailable === "ambiguous") { liveFiber = fiber; fiber.fibers.add({ state: 2, config: input }); }
+      else {
+        registeredPlugin = await import("@openviking/dsh-memory-plugin");
+        assert.notEqual(registeredPlugin, official);
+        liveFiber = { name: "openviking-memory", fibers: new Set([{ state: 2, config: { peerId: "FOREIGN_CONFIGURATION" } }]) };
+      }
+      const denied = await getConfig("/commit-tuning");
+      assert.equal(denied.status, 200);
+      assert.equal(denied.value.kind, "unavailable", unavailable);
+      assert.doesNotMatch(JSON.stringify(denied), /FOREIGN_CONFIGURATION/);
+      fiber.fibers = new Set([active]);
+    }
+    liveFiber = fiber;
+    registeredPlugin = official;
   }
   await emit("agent/created", { agent, source: lateChild ? "resume" : "startup" });
   if (lateChild) {

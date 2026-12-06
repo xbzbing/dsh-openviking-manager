@@ -3,8 +3,9 @@ import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
 import { mkdir, open, rename, unlink } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { withConfigMutation } from "./config-mutation.js";
+import type { MemoryMode } from "./session-admission.js";
 
-export type SessionMemoryMode = "full" | "read-only" | "off";
+export type SessionMemoryMode = MemoryMode;
 
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_MODE_ENTRIES = 2048;
