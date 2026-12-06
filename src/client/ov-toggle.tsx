@@ -7,11 +7,16 @@ export const DEFAULT_TOGGLE_API_PREFIX = "/plugins/dsh-openviking-manager/api";
 
 interface ToggleEnvelope {
   ok?: boolean;
-  value?: { sessionId?: unknown; enabled?: unknown; available?: unknown };
+  value?: { sessionId?: unknown; enabled?: unknown; available?: unknown; mode?: unknown; canRead?: unknown; canWrite?: unknown };
   code?: string;
 }
 
-type ToggleResult = { kind: "available"; enabled: boolean } | { kind: "unavailable" } | { kind: "failed" };
+type MemoryMode = "full" | "read-only" | "off";
+type ToggleResult = { kind: "available"; enabled: boolean; mode: MemoryMode } | { kind: "unavailable" } | { kind: "failed" };
+
+function isMemoryMode(mode: unknown): mode is MemoryMode {
+  return mode === "full" || mode === "read-only" || mode === "off";
+}
 
 export interface OpenVikingToggleProps {
   sessionId: string;
@@ -40,22 +45,31 @@ async function requestToggle(
   // Unknown or missing availability: a 2xx that cannot prove the gate works.
   if (json.value?.available !== true) return { kind: "unavailable" };
   if (json.value.sessionId !== sessionId || typeof json.value.enabled !== "boolean") return { kind: "failed" };
-  return { kind: "available", enabled: json.value.enabled };
+  const { enabled, canRead, canWrite } = json.value;
+  // Older servers have only the boolean. An explicit unknown mode must not
+  // silently degrade to it, nor may inconsistent capabilities confirm a mode.
+  const mode = json.value.mode === undefined ? (enabled ? "full" : "off") : json.value.mode;
+  if (!isMemoryMode(mode) || enabled !== (mode !== "off")
+    || (canRead !== undefined && canRead !== (mode !== "off"))
+    || (canWrite !== undefined && canWrite !== (mode === "full"))) return { kind: "failed" };
+  return { kind: "available", enabled, mode };
 }
 
 export function OpenVikingToggle({ sessionId, t, apiPrefix = DEFAULT_TOGGLE_API_PREFIX, fetchFn = fetch }: OpenVikingToggleProps) {
-  const [state, setState] = useState({ sessionId, enabled: true, available: false });
+  const scope = { sessionId, apiPrefix, fetchFn };
+  const [state, setState] = useState({ ...scope, enabled: true, mode: "full" as MemoryMode, available: false });
   const [busy, setBusy] = useState(true);
   const [failed, setFailed] = useState(false);
   const generation = useRef(0);
   const loadAbort = useRef<AbortController | undefined>(undefined);
   const mutationGeneration = useRef<number | undefined>(undefined);
-  const available = state.sessionId === sessionId && state.available;
-  const pending = busy || state.sessionId !== sessionId;
+  const currentScope = state.sessionId === sessionId && state.apiPrefix === apiPrefix && state.fetchFn === fetchFn;
+  const available = currentScope && state.available;
+  const pending = busy || !currentScope;
 
   useEffect(() => {
     mutationGeneration.current = undefined;
-    setState({ sessionId, enabled: true, available: false });
+    setState({ ...scope, enabled: true, mode: "full", available: false });
     const load = () => {
       // A focus change must not race a write already in flight.
       if (mutationGeneration.current !== undefined) return;
@@ -72,12 +86,14 @@ export function OpenVikingToggle({ sessionId, t, apiPrefix = DEFAULT_TOGGLE_API_
             signal: controller.signal,
           });
           if (generation.current !== current) return;
-          if (value.kind === "available") setState({ sessionId, enabled: value.enabled, available: true });
+          if (value.kind === "available") setState({ ...scope, enabled: value.enabled, mode: value.mode, available: true });
           // A read failure is retryable, but it must not masquerade as the
           // capability being gone; focus/visibilitychange re-reads clear it.
           else if (value.kind === "failed") setFailed(true);
         } catch {
-          // Leave the gate unavailable; raw server diagnostics are never UI copy.
+          // Transport failures are not capability refusals; never show raw
+          // diagnostics, but keep the read retryable on focus/visibility change.
+          if (generation.current === current) setFailed(true);
         } finally {
           if (generation.current === current) setBusy(false);
         }
@@ -97,20 +113,20 @@ export function OpenVikingToggle({ sessionId, t, apiPrefix = DEFAULT_TOGGLE_API_
     };
   }, [apiPrefix, fetchFn, sessionId]);
 
-  const toggle = async (): Promise<void> => {
-    if (pending || !available) return;
-    const next = !state.enabled;
+  const changeMode = async (choice: { enabled: boolean } | { mode: MemoryMode }): Promise<void> => {
+    if (pending || !available || mutationGeneration.current !== undefined) return;
     const current = ++generation.current;
     mutationGeneration.current = current;
     loadAbort.current?.abort();
     const controller = new AbortController();
     loadAbort.current = controller;
     setBusy(true);
+    setFailed(false);
     try {
       const value = await requestToggle(fetchFn, `${apiPrefix}/session-toggle`, sessionId, {
         method: "PUT",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ sessionId, enabled: next }),
+        body: JSON.stringify({ sessionId, ...choice }),
         signal: controller.signal,
       });
       if (generation.current !== current) return;
@@ -119,7 +135,9 @@ export function OpenVikingToggle({ sessionId, t, apiPrefix = DEFAULT_TOGGLE_API_
         return;
       }
       if (value.kind === "failed") throw new Error("toggle rejected");
-      setState({ sessionId, enabled: value.enabled, available: true });
+      // Effective policy can be stricter than the user's choice (e.g. a
+      // subagent requesting full). Only the server response confirms state.
+      setState({ ...scope, enabled: value.enabled, mode: value.mode, available: true });
       setFailed(false);
     } catch {
       if (generation.current === current) setFailed(true);
@@ -136,36 +154,56 @@ export function OpenVikingToggle({ sessionId, t, apiPrefix = DEFAULT_TOGGLE_API_
     ? t("toggleLoading")
     : failed ? t(available ? "toggleFailed" : "toggleReadFailed")
       : !available ? t("toggleUnavailable")
-        : state.enabled ? t("toggleStateOn") : t("toggleStateOff");
+        : state.mode === "read-only" ? t("toggleStateReadOnly")
+          : t(state.mode === "full" ? "toggleModeFullHint" : "toggleModeOffHint");
   // aria-disabled keeps the pill focusable so keyboard and screen-reader users
-  // reach the reason; toggle() itself refuses the write. The reason travels via
+  // reach the reason; changeMode() itself refuses the write. The reason travels via
   // aria-describedby on a visually hidden node, not `title`, which would stack a
   // second native tooltip on the styled bubble.
-  const described = pending || !available || failed;
   const hintId = useId();
 
   return (
-    <button
-      type="button"
-      className={`ovm-ovToggle${available && !state.enabled ? " ovm-ovToggleOff" : ""}`}
-      aria-pressed={available ? state.enabled : undefined}
-      aria-busy={pending}
-      aria-label={t("toggleAction")}
-      aria-describedby={described ? hintId : undefined}
-      aria-disabled={pending || !available}
-      data-ovm-tip={stateHint}
-      onClick={() => void toggle()}
-    >
-      <span className="ovm-ovToggleDot" aria-hidden="true" />
-      <span className="ovm-ovToggleLabel">{t("toggleLabel")}</span>
-      {described ? <span id={hintId} className="ovm-vh">{stateHint}</span> : null}
-    </button>
+    <div className="ovm-ovToggleControls">
+      <button
+        type="button"
+        className={`ovm-ovToggle${available && state.mode === "off" ? " ovm-ovToggleOff" : ""}${available && state.mode === "read-only" ? " ovm-ovToggleReadOnly" : ""}`}
+        aria-pressed={available ? state.enabled : undefined}
+        aria-busy={pending}
+        aria-label={t("toggleAction")}
+        aria-describedby={hintId}
+        aria-disabled={pending || !available}
+        data-ovm-tip={stateHint}
+        onClick={() => void changeMode({ enabled: !state.enabled })}
+      >
+        <span className="ovm-ovToggleDot" aria-hidden="true" />
+        <span className="ovm-ovToggleLabel">{t("toggleLabel")}</span>
+        {available && state.mode === "read-only" ? <span className="ovm-ovToggleModeLabel">{t("toggleModeReadOnly")}</span> : null}
+      </button>
+      <select
+        className="ovm-ovToggleMode"
+        aria-label={t("toggleModeLabel")}
+        aria-describedby={hintId}
+        aria-busy={pending}
+        disabled={pending || !available}
+        value={available ? state.mode : ""}
+        onChange={(event) => {
+          const mode = event.currentTarget.value;
+          if (isMemoryMode(mode)) void changeMode({ mode });
+        }}
+      >
+        {!available ? <option value="">{t("toggleModeUnknown")}</option> : null}
+        <option value="full">{t("toggleModeFull")}</option>
+        <option value="read-only">{t("toggleModeReadOnly")}</option>
+        <option value="off">{t("toggleModeOff")}</option>
+      </select>
+      <span id={hintId} className="ovm-vh">{stateHint}</span>
+    </div>
   );
 }
 
 /** The composer slot entry: renders the pill only when the configuration page
  * turned it on. Hidden, it does not read the session state at all; the session
- * toggle itself keeps its in-memory value (on by default). */
+ * toggle's policy is unchanged by visibility; the server confirms its mode. */
 export function OpenVikingInputSlot(props: OpenVikingToggleProps) {
   const visible = useShowInputToggle(props.fetchFn ?? fetch, props.apiPrefix ?? DEFAULT_TOGGLE_API_PREFIX);
   return visible ? <OpenVikingToggle {...props} /> : null;
