@@ -10,6 +10,7 @@
   "homepage": "https://github.com/xbzbing/dsh-openviking-manager#readme",
   "icon": "./icon.svg",
   "type": "module",
+  "packageManager": "npm@11.21.3",
   "main": "lib/index.js",
   "types": "lib/index.d.ts",
   "exports": {
@@ -99,5 +100,8 @@
   },
   "dependencies": {
     "acorn": "8.19.0"
+  },
+  "overrides": {
+    "@modelcontextprotocol/client@2.0.0": "2.3.0"
   }
 }
