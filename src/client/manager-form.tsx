@@ -6,6 +6,7 @@ import { TuningCard, type RecallTuningDraft, type RecallTuningView } from "./tun
 import { WorkspaceCard, type WorkspacesView } from "./workspace-card.js";
 import { PeerIdCard, type PeerIdView } from "./peer-id-card.js";
 import { IsolationCard, type RecallScopeView } from "./isolation-card.js";
+import { CommitTuningCard } from "./commit-tuning-card.js";
 import { setShowInputToggle } from "./ui-preferences.js";
 
 export interface ConfigView { url: string; account: string; user: string; apiKeySet: boolean; apiKeyMasked: string; }
@@ -820,6 +821,7 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
         t={t}
       />
     )}
+    <CommitTuningCard apiPrefix={apiPrefix} fetchFn={fetchFn} t={t} disabled={busy || initializing} />
     {recallTuning === undefined ? null : (
       <TuningCard
         view={recallTuning}
