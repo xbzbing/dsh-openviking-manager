@@ -104,3 +104,43 @@ test("external replacement is detected and cleanup never clobbers it", () => {
   f.gate.dispose();
   assert.equal(f.host.read, replacement);
 });
+
+test("read-only skips startup replay and every write stage but retains the official prompt path", () => {
+  let mode = "read-only";
+  const host = { read: (_event, payload) => ({ sessionId: payload.session_id, note: "capture note" }) };
+  const gate = wrapOpenVikingFlow(host, () => true, () => true, { modeForEvent: () => mode });
+  try {
+    assert.equal(host.read("agent/created", { session_id: "reader" }).skip, "openviking-manager-read-only");
+    const first = host.read("agent/pre-step", { session_id: "reader" });
+    assert.equal(first.skip, undefined);
+    assert.equal(first.note, undefined, "a read-only prompt must not persist a capture note");
+    assert.equal(typeof first.compaction, "string", "the official prompt refreshes the skipped startup profile");
+    for (const event of ["session/event", "compaction/start", "session/dispose"]) {
+      assert.equal(host.read(event, { session_id: "reader" }).skip, "openviking-manager-read-only");
+    }
+    mode = "full";
+    assert.equal(host.read("session/event", { session_id: "reader" }).skip, undefined);
+    assert.equal(host.read("agent/pre-step", { session_id: "reader" }).note, "capture note");
+  } finally { gate.dispose(); }
+});
+
+test("a read-only compaction refreshes the official profile without skipping later recall", () => {
+  const host = { read: () => ({}) };
+  const gate = wrapOpenVikingFlow(host, () => true, () => true, { modeForEvent: () => "read-only" });
+  try {
+    const before = host.read("agent/pre-step", { session_id: "reader" }).compaction;
+    host.read("compaction/start", { session_id: "reader" });
+    const after = host.read("agent/pre-step", { session_id: "reader" });
+    assert.equal(after.skip, undefined);
+    assert.notEqual(after.compaction, before);
+    assert.equal(host.read("agent/pre-step", { session_id: "reader" }).compaction, after.compaction);
+  } finally { gate.dispose(); }
+});
+
+test("a separately adapted native reader is the only prompt path for read-only mode", () => {
+  const host = { read: () => ({}) };
+  const gate = wrapOpenVikingFlow(host, () => true, () => true, { modeForEvent: () => "read-only", useNativeReads: true });
+  try {
+    assert.equal(host.read("agent/pre-step", { session_id: "reader" }).skip, "openviking-manager-read-only");
+  } finally { gate.dispose(); }
+});

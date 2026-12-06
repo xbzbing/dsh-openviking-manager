@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { extractFlowArtifact } from "../fixtures/openviking-artifact.mjs";
 
 const runner = fileURLToPath(new URL("../fixtures/openviking-flow-runner.mjs", import.meta.url));
 
@@ -18,12 +19,13 @@ const cases = [
   ["manager-first", "real official + manager apply work in manager-first order through dispose/reapply"],
 ];
 
-for (const [scenario, title] of cases) {
-  test(title, { timeout: 45_000 }, async context => {
+for (const version of ["1.0.0", "1.0.1"]) for (const [scenario, title] of cases) {
+  test(`${version}: ${title}`, { timeout: 120_000 }, async context => {
     const root = await realpath(await mkdtemp(join(tmpdir(), "ovm-real-flow-")));
     const cwd = join(root, "workspace");
     await mkdir(cwd);
     try {
+      const fixture = version === "1.0.1" ? await extractFlowArtifact(root) : undefined;
       const result = await new Promise((resolve, reject) => {
         const child = spawn(process.execPath, [runner, scenario], {
           cwd,
@@ -43,6 +45,8 @@ for (const [scenario, title] of cases) {
             OPENVIKING_STATE_DIR: join(root, "state"),
             OPENVIKING_DEBUG_LOG: join(root, "logs", "flow.log"),
             OPENVIKING_INTEGRATION_ROOT: root,
+            OPENVIKING_FLOW_TEST_VERSION: version,
+            ...(fixture ? { OPENVIKING_FLOW_FIXTURE: fixture } : {}),
           },
           stdio: ["ignore", "pipe", "pipe"],
           timeout: 35_000,
@@ -57,7 +61,7 @@ for (const [scenario, title] of cases) {
       assert.equal(result.code, 0, `${scenario}: signal=${result.signal}\n${result.stdout}\n${result.stderr}`);
       const summary = JSON.parse(result.stdout.trim());
       assert.equal(summary.scenario, scenario);
-      assert.equal(summary.officialVersion, "1.0.0");
+      assert.equal(summary.officialVersion, version);
       assert.equal(summary.unknownRequests, 0);
       assert.equal(summary.forbiddenRequests, 0);
       assert.ok(summary.requests > 0, "a skip-only fake host is not integration evidence");

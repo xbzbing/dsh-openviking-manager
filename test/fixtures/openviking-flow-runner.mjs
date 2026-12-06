@@ -3,6 +3,8 @@ import { createServer } from "node:http";
 import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { registerHooks } from "node:module";
 
 const scenario = process.argv[2];
 const root = process.env.OPENVIKING_INTEGRATION_ROOT;
@@ -98,6 +100,17 @@ Object.assign(process.env, {
 });
 
 // All imports that compute home/config defaults happen only after isolation.
+// A test-only resolution hook selects the isolated, integrity-pinned artifact
+// for BOTH official imports and the manager's ordinary default resolver.
+// This never redirects runtime resolution in the user's profile.
+if (process.env.OPENVIKING_FLOW_FIXTURE) {
+  const fixture = process.env.OPENVIKING_FLOW_FIXTURE;
+  assert.equal(fixture, join(root, "official"));
+  registerHooks({ resolve(specifier, context, nextResolve) {
+    if (specifier === "@openviking/dsh-memory-plugin") return { url: pathToFileURL(join(fixture, "index.mjs")).href, shortCircuit: true };
+    return nextResolve(specifier, context);
+  } });
+}
 const entry = import.meta.resolve("@openviking/dsh-memory-plugin");
 const official = await import(entry);
 const { default: host } = await import(new URL("host.mjs", entry));
@@ -105,7 +118,7 @@ const { resolveConfig } = await import(new URL("config.mjs", entry));
 const { runStage } = await import(new URL("shared/flow/index.mjs", entry));
 const { readHookState, resolveNativeSessionId } = await import(new URL("shared/agent-hook-runtime.mjs", entry));
 const manifest = JSON.parse(await readFile(new URL("package.json", entry), "utf8"));
-assert.equal(manifest.version, "1.0.0");
+assert.equal(manifest.version, process.env.OPENVIKING_FLOW_TEST_VERSION || "1.0.0");
 const { wrapOpenVikingFlow } = await import("../../lib/openviking-flow-gate.js");
 const toggle = await import("../../lib/session-toggle.js");
 const manager = await import("../../lib/index.js");
