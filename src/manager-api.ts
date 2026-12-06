@@ -37,6 +37,9 @@ import { isSessionOpenVikingEnabled, normalizeSessionId, setOpenVikingEnabled } 
 import { getSessionGateStatus, type SessionGateStatus } from "./session-gate-status.js";
 import { isRequestAllowed, normalizedAllowedHosts } from "./http-security.js";
 import { checkLatestVersion, readVersionInfo } from "./version.js";
+import { makeCommitTuningRoute } from "./commit-tuning-api.js";
+import { withConfigMutation } from "./config-mutation.js";
+import type { MemoryAdmission, MemoryMode } from "./session-admission.js";
 import {
   loadUiPreferences,
   parseUiPreferencesPatch,
@@ -93,6 +96,11 @@ export interface ManagerApiOptions {
   /** Live adapter health, injected by isolated fixtures instead of assuming
    * that an installed package means a working per-session gate. */
   sessionGateStatus?: () => SessionGateStatus;
+  sessionAdmission?: {
+    get(sessionId: string): MemoryAdmission;
+    setMode(sessionId: string, mode: MemoryMode): Promise<void>;
+    readOnlyAvailable(): boolean;
+  };
   /** Authorities (host names, optionally with a port) this process serves in
    * addition to loopback. The host passes its own bound origin here; a reverse
    * proxy deployment can add its public name through
@@ -290,7 +298,51 @@ export function makeManagerRoutes(options: ManagerApiOptions = {}): WebRoute[] {
     const project = await readProject(cwd);
     return peerIdView(ovcliPath, { env, loadedPeerId, project, workspace: peerIdWorkspaceFor(project) });
   };
-  return [
+  const sessionValue = (sessionId: string) => {
+    const status = (options.sessionGateStatus ?? getSessionGateStatus)();
+    const policy = options.sessionAdmission?.get(sessionId);
+    const readOnlyUnavailable = policy?.mode === "read-only" && !options.sessionAdmission?.readOnlyAvailable();
+    return {
+      sessionId, enabled: policy ? policy.mode !== "off" : isSessionOpenVikingEnabled(sessionId),
+      available: status.available && !readOnlyUnavailable,
+      ...(policy ? { mode: policy.mode, reason: policy.reason, canRead: policy.canRead, canWrite: policy.canWrite } : {}),
+      ...(!status.available ? { reason: status.reason } : readOnlyUnavailable ? { reason: "read-only-unavailable" } : {}),
+    };
+  };
+  const restartForCommit = async (): Promise<RestartResult> => {
+    // A manual restart can acquire the fence during the commit route's async
+    // view/save work. Check and claim it together, without releasing its owner.
+    if (restarting) return { restarted: false, count: 0, reason: "restart-in-progress" };
+    if (!options.restartMemoryPlugin) return { restarted: false, count: 0, reason: "plugin-unavailable" };
+    restarting = true;
+    let stillPending = false;
+    const operation = Promise.resolve().then(options.restartMemoryPlugin);
+    try {
+      const result = await withTimeout(operation, options.restartTimeoutMs ?? RESTART_TIMEOUT_MS);
+      if (result.reason === "restart-timeout") {
+        stillPending = true;
+        operation.then(() => { restarting = false; }, () => { restarting = false; });
+        return result;
+      }
+      if (result.restarted) {
+        const project = await readProject(HOST_CWD);
+        loadedScope = snapshotLoadedRecallScope(ovcliPath, env, scopeOptionsFor(project));
+        loadedTuning = snapshotLoadedRecallTuning(ovcliPath, env, workspaceValuesFor(project));
+        loadedPeerId = snapshotLoadedPeerId(ovcliPath, env);
+      }
+      return result;
+    } finally {
+      // Keep the fence while a timed-out operation may still be in flight.
+      if (!stillPending) restarting = false;
+    }
+  };
+  const routes: WebRoute[] = [
+    makeCommitTuningRoute({
+      path: `${MANAGER_API_PREFIX}/commit-tuning`, configPath: ovcliPath, env,
+      workspace: async req => workspaceValuesFor(await readProject(cwdOf(req))),
+      readJson, writeJson, refuse: (req, res) => rejectCrossOrigin(req, res, allowedHosts),
+      restart: restartForCommit, isRestarting: () => restarting,
+    }),
     {
       kind: "exact",
       path: `${MANAGER_API_PREFIX}/discovery`,
@@ -443,11 +495,7 @@ export function makeManagerRoutes(options: ManagerApiOptions = {}): WebRoute[] {
             writeJson(res, 400, { ok: false, error: "sessionId must be a non-empty string" });
             return;
           }
-          const status = (options.sessionGateStatus ?? getSessionGateStatus)();
-          writeJson(res, 200, { ok: true, value: {
-            sessionId, enabled: isSessionOpenVikingEnabled(sessionId), available: status.available,
-            ...(!status.available ? { reason: status.reason } : {}),
-          } });
+          writeJson(res, 200, { ok: true, value: sessionValue(sessionId) });
           return;
         }
         if (req.method !== "PUT") {
@@ -461,8 +509,16 @@ export function makeManagerRoutes(options: ManagerApiOptions = {}): WebRoute[] {
             writeJson(res, 400, { ok: false, error: "sessionId must be a non-empty string" });
             return;
           }
-          if (typeof (body as Record<string, unknown>).enabled !== "boolean") {
-            writeJson(res, 400, { ok: false, error: "enabled must be a boolean" });
+          const input = body as Record<string, unknown>;
+          const mode = input.mode;
+          if (Object.keys(input).some(key => key !== "sessionId" && key !== "mode" && key !== "enabled")
+            || Object.hasOwn(input, "mode") === Object.hasOwn(input, "enabled")) {
+            writeJson(res, 400, { ok: false, error: "Provide exactly one of enabled or mode" });
+            return;
+          }
+          const nextMode = mode === undefined && typeof input.enabled === "boolean" ? (input.enabled ? "full" : "off") : mode;
+          if (nextMode !== "full" && nextMode !== "read-only" && nextMode !== "off") {
+            writeJson(res, 400, { ok: false, error: "Provide enabled boolean or full/read-only/off mode" });
             return;
           }
           const status = (options.sessionGateStatus ?? getSessionGateStatus)();
@@ -472,8 +528,15 @@ export function makeManagerRoutes(options: ManagerApiOptions = {}): WebRoute[] {
             } });
             return;
           }
-          setOpenVikingEnabled(sessionId, (body as { enabled: boolean }).enabled);
-          writeJson(res, 200, { ok: true, value: { sessionId, enabled: isSessionOpenVikingEnabled(sessionId), available: true } });
+          const currentPolicy = options.sessionAdmission?.get(sessionId);
+          const remainsReadOnly = nextMode === "full" && (currentPolicy?.reason === "subagent" || currentPolicy?.reason === "schedule-task");
+          if ((nextMode === "read-only" || remainsReadOnly) && (!options.sessionAdmission || !options.sessionAdmission.readOnlyAvailable())) {
+            writeJson(res, 409, { ok: false, code: "session-gate-unavailable", error: "Read-only admission is unavailable", value: sessionValue(sessionId) });
+            return;
+          }
+          if (options.sessionAdmission) await options.sessionAdmission.setMode(sessionId, nextMode);
+          setOpenVikingEnabled(sessionId, nextMode !== "off");
+          writeJson(res, 200, { ok: true, value: sessionValue(sessionId) });
         } catch (error) {
           writeJson(res, 400, { ok: false, error: error instanceof Error ? error.message : "Unable to update the session toggle" });
         }
@@ -773,4 +836,21 @@ export function makeManagerRoutes(options: ManagerApiOptions = {}): WebRoute[] {
       },
     },
   ];
+  return routes.map((route): WebRoute => {
+    // Only handlers that rewrite the file join the queue. The reload endpoint
+    // has its own guard and can stay in flight for a long time, so holding the
+    // write queue there would deadlock an ordinary save behind it.
+    const configRoutes = ["/config", "/recall-scope", "/recall-tuning", "/recall-peer", "/peer-source"];
+    const preferences = route.path === `${MANAGER_API_PREFIX}/ui-preferences`;
+    if (!preferences && !configRoutes.some(suffix => route.path === `${MANAGER_API_PREFIX}${suffix}`)) return route;
+    const handler = route.handler;
+    return { ...route, handler: async (req, res) => {
+      if (req.method === "GET") return handler(req, res);
+      // Writes from the different cards take turns on one file. A reload
+      // already in flight does not reject an ordinary save: the existing
+      // config page deliberately keeps working while a background reload
+      // settles, and only a save that itself reloads (commit tuning) waits.
+      await withConfigMutation(preferences ? preferencesPath : ovcliPath, async () => { await handler(req, res); });
+    } };
+  });
 }

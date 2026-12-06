@@ -33,7 +33,7 @@ export interface RegistryLike {
 /** `restart-timeout` comes from the route, not from `restartOfficialOpenViking`:
  * a fiber restart that neither resolves nor rejects would otherwise leave the
  * panel waiting forever, with every control disabled. */
-export type RestartReason = "plugin-unavailable" | "restart-failed" | "restart-timeout";
+export type RestartReason = "plugin-unavailable" | "restart-failed" | "restart-timeout" | "restart-in-progress";
 
 export interface RestartResult {
   restarted: boolean;
