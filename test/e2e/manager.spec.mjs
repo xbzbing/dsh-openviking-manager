@@ -19,6 +19,7 @@ async function describedReason(toggle) {
 async function startManagerFixture({
   openVikingUrl = "http://127.0.0.1:8008",
   sessionToggleGetDelayMs = 0,
+  beforeSessionToggleGet,
   showInputToggle,
   sessionGateStatus = () => ({ available: true, kind: "flow" }),
 } = {}) {
@@ -51,6 +52,9 @@ async function startManagerFixture({
     }
     const handler = routes.get(url.pathname);
     if (handler) {
+      if (url.pathname.endsWith("/session-toggle") && req.method === "GET" && beforeSessionToggleGet) {
+        await beforeSessionToggleGet();
+      }
       if (url.pathname.endsWith("/session-toggle") && req.method === "GET" && sessionToggleGetDelayMs > 0) {
         await new Promise((resolve) => setTimeout(resolve, sessionToggleGetDelayMs));
       }
@@ -148,13 +152,24 @@ test("shows the plugin version tag and GitHub repository with a manual update ch
 });
 
 test("keeps the toggle unavailable while its initial state read is pending", async ({ page }) => {
-  const fixture = await startManagerFixture({ sessionToggleGetDelayMs: 250, showInputToggle: true });
+  let releaseGet;
+  let observedGet;
+  const pendingGet = new Promise(resolve => { releaseGet = resolve; });
+  const getStarted = new Promise(resolve => { observedGet = resolve; });
+  const fixture = await startManagerFixture({
+    showInputToggle: true,
+    beforeSessionToggleGet: () => { observedGet(); return pendingGet; },
+  });
   try {
     await page.goto(fixture.url);
+    // Keep the actual GET pending until its unconfirmed state is asserted;
+    // a fixed delay can expire before the browser/test gets CPU time.
+    await getStarted;
     const toggle = page.getByRole("button", { name: "Toggle OpenViking memory for this session" });
     await expect(toggle).toHaveAttribute("aria-disabled", "true");
     await expect(toggle).not.toHaveAttribute("aria-pressed");
     await expect(toggle).not.toHaveClass(/ovm-ovToggleOff/);
+    releaseGet();
     await expect(toggle).toHaveAttribute("aria-disabled", "false");
     await expect(toggle).toHaveAttribute("aria-pressed", "true");
 
@@ -162,6 +177,7 @@ test("keeps the toggle unavailable while its initial state read is pending", asy
 
     await expect(toggle).toHaveAttribute("aria-pressed", "false");
   } finally {
+    releaseGet();
     await fixture.close();
   }
 });
