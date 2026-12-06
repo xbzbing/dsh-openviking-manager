@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { createHash } from "node:crypto";
 import { isAbsolute, resolve as resolvePath } from "node:path";
 import type { WebRoute } from "@deepseek-ai/dsh-host-webserver";
 import { resolveOpenVikingPaths } from "./openviking-paths.js";
@@ -8,15 +9,12 @@ import {
   normalizeRecallScope,
   recallScopeView,
   saveRecallScope,
-  snapshotLoadedRecallScope,
   type RecallScopeEnv,
 } from "./recall-scope.js";
 import {
-  effectivePeerId,
   normalizePeerId,
   peerIdView,
   savePeerId,
-  snapshotLoadedPeerId,
 } from "./recall-peer.js";
 import { readMemoryProject, type MemoryProject, type ProjectRisk } from "./memory-project.js";
 import {
@@ -25,8 +23,8 @@ import {
   savePeerSource,
 } from "./peer-source.js";
 import {
-  recallTuningView,
-  snapshotLoadedRecallTuning,
+  currentRecallTuning,
+  recallTuningInitPatch,
   type WorkspaceKnobValues,
 } from "./recall-tuning.js";
 import { parseRecallTuningPatch, saveRecallTuning } from "./recall-tuning-persistence.js";
@@ -38,7 +36,11 @@ import { getSessionGateStatus, type SessionGateStatus } from "./session-gate-sta
 import { isRequestAllowed, normalizedAllowedHosts } from "./http-security.js";
 import { checkLatestVersion, readVersionInfo } from "./version.js";
 import { makeCommitTuningRoute } from "./commit-tuning-api.js";
-import { withConfigMutation } from "./config-mutation.js";
+import { readConfigSnapshot, withConfigMutation } from "./config-mutation.js";
+import { readCommitTuning } from "./commit-tuning.js";
+import { RevisionConflictError } from "./commit-tuning-persistence.js";
+import { ManagerReloadState, type ReloadPlan } from "./manager-reload-state.js";
+import { readOfficialSettings, type OfficialSettingsOptions } from "./official-settings.js";
 import type { MemoryAdmission, MemoryMode } from "./session-admission.js";
 import {
   loadUiPreferences,
@@ -76,6 +78,8 @@ export interface ManagerApiOptions {
   restartMemoryPlugin?: () => Promise<RestartResult>;
   /** Override the restart budget; tests use a value in the millisecond range. */
   restartTimeoutMs?: number;
+  /** Exact mounted official instance binding. Never accepted from HTTP input. */
+  commitContext?: () => { input: Record<string, unknown>; officialPackageDir: string; cwd?: string } | undefined;
   /** The sidebar workspaces, as absolute paths. Supplied by the host from
    * `ctx.workspaceRegistry.list()`; `undefined` means "this host cannot
    * enumerate them", and the panel then hides the section instead of
@@ -99,7 +103,8 @@ export interface ManagerApiOptions {
   sessionAdmission?: {
     get(sessionId: string): MemoryAdmission;
     setMode(sessionId: string, mode: MemoryMode): Promise<void>;
-    readOnlyAvailable(): boolean;
+    preview?(sessionId: string, mode: MemoryMode): MemoryAdmission;
+    readOnlyAvailable(sessionId?: string): boolean;
   };
   /** Authorities (host names, optionally with a port) this process serves in
    * addition to loopback. The host passes its own bound origin here; a reverse
@@ -136,6 +141,18 @@ function writeJson(res: ServerResponse, status: number, body: unknown): void {
   res.end(JSON.stringify(body));
 }
 
+/** A successful file write stays successful even if the mounted instance is
+ * unavailable during reload. Do not invent a view or leak its read error. */
+async function writeSavedPlan(res: ServerResponse, read: () => Promise<unknown>): Promise<void> {
+  let value: unknown;
+  try { value = await read(); }
+  catch {
+    writeJson(res, 200, { ok: true, saved: true, value: { kind: "unavailable", runtimeState: "unknown", restartPending: true } });
+    return;
+  }
+  writeJson(res, 200, { ok: true, value });
+}
+
 async function readJson(req: IncomingMessage): Promise<unknown> {
   const chunks: Buffer[] = [];
   let bytes = 0;
@@ -163,6 +180,8 @@ function requiredString(value: unknown, key: string): string {
 /** One sidebar workspace, resolved: the peer its sessions will use, and
  * whether that namespace is shared with another workspace in the list. */
 export interface WorkspaceSummary {
+  /** Unknown bindings are not evidence of an empty user-level namespace. */
+  available: boolean;
   path: string;
   workspaceRoot: string;
   peer: string;
@@ -185,37 +204,21 @@ export interface WorkspaceSummary {
  * the user-level space with every other empty one. */
 export function summarizeWorkspaces(projects: MemoryProject[]): WorkspaceSummary[] {
   return projects.map((project) => {
-    const sharedWith = project.peer === ""
-      ? projects.filter((other) => other !== project && other.peer === "").map((other) => other.cwd)
-      : projects.filter((other) => other !== project && other.peer === project.peer).map((other) => other.cwd);
+    const sharedWith = !project.available ? [] : project.peer === ""
+      ? projects.filter((other) => other !== project && other.available && other.peer === "").map((other) => other.cwd)
+      : projects.filter((other) => other !== project && other.available && other.peer === project.peer).map((other) => other.cwd);
     return {
+      available: project.available,
       path: project.cwd,
       workspaceRoot: project.workspaceRoot,
       peer: project.peer,
       peerOrigin: project.peerOrigin,
       sharedWith,
-      userLevelSpace: project.peer === "",
+      userLevelSpace: project.available && project.peer === "",
       overrides: project.declarations.map((item) => item.key),
       risks: project.risks,
     };
   });
-}
-
-/** Resolve with the operation's own result, or with a `restart-timeout`
- * outcome once `budget` elapses. The abandoned restart is not cancelled — it
- * may still finish — so the caller must treat a timeout as "unknown state",
- * not as "nothing happened". */
-async function withTimeout(operation: Promise<RestartResult>, budget: number): Promise<RestartResult> {
-  let timer: NodeJS.Timeout | undefined;
-  const expiry = new Promise<RestartResult>((resolve) => {
-    timer = setTimeout(() => resolve({ restarted: false, count: 0, reason: "restart-timeout" }), budget);
-    timer.unref?.();
-  });
-  try {
-    return await Promise.race([operation, expiry]);
-  } finally {
-    if (timer !== undefined) clearTimeout(timer);
-  }
 }
 
 function rejectCrossOrigin(req: IncomingMessage, res: ServerResponse, allowedHosts: ReadonlySet<string>): boolean {
@@ -232,22 +235,14 @@ export function makeManagerRoutes(options: ManagerApiOptions = {}): WebRoute[] {
   ]);
   const { ovcliPath, ovconfPath } = resolvePaths(options, env);
   const preferencesPath = options.preferencesPath ?? resolveUiPreferencesPath(env);
-  const scopeOptionsFor = (project: MemoryProject): { workspaceScope?: unknown; workspaceLayer?: string } => {
-    const declaration = project.declarations.find((item) => item.key === "recall.peer_scope");
-    return { workspaceScope: declaration?.value, workspaceLayer: declaration?.layer };
-  };
   const workspaceValuesFor = (project: MemoryProject): WorkspaceKnobValues => {
-    const values: WorkspaceKnobValues = {};
-    for (const declaration of project.declarations) values[declaration.key] = { value: declaration.value, layer: declaration.layer };
-    return values;
+    return project.resolvedWorkspace ?? {};
   };
   const peerSourceWorkspaceFor = (project: MemoryProject): { value: unknown; layer: string } | undefined => {
-    const declaration = project.declarations.find((item) => item.key === "peer.source");
-    return declaration === undefined ? undefined : { value: declaration.value, layer: declaration.layer };
+    return project.resolvedWorkspace?.["peer.source"];
   };
   const peerIdWorkspaceFor = (project: MemoryProject): { value: unknown; layer: string } | undefined => {
-    const declaration = project.declarations.find((item) => item.key === "peer.id");
-    return declaration === undefined ? undefined : { value: declaration.value, layer: declaration.layer };
+    return project.resolvedWorkspace?.["peer.id"];
   };
 
   /** Resolve the project `cwd` belongs to. Everything the official loader reads
@@ -259,12 +254,18 @@ export function makeManagerRoutes(options: ManagerApiOptions = {}): WebRoute[] {
       readOvconfDshSection(ovconfPath),
       loadOvcliUserKey(ovcliPath),
     ]);
-    const pinned = effectivePeerId(ovcli, env);
+    const context = options.commitContext?.();
+    if (options.commitContext && !context) return readMemoryProject({ cwd, env, ovcli, ovconfDsh, requireOfficialBinding: true });
+    const resolved = await readOfficialSettings(ovcli, env, { legacy: ovconfDsh, hostInput: context?.input, officialPackageDir: context?.officialPackageDir, cliPath: ovcliPath });
+    const pinned = { peerId: resolved.peerId, source: resolved.peerSource };
     return readMemoryProject({
       cwd,
       env,
       ovcli,
       ovconfDsh,
+      hostInput: context?.input,
+      cliPath: ovcliPath,
+      officialPackageDir: context?.officialPackageDir,
       rootKeyCredential: await credentialIsLocalRootKey(ovconfPath, userKey),
       pinnedPeer: { peerId: pinned.peerId, source: pinned.source },
     });
@@ -278,30 +279,59 @@ export function makeManagerRoutes(options: ManagerApiOptions = {}): WebRoute[] {
     return resolvePath(candidate);
   };
 
-  // The official plugin resolves its config once at apply, and constructing
-  // these routes happens at apply too, so this snapshot is what it loaded. It
-  // advances only after a successful plugin restart. The workspace layers for
-  // the host directory are not part of it (they need the async official
-  // loader); a repository file that outranks the file therefore reads as
-  // pending once and settles after the reload it prompts.
-  let loadedScope = snapshotLoadedRecallScope(ovcliPath, env);
-  let loadedTuning = snapshotLoadedRecallTuning(ovcliPath, env);
-  let loadedPeerId = snapshotLoadedPeerId(ovcliPath, env);
-  let restarting = false;
-  const scopeView = async (cwd: string) =>
-    recallScopeView(ovcliPath, { env, loadedScope, project: await readProject(cwd) });
+  let mutationEpoch = 0;
+  const digest = (value: unknown): string => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+  const planFor = async (cwd: string) => {
+    const epoch = mutationEpoch;
+    const context = options.commitContext?.();
+    const livePaths = resolvePaths(options, env);
+    const sourceChanged = livePaths.ovcliPath !== ovcliPath || livePaths.ovconfPath !== ovconfPath;
+    const [file, legacyFile, project, legacy] = await Promise.all([
+      readConfigSnapshot(ovcliPath), readConfigSnapshot(ovconfPath), readProject(cwd), readOvconfDshSection(ovconfPath),
+    ]);
+    const workspace = workspaceValuesFor(project);
+    const commit = sourceChanged || (options.commitContext && !context)
+      ? { kind: "unavailable" as const, revision: file.revision, reason: "The mounted official configuration is unavailable" }
+      : await readCommitTuning(ovcliPath, { env, workspace, legacy, hostInput: context?.input, officialPackageDir: context?.officialPackageDir });
+    const fingerprint = digest({ cwd, epoch, ovcliPath, ovconfPath, livePaths, file: file.revision, legacy: legacyFile.revision,
+      env: Object.fromEntries(Object.entries(env).filter(([key]) => key.startsWith("OPENVIKING_"))),
+      context, workspace, commit: commit.kind === "ready" ? commit.knobs : commit.kind });
+    const [endFile, endLegacy] = await Promise.all([readConfigSnapshot(ovcliPath), readConfigSnapshot(ovconfPath)]);
+    const plan: ReloadPlan = { cwd, fingerprint, confirmable: epoch === mutationEpoch && file.revision === endFile.revision
+      && legacyFile.revision === endLegacy.revision && commit.revision === file.revision && !sourceChanged && (!options.commitContext || Boolean(context)) };
+    return { plan, commit: { ...commit, revision: fingerprint }, fileRevision: file.revision };
+  };
+  const reload = new ManagerReloadState({ sample: async cwd => (await planFor(cwd)).plan,
+    restart: options.restartMemoryPlugin, timeoutMs: options.restartTimeoutMs ?? RESTART_TIMEOUT_MS });
+  const runtimeStateFor = async (cwd: string) => reload.state((await planFor(cwd)).plan);
+  const officialOptions = async (): Promise<OfficialSettingsOptions> => {
+    const context = options.commitContext?.();
+    if (options.commitContext && !context) throw new Error("The mounted official configuration is unavailable");
+    const currentPaths = resolvePaths(options, env);
+    if (currentPaths.ovcliPath !== ovcliPath || currentPaths.ovconfPath !== ovconfPath) throw new Error("The configuration source changed");
+    return { legacy: await readOvconfDshSection(ovconfPath), hostInput: context?.input, officialPackageDir: context?.officialPackageDir, cliPath: ovcliPath };
+  };
+  const commitView = async (req: IncomingMessage) => {
+    const sample = await planFor(cwdOf(req));
+    return { ...sample.commit, ...reload.state(sample.plan) };
+  };
+  const scopeView = async (cwd: string) => ({
+    ...await recallScopeView(ovcliPath, { ...await officialOptions(), env, loadedScope: "all", project: await readProject(cwd) }),
+    ...await runtimeStateFor(cwd),
+  });
   const tuningView = async (cwd: string) => {
     const project = await readProject(cwd);
-    return recallTuningView(ovcliPath, { env, loaded: loadedTuning, workspace: workspaceValuesFor(project) });
+    const current = await currentRecallTuning(ovcliPath, env, workspaceValuesFor(project), await officialOptions());
+    return { ...current, initPatch: recallTuningInitPatch(current), ...await runtimeStateFor(cwd) };
   };
   const peerView = async (cwd: string) => {
     const project = await readProject(cwd);
-    return peerIdView(ovcliPath, { env, loadedPeerId, project, workspace: peerIdWorkspaceFor(project) });
+    return { ...await peerIdView(ovcliPath, { ...await officialOptions(), env, loadedPeerId: "", project, workspace: peerIdWorkspaceFor(project) }), ...await runtimeStateFor(cwd) };
   };
   const sessionValue = (sessionId: string) => {
     const status = (options.sessionGateStatus ?? getSessionGateStatus)();
     const policy = options.sessionAdmission?.get(sessionId);
-    const readOnlyUnavailable = policy?.mode === "read-only" && !options.sessionAdmission?.readOnlyAvailable();
+    const readOnlyUnavailable = policy?.mode === "read-only" && !options.sessionAdmission?.readOnlyAvailable(sessionId);
     return {
       sessionId, enabled: policy ? policy.mode !== "off" : isSessionOpenVikingEnabled(sessionId),
       available: status.available && !readOnlyUnavailable,
@@ -309,39 +339,17 @@ export function makeManagerRoutes(options: ManagerApiOptions = {}): WebRoute[] {
       ...(!status.available ? { reason: status.reason } : readOnlyUnavailable ? { reason: "read-only-unavailable" } : {}),
     };
   };
-  const restartForCommit = async (): Promise<RestartResult> => {
-    // A manual restart can acquire the fence during the commit route's async
-    // view/save work. Check and claim it together, without releasing its owner.
-    if (restarting) return { restarted: false, count: 0, reason: "restart-in-progress" };
-    if (!options.restartMemoryPlugin) return { restarted: false, count: 0, reason: "plugin-unavailable" };
-    restarting = true;
-    let stillPending = false;
-    const operation = Promise.resolve().then(options.restartMemoryPlugin);
-    try {
-      const result = await withTimeout(operation, options.restartTimeoutMs ?? RESTART_TIMEOUT_MS);
-      if (result.reason === "restart-timeout") {
-        stillPending = true;
-        operation.then(() => { restarting = false; }, () => { restarting = false; });
-        return result;
-      }
-      if (result.restarted) {
-        const project = await readProject(HOST_CWD);
-        loadedScope = snapshotLoadedRecallScope(ovcliPath, env, scopeOptionsFor(project));
-        loadedTuning = snapshotLoadedRecallTuning(ovcliPath, env, workspaceValuesFor(project));
-        loadedPeerId = snapshotLoadedPeerId(ovcliPath, env);
-      }
-      return result;
-    } finally {
-      // Keep the fence while a timed-out operation may still be in flight.
-      if (!stillPending) restarting = false;
-    }
-  };
   const routes: WebRoute[] = [
     makeCommitTuningRoute({
-      path: `${MANAGER_API_PREFIX}/commit-tuning`, configPath: ovcliPath, env,
-      workspace: async req => workspaceValuesFor(await readProject(cwdOf(req))),
+      path: `${MANAGER_API_PREFIX}/commit-tuning`, configPath: ovcliPath,
+      read: commitView, officialPackageDir: () => options.commitContext?.()?.officialPackageDir,
+      fileRevision: async (req, revision) => {
+        const sample = await planFor(cwdOf(req));
+        if (sample.commit.revision !== revision || !sample.plan.confirmable) throw new RevisionConflictError();
+        return sample.fileRevision;
+      },
       readJson, writeJson, refuse: (req, res) => rejectCrossOrigin(req, res, allowedHosts),
-      restart: restartForCommit, isRestarting: () => restarting,
+      restart: req => reload.restart(cwdOf(req)), isRestarting: () => reload.isRestarting(), onSaved: () => { mutationEpoch++; },
     }),
     {
       kind: "exact",
@@ -528,9 +536,9 @@ export function makeManagerRoutes(options: ManagerApiOptions = {}): WebRoute[] {
             } });
             return;
           }
-          const currentPolicy = options.sessionAdmission?.get(sessionId);
-          const remainsReadOnly = nextMode === "full" && (currentPolicy?.reason === "subagent" || currentPolicy?.reason === "schedule-task");
-          if ((nextMode === "read-only" || remainsReadOnly) && (!options.sessionAdmission || !options.sessionAdmission.readOnlyAvailable())) {
+          const preview = options.sessionAdmission?.preview?.(sessionId, nextMode);
+          const needsReadOnly = nextMode === "read-only" || Boolean(preview?.canRead && !preview.canWrite);
+          if (needsReadOnly && (!options.sessionAdmission || !options.sessionAdmission.readOnlyAvailable(sessionId))) {
             writeJson(res, 409, { ok: false, code: "session-gate-unavailable", error: "Read-only admission is unavailable", value: sessionValue(sessionId) });
             return;
           }
@@ -639,8 +647,9 @@ export function makeManagerRoutes(options: ManagerApiOptions = {}): WebRoute[] {
             writeJson(res, 400, { ok: false, error: 'scope must be "all" or "actor"' });
             return;
           }
+          const cwd = cwdOf(req);
           await saveRecallScope(ovcliPath, scope);
-          writeJson(res, 200, { ok: true, value: await scopeView(cwdOf(req)) });
+          await writeSavedPlan(res, () => scopeView(cwd));
         } catch (error) {
           writeJson(res, 400, { ok: false, error: error instanceof Error ? error.message : "Unable to save the memory isolation setting" });
         }
@@ -667,8 +676,9 @@ export function makeManagerRoutes(options: ManagerApiOptions = {}): WebRoute[] {
           // Only official keys, only through the official config face, and only
           // after the value domain of config-schema has been checked.
           const patch = parseRecallTuningPatch(await readJson(req));
+          const cwd = cwdOf(req);
           await saveRecallTuning(ovcliPath, patch);
-          writeJson(res, 200, { ok: true, value: await tuningView(cwdOf(req)) });
+          await writeSavedPlan(res, () => tuningView(cwd));
         } catch (error) {
           writeJson(res, 400, { ok: false, error: error instanceof Error ? error.message : "Unable to save the recall tuning settings" });
         }
@@ -696,8 +706,9 @@ export function makeManagerRoutes(options: ManagerApiOptions = {}): WebRoute[] {
           // been validated against the server's peer-id charset.
           const body = await readJson(req);
           const peerId = normalizePeerId(stringAt(body, "peerId"));
+          const cwd = cwdOf(req);
           await savePeerId(ovcliPath, peerId);
-          writeJson(res, 200, { ok: true, value: await peerView(cwdOf(req)) });
+          await writeSavedPlan(res, () => peerView(cwd));
         } catch (error) {
           writeJson(res, 400, { ok: false, error: error instanceof Error ? error.message : "Unable to save the actor peer id" });
         }
@@ -730,10 +741,12 @@ export function makeManagerRoutes(options: ManagerApiOptions = {}): WebRoute[] {
         if (rejectCrossOrigin(req, res, allowedHosts)) return;
         if (req.method === "GET") {
           try {
-            const project = await readProject(cwdOf(req));
-            writeJson(res, 200, { ok: true, value: await peerSourceView(ovcliPath, { env, workspace: peerSourceWorkspaceFor(project) }) });
-          } catch (error) {
-            writeJson(res, 500, { ok: false, error: error instanceof Error ? error.message : "Unable to read the peer source rule" });
+            const cwd = cwdOf(req);
+            const project = await readProject(cwd);
+            writeJson(res, 200, { ok: true, value: { ...await peerSourceView(ovcliPath, { ...await officialOptions(), env, workspace: peerSourceWorkspaceFor(project) }),
+              ...await runtimeStateFor(cwd) } });
+          } catch {
+            writeJson(res, 500, { ok: false, error: "Unable to read the peer source rule" });
           }
           return;
         }
@@ -746,11 +759,14 @@ export function makeManagerRoutes(options: ManagerApiOptions = {}): WebRoute[] {
           // template, or a list of templates tried in order.
           const body = await readJson(req);
           const value = normalizePeerSource((body as Record<string, unknown> | null)?.peerSource);
+          const cwd = cwdOf(req);
           await savePeerSource(ovcliPath, value);
-          const project = await readProject(cwdOf(req));
-          writeJson(res, 200, { ok: true, value: await peerSourceView(ovcliPath, { env, workspace: peerSourceWorkspaceFor(project) }) });
-        } catch (error) {
-          writeJson(res, 400, { ok: false, error: error instanceof Error ? error.message : "Unable to save the peer source rule" });
+          await writeSavedPlan(res, async () => {
+            const project = await readProject(cwd);
+            return { ...await peerSourceView(ovcliPath, { ...await officialOptions(), env, workspace: peerSourceWorkspaceFor(project) }), ...await runtimeStateFor(cwd) };
+          });
+        } catch {
+          writeJson(res, 400, { ok: false, error: "Unable to save the peer source rule" });
         }
       },
     },
@@ -789,50 +805,15 @@ export function makeManagerRoutes(options: ManagerApiOptions = {}): WebRoute[] {
           writeJson(res, 405, { error: "method not allowed" });
           return;
         }
-        if (restarting) {
-          writeJson(res, 409, { ok: false, code: "restart-in-progress", error: "A plugin restart is already running" });
-          return;
-        }
-        if (!options.restartMemoryPlugin) {
-          writeJson(res, 200, { ok: true, value: { restarted: false, count: 0, reason: "plugin-unavailable" } satisfies RestartResult });
-          return;
-        }
-        restarting = true;
-        const budget = options.restartTimeoutMs ?? RESTART_TIMEOUT_MS;
-        const operation = options.restartMemoryPlugin();
-        let result: RestartResult;
         try {
-          result = await withTimeout(operation, budget);
-        } catch (error) {
-          restarting = false;
-          writeJson(res, 500, { ok: false, error: error instanceof Error ? error.message : "Unable to restart the official memory plugin" });
-          return;
-        }
-        if (result.reason === "restart-timeout") {
-          // The abandoned restart may still be running. Keep the guard until
-          // it settles: clearing it here would let a second request start a
-          // concurrent fiber restart while the first is still committing.
-          operation.then(() => { restarting = false; }, () => { restarting = false; });
-          writeJson(res, 200, { ok: true, value: result });
-          return;
-        }
-        try {
-          // A successful restart re-applied the plugin, so whatever the file
-          // says now is the value it loaded — for the isolation scope and the
-          // recall tuning knobs alike: one reload picks up every key.
-          if (result.restarted) {
-            // The plugin re-applied with the host directory, so the baseline
-            // becomes what that directory resolves to now — workspace layers
-            // included.
-            const hostProject = await readProject(HOST_CWD);
-            loadedScope = snapshotLoadedRecallScope(ovcliPath, env, scopeOptionsFor(hostProject));
-            loadedTuning = snapshotLoadedRecallTuning(ovcliPath, env, workspaceValuesFor(hostProject));
-            loadedPeerId = snapshotLoadedPeerId(ovcliPath, env);
+          const result = await reload.restart(cwdOf(req));
+          if (result.reason === "restart-in-progress") {
+            writeJson(res, 409, { ok: false, code: "restart-in-progress", error: "A plugin restart is already running" });
+            return;
           }
-          writeJson(res, 200, { ok: true, value: result });
-        } finally {
-          restarting = false;
-        }
+          const { error: _privateError, ...safeResult } = result;
+          writeJson(res, 200, { ok: true, value: safeResult });
+        } catch { writeJson(res, 500, { ok: false, error: "Unable to restart the official memory plugin" }); }
       },
     },
   ];
@@ -850,7 +831,17 @@ export function makeManagerRoutes(options: ManagerApiOptions = {}): WebRoute[] {
       // already in flight does not reject an ordinary save: the existing
       // config page deliberately keeps working while a background reload
       // settles, and only a save that itself reloads (commit tuning) waits.
-      await withConfigMutation(preferences ? preferencesPath : ovcliPath, async () => { await handler(req, res); });
+      await withConfigMutation(preferences ? preferencesPath : ovcliPath, async () => {
+        const currentPaths = resolvePaths(options, env);
+        if (!preferences && (currentPaths.ovcliPath !== ovcliPath || currentPaths.ovconfPath !== ovconfPath)) {
+          if (rejectCrossOrigin(req, res, allowedHosts)) return;
+          writeJson(res, 409, { ok: false, code: "config-source-changed", error: "The configuration source changed; reload this manager before saving" });
+          return;
+        }
+        const before = preferences ? undefined : await readConfigSnapshot(ovcliPath).catch(() => undefined);
+        await handler(req, res);
+        if (before && (await readConfigSnapshot(ovcliPath)).revision !== before.revision) mutationEpoch++;
+      });
     } };
   });
 }

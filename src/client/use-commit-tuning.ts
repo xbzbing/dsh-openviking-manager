@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { TranslationKey } from "./i18n.js";
 import { COMMIT_KEYS, EMPTY_COMMIT_DRAFT, SUGGESTED_COMMIT_DRAFT, CommitRequestError, commitUrl, draftValues, fileDraft, requestCommit,
-  type CommitDraft, type CommitKey, type CommitView, type SavedCommitView } from "./commit-tuning-model.js";
+  type CommitDraft, type CommitKey, type CommitView, type SavedCommitResult } from "./commit-tuning-model.js";
 
 /** One lease per endpoint/workspace: even fetch implementations that ignore
  * abort cannot let old responses publish into a newly selected workspace. */
@@ -13,7 +13,7 @@ export function useCommitTuning(apiPrefix: string, fetchFn: typeof fetch, cwd?: 
   const [acknowledged, setAcknowledged] = useState(false);
   const latest = useRef({ apiPrefix, cwd, fetchFn });
   latest.current = { apiPrefix, cwd, fetchFn };
-  const lease = useRef<{ url: string; controller: AbortController; inFlight: boolean; apiPrefix: string; cwd?: string; fetchFn: typeof fetch }>();
+  const lease = useRef<{ url: string; controller: AbortController; inFlight: boolean; apiPrefix: string; cwd?: string; fetchFn: typeof fetch }>(undefined);
   const current = (session: NonNullable<typeof lease.current>) => lease.current === session && !session.controller.signal.aborted
     && latest.current.apiPrefix === session.apiPrefix && latest.current.cwd === session.cwd && latest.current.fetchFn === session.fetchFn;
 
@@ -68,8 +68,13 @@ export function useCommitTuning(apiPrefix: string, fetchFn: typeof fetch, cwd?: 
     if (!values) { setStatus("commitTuningInvalid"); return; }
     session.inFlight = true; setBusy(true); setStatus("commitTuningSaving");
     try {
-      const next = await requestCommit(fetchFn, session.url, session.controller.signal, { revision: view.revision, values }) as SavedCommitView;
+      const next = await requestCommit(fetchFn, session.url, session.controller.signal, { revision: view.revision, values }) as SavedCommitResult;
       if (!current(session)) return;
+      if (next.kind === "unavailable") {
+        setView(undefined); setAcknowledged(false);
+        setStatus(!next.save.changed ? "commitTuningNoChangeUnknown" : next.restart.restarted ? "commitTuningSavedViewUnknown" : "commitTuningSavedPending");
+        return;
+      }
       setView(next); setDraft(fileDraft(next)); setAcknowledged(false);
       setStatus(!next.save.changed ? "commitTuningNoChange" : next.restart.restarted ? "commitTuningSavedReloaded" : "commitTuningSavedPending");
     } catch (error) {

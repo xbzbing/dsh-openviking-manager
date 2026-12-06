@@ -13,10 +13,16 @@ async function withRoutes(t, options = {}) {
   const directory = await mkdtemp(join(tmpdir(), "dsh-ovm-ui-preferences-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const ovcliPath = join(directory, "ovcli.conf");
+  const ovconfPath = options.ovconfPath ?? join(directory, "ov.conf");
   const preferencesPath = join(directory, "plugin-data", "preferences.json");
-  const routes = new Map(makeManagerRoutes({ ovcliPath, env: {}, preferencesPath, ...options }).map((route) => [route.path, route.handler]));
+  const env = { DSH_HOME: join(directory, "dsh"), OPENVIKING_HOME: join(directory, "home"), OPENVIKING_STATE_DIR: join(directory, "state"),
+    OPENVIKING_CLI_CONFIG_FILE: ovcliPath, OPENVIKING_CONFIG_FILE: ovconfPath, ...options.env };
+  const routes = new Map(makeManagerRoutes({ ovcliPath, ovconfPath, preferencesPath, ...options, env }).map((route) => [route.path, route.handler]));
   const server = createServer((req, res) => {
-    const handler = routes.get(new URL(req.url ?? "/", "http://127.0.0.1").pathname);
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    if (!url.searchParams.has("cwd")) url.searchParams.set("cwd", directory);
+    req.url = url.pathname + url.search;
+    const handler = routes.get(url.pathname);
     if (!handler) return void res.writeHead(404).end();
     handler(req, res);
   });

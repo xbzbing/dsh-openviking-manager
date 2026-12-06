@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { SegmentedControl } from "@deepseek-ai/dsh-client-ui-primitives";
 import { browserLocale, createTranslation, type Translation } from "./i18n.js";
-import { PeerSourceCard, type PeerSourceView } from "./peer-source-card.js";
+import { PeerSourceCard, isPeerSourceView, type PeerSourceView, type PeerSourceState } from "./peer-source-card.js";
 import { TuningCard, type RecallTuningDraft, type RecallTuningView } from "./tuning-card.js";
 import { WorkspaceCard, type WorkspacesView } from "./workspace-card.js";
 import { PeerIdCard, type PeerIdView } from "./peer-id-card.js";
@@ -12,7 +12,20 @@ import { setShowInputToggle } from "./ui-preferences.js";
 export interface ConfigView { url: string; account: string; user: string; apiKeySet: boolean; apiKeyMasked: string; }
 interface ConfigResult { kind: "missing" | "invalid-json" | "invalid-shape" | "ready"; config: ConfigView; permissionWarning?: boolean; message?: string; keyCleared?: boolean; }
 interface DiscoveryResult { ovcli: ConfigResult; suggestedEndpoint: string; localServer: { found: boolean; authMode?: string; rootKeyAvailable: boolean; configError?: string }; }
-interface ApiEnvelope { ok: boolean; value?: unknown; error?: string; code?: string; }
+interface ApiEnvelope { ok: boolean; value?: unknown; error?: string; code?: string; saved?: boolean; }
+type SavedSetting = "scope" | "tuning" | "peer" | "source";
+
+/** A persisted file can outlive the host instance that supplied its read view. */
+function savedConfigurationView<T>(envelope: ApiEnvelope): T | undefined {
+  const value = envelope.value;
+  if (typeof value !== "object" || value === null || Array.isArray(value)) throw new Error("Invalid saved configuration view");
+  const view = value as Record<string, unknown>;
+  if (view.kind === "unavailable") {
+    if (envelope.saved !== true || view.runtimeState !== "unknown" || view.restartPending !== true) throw new Error("Invalid saved configuration view");
+    return undefined;
+  }
+  return value as T;
+}
 interface VersionView { current: string; repositoryUrl?: string; latest?: string; updateAvailable: boolean; releaseUrl?: string; checkedRemote: boolean; error?: string; }
 interface RestartView { restarted: boolean; count: number; reason?: string; error?: string; }
 /** The `/probe` route always writes every field; keep the shape explicit so a
@@ -139,11 +152,14 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
   const [tuningDraft, setTuningDraft] = useState<RecallTuningDraft>({ scoreThreshold: "", recallLimit: "", recallQueryExpansion: "auto", recallExcludeUris: "", recallEventsDecayProtection: "", timeoutMs: "", recallContextTimeoutMs: "" });
   const [peerId, setPeerId] = useState<PeerIdView>();
   const [peerIdDraft, setPeerIdDraft] = useState("");
+  const [unconfirmedSettings, setUnconfirmedSettings] = useState<Partial<Record<SavedSetting, true>>>({});
+  const keepTuningDraft = useRef(false);
+  const keepPeerDraft = useRef(false);
   // The knobs the user actually edited. Saving only these keeps an env- or
   // workspace-overridden value out of plugin.dsh: those fields are read-only,
   // but a save used to submit every draft and persist the override anyway.
   const [tuningDirty, setTuningDirty] = useState<Partial<Record<keyof RecallTuningDraft, true>>>({});
-  const [peerSource, setPeerSource] = useState<PeerSourceView>();
+  const [peerSource, setPeerSource] = useState<PeerSourceState>();
   const [workspaces, setWorkspaces] = useState<WorkspacesView>();
   /** Whether the composer shows the OpenViking pill; undefined hides the card
    * on hosts without the preferences route. */
@@ -290,6 +306,7 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
   // plugin.peerId", which restores the automatic per-repository derivation.
   useEffect(() => {
     if (!peerId) return;
+    if (keepPeerDraft.current) { keepPeerDraft.current = false; return; }
     setPeerIdDraft(peerId.source === "plugin" || peerId.source === "plugin.dsh" ? peerId.peerId : "");
   }, [peerId]);
 
@@ -298,6 +315,7 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
   // is pinned, the official one otherwise.
   useEffect(() => {
     if (!recallTuning) return;
+    if (keepTuningDraft.current) { keepTuningDraft.current = false; return; }
     setTuningDirty({});
     setTuningDraft({
       scoreThreshold: recallTuning.scoreThreshold.configured ? String(recallTuning.scoreThreshold.value) : "",
@@ -341,6 +359,33 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
     setStatus(text);
   };
 
+  const reportSavedViewUnknown = (setting: SavedSetting) => {
+    if (setting === "scope") setRecallScope(undefined);
+    else if (setting === "tuning") { setRecallTuning(undefined); setTuningDirty({}); }
+    else if (setting === "peer") setPeerId(undefined);
+    else setPeerSource(undefined);
+    setUnconfirmedSettings(previous => ({ ...previous, [setting]: true }));
+    reportForeground(t("configSavedViewUnknown"));
+  };
+
+  const rereadSavedSetting = async (setting: SavedSetting) => {
+    setBusy(true);
+    reportForeground(t("configSavedViewReading"));
+    try {
+      if (setting === "tuning") keepTuningDraft.current = true;
+      if (setting === "peer") keepPeerDraft.current = true;
+      const value = setting === "scope" ? await loadRecallScope() : setting === "tuning" ? await loadRecallTuning() : setting === "peer" ? await loadPeerId() : await loadPeerSource();
+      if (!value) {
+        if (setting === "tuning") keepTuningDraft.current = false;
+        if (setting === "peer") keepPeerDraft.current = false;
+        reportForeground(t("configSavedViewReadFailed"));
+        return;
+      }
+      setUnconfirmedSettings(previous => { const next = { ...previous }; delete next[setting]; return next; });
+      reportForeground(t("configSavedViewRead"));
+    } finally { setBusy(false); }
+  };
+
   /** POST the reload and settle the status line. Busy is owned by the caller:
    * this runs from every path that changed a key: the save handlers and the
    * first-load initialisation; a reload that does not complete is reported on
@@ -376,11 +421,12 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
     setBusy(true);
     if (previous) setRecallScope({ ...previous, scope: isolate ? "actor" : "all" });
     try {
-      const value = (await responseJson(await fetchFn(`${apiPrefix}/recall-scope`, {
+      const value = savedConfigurationView<RecallScopeView>(await responseJson(await fetchFn(`${apiPrefix}/recall-scope`, {
         method: "PUT",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ scope: isolate ? "actor" : "all" }),
-      }))).value as RecallScopeView;
+      })));
+      if (!value) { reportSavedViewUnknown("scope"); return; }
       setRecallScope(value);
       // The applied plugin only picks the value up through a reload, so a
       // changed file triggers one right away; a reload that does not complete
@@ -412,39 +458,43 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
     // The peer-source rule decides whether a workspace that is not a git
     // repository gets a namespace at all, so it is pinned like the other
     // product defaults rather than left to the official `git` default.
-    const pinSource = source?.origin === "default";
+    const pinSource = source?.origin === "default" && source.configured === false;
     if (!pinScope && !pinTuning && !pinSource) return;
     setInitializing(true);
     let step: "scope" | "tuning" | "peer-source" = "scope";
     try {
       let pending = false;
       if (pinScope) {
-        const value = (await responseJson(await fetchFn(`${apiPrefix}/recall-scope`, {
+        const value = savedConfigurationView<RecallScopeView>(await responseJson(await fetchFn(`${apiPrefix}/recall-scope`, {
           method: "PUT",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({ scope: "actor" }),
-        }))).value as RecallScopeView;
+        })));
+        if (!value) { reportSavedViewUnknown("scope"); return; }
         setRecallScope(value);
         pending = pending || value.restartPending;
       }
       step = "tuning";
       if (pinTuning) {
-        const value = (await responseJson(await fetchFn(`${apiPrefix}/recall-tuning`, {
+        const value = savedConfigurationView<RecallTuningView>(await responseJson(await fetchFn(`${apiPrefix}/recall-tuning`, {
           method: "PUT",
           headers: { "content-type": "application/json" },
           body: JSON.stringify(tuningPatch),
-        }))).value as RecallTuningView;
+        })));
+        if (!value) { reportSavedViewUnknown("tuning"); return; }
         setRecallTuning(value);
         pending = pending || value.restartPending;
       }
       step = "peer-source";
       if (pinSource) {
         // One write only: the reload below picks every key up at once.
-        const value = (await responseJson(await fetchFn(`${apiPrefix}/peer-source`, {
+        const value = savedConfigurationView<PeerSourceView>(await responseJson(await fetchFn(`${apiPrefix}/peer-source`, {
           method: "PUT",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({ peerSource: source?.recommended }),
-        }))).value as PeerSourceView;
+        })));
+        if (!value) { reportSavedViewUnknown("source"); return; }
+        if (!isPeerSourceView(value)) throw new Error("Invalid peer source view");
         setPeerSource(value);
         pending = true;
       }
@@ -528,11 +578,12 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
     const submitted = Object.fromEntries(dirty.map((key) => [key, payload[key]]));
     setBusy(true);
     try {
-      const value = (await responseJson(await fetchFn(`${apiPrefix}/recall-tuning`, {
+      const value = savedConfigurationView<RecallTuningView>(await responseJson(await fetchFn(`${apiPrefix}/recall-tuning`, {
         method: "PUT",
         headers: { "content-type": "application/json" },
         body: JSON.stringify(submitted),
-      }))).value as RecallTuningView;
+      })));
+      if (!value) { reportSavedViewUnknown("tuning"); return; }
       setRecallTuning(value);
       // The applied plugin only reads these keys through a reload, so a changed
       // file triggers one right away; a reload that does not complete is
@@ -560,11 +611,12 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
     if (!peerId) return;
     setBusy(true);
     try {
-      const value = (await responseJson(await fetchFn(`${apiPrefix}/recall-peer`, {
+      const value = savedConfigurationView<PeerIdView>(await responseJson(await fetchFn(`${apiPrefix}/recall-peer`, {
         method: "PUT",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ peerId: peerIdDraft.trim() }),
-      }))).value as PeerIdView;
+      })));
+      if (!value) { reportSavedViewUnknown("peer"); return; }
       setPeerId(value);
       // The applied plugin only reads the peer through a reload, so a changed
       // file triggers one right away; an incomplete reload is reported on the
@@ -586,7 +638,8 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
    * plus a read-only inspection, neither of them per-session state. */
   const loadPeerSource = async (hideOnFailure = true): Promise<PeerSourceView | undefined> => {
     try {
-      const value = (await responseJson(await fetchFn(`${apiPrefix}/peer-source`))).value as PeerSourceView;
+      const value = (await responseJson(await fetchFn(`${apiPrefix}/peer-source`))).value;
+      if (!isPeerSourceView(value)) { setPeerSource({ kind: "unavailable" }); return undefined; }
       setPeerSource(value);
       return value;
     } catch { if (hideOnFailure) setPeerSource(undefined); return undefined; }
@@ -601,11 +654,13 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
   const savePeerSource = async (choice: PeerSourceView["recommended"]) => {
     setBusy(true);
     try {
-      const value = (await responseJson(await fetchFn(`${apiPrefix}/peer-source`, {
+      const value = savedConfigurationView<PeerSourceView>(await responseJson(await fetchFn(`${apiPrefix}/peer-source`, {
         method: "PUT",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ peerSource: choice }),
-      }))).value as PeerSourceView;
+      })));
+      if (!value) { reportSavedViewUnknown("source"); return; }
+      if (!isPeerSourceView(value)) throw new Error("Invalid peer source view");
       setPeerSource(value);
       // A rule change only reaches the running plugin through a reload.
       reportForeground(t("reloading"));
@@ -742,6 +797,13 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
         </div>
       </form>
     </section>
+    {Object.keys(unconfirmedSettings).length > 0 ? <section className="ovm-card" aria-label={t("configSavedViewTitle")} aria-busy={busy}>
+      <h2>{t("configSavedViewTitle")}</h2>
+      <p className="ovm-hint">{t("configSavedViewHint")}</p>
+      <div className="ovm-actions">{(["scope", "tuning", "peer", "source"] as const).filter(setting => unconfirmedSettings[setting]).map(setting => <button
+        key={setting} type="button" className="ovm-secondary" disabled={busy} onClick={() => void rereadSavedSetting(setting)}
+      >{t(setting === "scope" ? "configSavedScopeReread" : setting === "tuning" ? "configSavedTuningReread" : setting === "peer" ? "configSavedPeerReread" : "configSavedSourceReread")}</button>)}</div>
+    </section> : null}
     {inputPill === undefined ? null : (
       <section className="ovm-card" aria-label={t("inputPillTitle")}>
         <h2>{t("inputPillTitle")}</h2>

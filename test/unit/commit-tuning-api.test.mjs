@@ -11,7 +11,9 @@ async function fixture(t, restart = async () => ({ restarted: true, count: 1 }))
   const root = await realpath(await mkdtemp(join(tmpdir(), "ovm-commit-api-")));
   const configPath = join(root, "ovcli.conf");
   await writeFile(configPath, JSON.stringify({ api_key: "dummy-test-secret", plugin: { commitTokenThreshold: 100000, dsh: { recallLimit: 7 } } }));
-  const routes = new Map(makeManagerRoutes({ ovcliPath: configPath, ovconfPath: join(root, "ov.conf"), env: {}, restartMemoryPlugin: restart }).map(route => [route.path, route.handler]));
+  const env = { DSH_HOME: join(root, "dsh"), OPENVIKING_HOME: join(root, "home"), OPENVIKING_STATE_DIR: join(root, "state"),
+    OPENVIKING_CLI_CONFIG_FILE: configPath, OPENVIKING_CONFIG_FILE: join(root, "ov.conf") };
+  const routes = new Map(makeManagerRoutes({ ovcliPath: configPath, ovconfPath: join(root, "ov.conf"), env, restartMemoryPlugin: restart }).map(route => [route.path, route.handler]));
   const server = createServer((req, res) => {
     const handler = routes.get(new URL(req.url, "http://localhost").pathname);
     if (handler) return handler(req, res);
@@ -27,7 +29,7 @@ async function fixture(t, restart = async () => ({ restarted: true, count: 1 }))
   });
   const endpoint = `http://127.0.0.1:${server.address().port}`;
   const request = async (method = "GET", body, headers = {}) => {
-    const response = await fetch(endpoint + path, { method, headers: { "content-type": "application/json", ...headers }, body: body === undefined ? undefined : JSON.stringify(body) });
+    const response = await fetch(endpoint + path + `?cwd=${encodeURIComponent(root)}`, { method, headers: { "content-type": "application/json", ...headers }, body: body === undefined ? undefined : JSON.stringify(body) });
     return { status: response.status, headers: response.headers, body: await response.json() };
   };
   return { request, configPath };

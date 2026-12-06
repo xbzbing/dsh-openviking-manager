@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test, expect } from "@playwright/test";
 import { build } from "esbuild";
+import { bindFixtureCwd, managerFixtureOptions } from "../fixtures/manager-env.mjs";
 
 const root = fileURLToPath(new URL("../..", import.meta.url));
 const revision = "a".repeat(64);
@@ -49,11 +50,12 @@ async function startFixture(componentOnly = false) {
     ].join("\n") },
   })).outputFiles[0].contents : await readFile(join(root, "lib/standalone.js"));
   const api = await import(join(root, "lib/manager-api.js"));
-  const routes = new Map(api.makeManagerRoutes({ ovcliPath: configPath, env: {}, preferencesPath: join(directory, "preferences.json") }).map((route) => [route.path, route.handler]));
+  const routes = new Map(api.makeManagerRoutes(managerFixtureOptions(directory, { ovcliPath: configPath })).map((route) => [route.path, route.handler]));
   const server = createServer((req, res) => {
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
     if (url.pathname === "/") return res.writeHead(200, { "content-type": "text/html" }).end('<!doctype html><html><body><div id="root"></div><script src="/app.js"></script></body></html>');
     if (url.pathname === "/app.js") return res.writeHead(200, { "content-type": "application/javascript" }).end(script);
+    bindFixtureCwd(req, url, directory);
     const handler = routes.get(url.pathname);
     if (handler) return handler(req, res);
     res.writeHead(404).end();
@@ -218,10 +220,78 @@ test("workspace override stays read-only as an effective value and is not copied
   } finally { await fixture.close(); }
 });
 
+for (const [source, label, warning] of [
+  ["ov.conf", "legacy ov.conf", "This card does not edit ov.conf"],
+  ["host", "loaded host configuration", "This card does not edit host configuration"],
+]) test(`${source} effective values are labelled without copying them into DSH drafts`, async ({ page }) => {
+  const puts = [];
+  const fixture = await openCard(page, (route) => {
+    if (route.request().method() === "PUT") {
+      puts.push(route.request().postDataJSON());
+      return route.fulfill({ json: { ok: true, value: { ...ready(), save: { changed: false, revision }, restart: { restarted: false, count: 0 } } } });
+    }
+    return route.fulfill({ json: { ok: true, value: ready({ knobs: { ...ready().knobs,
+      commitTokenThreshold: knob(900000, "OPENVIKING_COMMIT_TOKEN_THRESHOLD", { source, configured: true, fileValue: 200000 }),
+    } }) } });
+  });
+  try {
+    const threshold = card(page).getByLabel("Commit token threshold", { exact: true });
+    await expect(threshold).toHaveValue("200000");
+    await expect(threshold).toBeEnabled();
+    await expect(card(page).getByText(`Effective: 900000 · Source: ${label}`, { exact: true })).toBeVisible();
+    await expect(card(page).getByText(warning, { exact: false })).toBeVisible();
+    await card(page).getByLabel("Idle commit delay (seconds)", { exact: true }).fill("0");
+    await confirm(page).check();
+    await save(page).click();
+    await expect(card(page).getByRole("status")).toContainText("nothing was written");
+    expect(puts[0].values).toEqual({ commitTokenThreshold: 200000, commitIdleSeconds: 0, autoCommitOnCompact: null });
+  } finally { await fixture.close(); }
+});
+
+test("unknown runtime acknowledgement is not described as a changed file or an active setting", async ({ page }) => {
+  const fixture = await openCard(page, (route) => route.fulfill({ json: { ok: true, value: ready({ restartPending: true, runtimeState: "unknown" }) } }));
+  try {
+    await expect(card(page).getByText(/The loaded commit plan has not been confirmed/)).toBeVisible();
+    await expect(card(page)).not.toContainText("This file has changes");
+    await expect(card(page).getByLabel("Commit token threshold", { exact: true })).toBeEnabled();
+    await expect(save(page)).toBeDisabled();
+  } finally { await fixture.close(); }
+});
+
+test("invalid numeric drafts expose field errors to keyboard and screen-reader users without sending PUT", async ({ page }) => {
+  const methods = [];
+  const fixture = await openCard(page, route => {
+    methods.push(route.request().method());
+    return route.fulfill({ json: { ok: true, value: ready() } });
+  });
+  try {
+    const threshold = card(page).getByLabel("Commit token threshold", { exact: true });
+    const idle = card(page).getByLabel("Idle commit delay (seconds)", { exact: true });
+    await threshold.fill("999");
+    await expect(threshold).toHaveAttribute("aria-invalid", "true");
+    await expect(threshold).toHaveAccessibleDescription(/Enter an integer from 1000 to 1000000, or leave empty/);
+    await expect(idle).toHaveAttribute("aria-invalid", "false");
+    await threshold.fill("250000");
+    await idle.fill("604801");
+    await expect(threshold).toHaveAttribute("aria-invalid", "false");
+    await expect(idle).toHaveAttribute("aria-invalid", "true");
+    await expect(idle).toHaveAccessibleDescription(/Enter an integer from 0 to 604800, or leave empty/);
+    await confirm(page).check();
+    await expect(save(page)).toBeDisabled();
+    await idle.fill("0");
+    await expect(idle).toHaveAttribute("aria-invalid", "false");
+    await expect(card(page).getByText(/Enter an integer from 0 to 604800, or leave empty/)).toHaveCount(0);
+    methods.forEach(method => expect(method).toBe("GET"));
+  } finally { await fixture.close(); }
+});
+
 for (const [name, value] of [
   ["unknown source", ready({ knobs: { ...ready().knobs, commitTokenThreshold: knob(100000, "OPENVIKING_COMMIT_TOKEN_THRESHOLD", { source: "secret-server-value" }) } })],
+  ["non-string source", ready({ knobs: { ...ready().knobs, commitTokenThreshold: knob(100000, "OPENVIKING_COMMIT_TOKEN_THRESHOLD", { source: ["default"] }) } })],
   ["raw environment data", ready({ knobs: { ...ready().knobs, commitTokenThreshold: knob(100000, "OPENVIKING_COMMIT_TOKEN_THRESHOLD", { source: "env", envOverride: "secret-server-value" }) } })],
   ["missing knob", ready({ knobs: { ...ready().knobs, autoCommitOnCompact: undefined } })],
+  ["unknown runtime acknowledgement", ready({ runtimeState: "secret-server-value" })],
+  ["non-string runtime acknowledgement", ready({ runtimeState: ["unknown"] })],
 ]) test(`malformed ${name} never renders untrusted details or writable controls`, async ({ page }) => {
   const fixture = await openCard(page, (route) => route.fulfill({ json: { ok: true, value, error: "secret-server-value" } }));
   try {

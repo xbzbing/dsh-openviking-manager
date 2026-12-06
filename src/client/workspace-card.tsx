@@ -10,6 +10,8 @@ export interface WorkspaceRisk {
 }
 
 export interface WorkspaceSummary {
+  /** Older hosts omit this field; an explicit unavailable result is not a peer. */
+  available?: boolean;
   path: string;
   workspaceRoot: string;
   peer: string;
@@ -23,9 +25,9 @@ export interface WorkspaceSummary {
 
 export interface WorkspacesView { available: boolean; truncated: boolean; workspaces: WorkspaceSummary[]; }
 
-/** The three states a row can report. The filter menu reuses the row tag's
+/** The resolved states plus an unconfirmed row. The filter menu reuses the tag's
  * words so the control and the result cannot drift apart. */
-const STATUSES = ["shared", "isolated", "user-level"] as const;
+const STATUSES = ["shared", "isolated", "user-level", "unknown"] as const;
 type WorkspaceStatus = typeof STATUSES[number];
 type StatusFilter = "all" | WorkspaceStatus;
 
@@ -33,6 +35,7 @@ const STATUS_LABELS: Record<WorkspaceStatus, TranslationKey> = {
   shared: "workspaceTagShared",
   isolated: "workspaceTagIsolated",
   "user-level": "workspaceTagUserLevel",
+  unknown: "workspaceTagUnknown",
 };
 
 const FILTER_CHOICES: Array<{ value: StatusFilter; label: TranslationKey }> = [
@@ -41,6 +44,7 @@ const FILTER_CHOICES: Array<{ value: StatusFilter; label: TranslationKey }> = [
 ];
 
 function statusOf(workspace: WorkspaceSummary): WorkspaceStatus {
+  if (workspace.available !== undefined && workspace.available !== true) return "unknown";
   if (workspace.userLevelSpace) return "user-level";
   return workspace.sharedWith.length > 0 ? "shared" : "isolated";
 }
@@ -120,7 +124,7 @@ export function WorkspaceCard(props: { view: WorkspacesView; t: Translation }) {
                         // The row keeps one line for the path and one for the
                         // peer: the status tag never sits between them, so a
                         // long path cannot be mistaken for the peer name.
-                        const hint = state === "user-level"
+                         const hint = state === "unknown" ? t("workspaceUnknownHint") : state === "user-level"
                           ? t("workspaceUserLevelHint")
                           : state === "shared"
                             ? t("workspaceShares", { peers: workspace.sharedWith.join(", ") })
@@ -129,13 +133,13 @@ export function WorkspaceCard(props: { view: WorkspacesView; t: Translation }) {
                           <li key={workspace.path}>
                             <div className="ovm-workspaceHead">
                               <code>{workspace.path}</code>
-                              <span className={`ovm-tag ovm-tag${state === "user-level" ? "UserLevel" : state === "shared" ? "Shared" : "Isolated"}`} title={hint} aria-label={hint}>
+                               <span className={`ovm-tag ovm-tag${state === "user-level" || state === "unknown" ? "UserLevel" : state === "shared" ? "Shared" : "Isolated"}`} title={hint} aria-label={hint}>
                                 {t(STATUS_LABELS[state])}
                               </span>
                             </div>
                             <p className="ovm-workspacePeer">
                               <span className="ovm-workspacePeerLabel">{t("workspacePeerLabel")}</span>
-                              <code>{workspace.peer === "" ? "—" : workspace.peer}</code>
+                               <code>{state === "unknown" ? t("workspacePeerUnknown") : workspace.peer === "" ? "—" : workspace.peer}</code>
                             </p>
                             {workspace.overrides.length > 0
                               ? <p className="ovm-hint">{t("workspaceOverrides", { keys: workspace.overrides.join(", ") })}</p>

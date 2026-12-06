@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { readOvcliObject, writeOvcliObject } from "./ovcli-config.js";
 import type { MemoryProject } from "./memory-project.js";
+import { readOfficialSettings, resolveOfficialSettings, type OfficialSettingsOptions, type OfficialSource } from "./official-settings.js";
 
 /** Config-face editing for the official recall peer-scope knob.
  *
@@ -32,7 +33,7 @@ import type { MemoryProject } from "./memory-project.js";
  * apply) and advances only after a successful plugin restart. */
 
 export type RecallScope = "all" | "actor";
-export type RecallScopeSource = "env" | "workspace" | "plugin.dsh" | "plugin" | "default";
+export type RecallScopeSource = OfficialSource;
 
 export const RECALL_SCOPE_ENV = "OPENVIKING_RECALL_PEER_SCOPE";
 
@@ -77,41 +78,27 @@ export function harnessSection(config: Record<string, unknown>, harness = "dsh")
   return plugin === undefined ? undefined : sectionOf(plugin[harness]);
 }
 
-export interface ScopeLayerOptions {
+export interface ScopeLayerOptions extends OfficialSettingsOptions {
   /** The value a workspace layer declared, already validated. */
   workspaceScope?: unknown;
   /** The layer that declared it, for the view. */
   workspaceLayer?: string;
 }
 
-/** Resolve the effective scope the way resolveKnobs does: a valid env value
- * wins, then a workspace layer, then `plugin.dsh`, then `plugin`, then the
- * official default `all`. Invalid values are ignored rather than overriding
- * lower layers. */
+/** Resolve the actual official raw file merge, legacy/host and env layers.
+ * Invalid raw DSH overrides mask shared values before coercion. */
 export function effectiveRecallScope(
   config: Record<string, unknown>,
   env: RecallScopeEnv = {},
   options: ScopeLayerOptions = {},
 ): { scope: RecallScope; source: RecallScopeSource; envOverride: string; workspaceLayer: string } {
-  const raw = env[RECALL_SCOPE_ENV]?.trim() ?? "";
-  if (raw !== "") {
-    const fromEnv = normalizeRecallScope(raw);
-    if (fromEnv !== undefined) return { scope: fromEnv, source: "env", envOverride: raw, workspaceLayer: "" };
-  }
-  const fromWorkspace = normalizeRecallScope(options.workspaceScope);
-  if (fromWorkspace !== undefined) {
-    return {
-      scope: fromWorkspace,
-      source: "workspace",
-      envOverride: "",
-      workspaceLayer: options.workspaceLayer ?? "",
-    };
-  }
-  const fromHarness = normalizeRecallScope(harnessSection(config)?.recallPeerScope);
-  if (fromHarness !== undefined) return { scope: fromHarness, source: "plugin.dsh", envOverride: "", workspaceLayer: "" };
-  const fromShared = normalizeRecallScope(pluginSection(config)?.recallPeerScope);
-  if (fromShared !== undefined) return { scope: fromShared, source: "plugin", envOverride: "", workspaceLayer: "" };
-  return { scope: "all", source: "default", envOverride: "", workspaceLayer: "" };
+  const resolved = resolveOfficialSettings(config, env, { ...options, workspace: options.workspaceScope === undefined ? options.workspace
+    : { ...options.workspace, "recall.peer_scope": { value: options.workspaceScope, layer: options.workspaceLayer ?? "" } } });
+  const scope = normalizeRecallScope(resolved.settings.recallPeerScope);
+  if (!scope) throw new Error("Official recall scope schema unavailable");
+  const source = resolved.sources.recallPeerScope!;
+  return { scope, source, envOverride: source === "env" ? String(scope) : "",
+    workspaceLayer: source === "workspace" ? options.workspaceLayer ?? options.workspace?.["recall.peer_scope"]?.layer ?? "" : "" };
 }
 
 /** The shared `plugin` value, for the "other harnesses" note in the panel. */
@@ -120,9 +107,8 @@ export function sharedRecallScope(config: Record<string, unknown>): string {
   return value === "all" || value === "actor" ? value : "";
 }
 
-/** Synchronous snapshot taken when the routes are constructed — the moment the
- * official plugin applied with this file. A missing or unparsable file means
- * the official default, never a thrown startup error. */
+/** Legacy file-plan snapshot helper, not proof of a mounted runtime's cache.
+ * Manager routes use the shared reload coordinator instead. */
 export function snapshotLoadedRecallScope(
   path: string,
   env: RecallScopeEnv = {},
@@ -156,15 +142,17 @@ export async function saveRecallScope(path: string, scope: RecallScope): Promise
 
 export async function recallScopeView(
   path: string,
-  options: { env?: RecallScopeEnv; loadedScope: RecallScope; project: MemoryProject },
+  options: OfficialSettingsOptions & { env?: RecallScopeEnv; loadedScope: RecallScope; project: MemoryProject },
 ): Promise<RecallScopeView> {
   const env = options.env ?? process.env;
   const config = await readOvcliObject(path);
-  const declaration = options.project.declarations.find((item) => item.key === "recall.peer_scope");
-  const effective = effectiveRecallScope(config, env, {
-    workspaceScope: declaration?.value,
-    workspaceLayer: declaration?.layer,
-  });
+  const workspace = options.workspace ?? options.project.resolvedWorkspace ?? {};
+  const resolved = await readOfficialSettings(config, env, { ...options, workspace });
+  const scope = normalizeRecallScope(resolved.settings.recallPeerScope);
+  if (!scope) throw new Error("Official recall scope schema unavailable");
+  const source = resolved.sources.recallPeerScope!;
+  const effective = { scope, source, envOverride: source === "env" ? String(scope) : "",
+    workspaceLayer: source === "workspace" ? workspace["recall.peer_scope"]?.layer ?? "" : "" };
   return {
     ...effective,
     sharedScope: sharedRecallScope(config),

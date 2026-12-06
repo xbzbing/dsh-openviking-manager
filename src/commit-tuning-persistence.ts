@@ -1,4 +1,4 @@
-import { COMMIT_TUNING_KEYS, type CommitTuningPatch } from "./commit-tuning.js";
+import { COMMIT_TUNING_KEYS, readCanonicalCommitFileValues, type CommitTuningPatch } from "./commit-tuning.js";
 import { readConfigRevision, readConfigSnapshot } from "./config-mutation.js";
 import { writeOvcliObject } from "./ovcli-config.js";
 
@@ -57,7 +57,7 @@ export function parseCommitTuningPatch(raw: unknown): CommitTuningPatch {
 
 /** Caller serializes the entire save/reload transaction with withConfigMutation. */
 export async function saveCommitTuning(
-  path: string, patch: CommitTuningPatch, expectedRevision: string,
+  path: string, patch: CommitTuningPatch, expectedRevision: string, officialPackageDir?: string,
 ): Promise<{ changed: boolean; revision: string }> {
   const values = parseCommitTuningPatch(patch);
   if (typeof expectedRevision !== "string" || !/^[a-f0-9]{64}$/.test(expectedRevision)) {
@@ -68,6 +68,10 @@ export async function saveCommitTuning(
   const existing = parseConfig(snapshot.text);
   const shared = { ...(Object.hasOwn(existing, "plugin") ? object(existing.plugin, "plugin") : {}) };
   const harness = { ...(Object.hasOwn(shared, "dsh") ? object(shared.dsh, "plugin.dsh") : {}) };
+  // Preserve the original raw spelling of unchanged, valid official values.
+  // Explicit inheritance still deletes; a changed scalar is written strictly.
+  let canonical: CommitTuningPatch | undefined;
+  try { canonical = await readCanonicalCommitFileValues(harness, officialPackageDir); } catch { /* Explicit repair/restoration remains possible in this low-level writer. */ }
   let changed = false;
   for (const key of COMMIT_TUNING_KEYS) {
     if (values[key] === null) {
@@ -75,7 +79,7 @@ export async function saveCommitTuning(
         delete harness[key];
         changed = true;
       }
-    } else if (!Object.hasOwn(harness, key) || harness[key] !== values[key]) {
+    } else if (!Object.hasOwn(harness, key) || (harness[key] !== values[key] && canonical?.[key] !== values[key])) {
       harness[key] = values[key];
       changed = true;
     }

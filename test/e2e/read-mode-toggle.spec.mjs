@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 import { test, expect } from "@playwright/test";
+import { bindFixtureCwd, managerFixtureOptions } from "../fixtures/manager-env.mjs";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const action = "Toggle OpenViking memory for this session";
@@ -74,13 +75,14 @@ async function standaloneFixture() {
   await writeFile(preferencesPath, JSON.stringify({ showInputToggle: true }));
   const script = await readFile(join(root, "lib", "standalone.js"));
   const { makeManagerRoutes } = await import(join(root, "lib", "manager-api.js"));
-  const routes = new Map(makeManagerRoutes({
+  const routes = new Map(makeManagerRoutes(managerFixtureOptions(directory, {
     ovcliPath, preferencesPath, sessionGateStatus: () => ({ available: true, kind: "flow" }),
-  }).map((route) => [route.path, route.handler]));
+  })).map((route) => [route.path, route.handler]));
   const server = createServer((req, res) => {
     const url = new URL(req.url, "http://127.0.0.1");
     if (url.pathname === "/") return res.writeHead(200, { "content-type": "text/html" }).end('<!doctype html><html lang="en"><body><div id="root"></div><script src="/app.js"></script></body></html>');
     if (url.pathname === "/app.js") return res.writeHead(200, { "content-type": "application/javascript" }).end(script);
+    bindFixtureCwd(req, url, directory);
     const handler = routes.get(url.pathname);
     if (handler) return handler(req, res);
     res.writeHead(404).end();
@@ -141,12 +143,37 @@ test("explicit mode choices send mode only and follow the server's effective pol
     expect(await describedReason(toggle)).toMatch(/may still incur costs/i);
     await select.selectOption("full");
     await expect(select).toHaveValue("read-only"); await expect(select).toBeEnabled();
+    await expect(page.getByRole("status")).toContainText("Automatic session policy kept a stricter mode");
+    expect(await describedReason(toggle)).toMatch(/Full restores automatic policy/);
     await select.selectOption("off");
     await expect(select).toHaveValue("off"); await expect(toggle).toHaveAttribute("aria-pressed", "false");
     expect(writes).toEqual([
       { sessionId: "A", mode: "read-only" }, { sessionId: "A", mode: "full" }, { sessionId: "A", mode: "off" },
     ]);
   } finally { release.resolve(); await f.close(); }
+});
+
+test("a refused off-to-full choice never confirms a mode update or retries the write", async ({ page }) => {
+  const f = await harnessFixture(), writes = [];
+  await page.route("**/session-toggle**", route => {
+    if (route.request().method() === "PUT") {
+      writes.push(route.request().postDataJSON());
+      return route.fulfill({ status: 409, json: { ok: false, code: "session-gate-unavailable", error: "private-server-detail" } });
+    }
+    return route.fulfill({ json: { ok: true, value: value("A", "off") } });
+  });
+  try {
+    await page.goto(f.url);
+    const select = page.getByRole("combobox", { name: modeLabel }), toggle = page.getByRole("button", { name: action });
+    await expect(select).toHaveValue("off");
+    await select.selectOption("full");
+    await expect(toggle).not.toHaveAttribute("aria-pressed");
+    await expect(select).toHaveValue("");
+    await expect(select).toBeDisabled();
+    await expect(page.getByRole("status")).toContainText("unavailable");
+    await expect(page.locator("body")).not.toContainText("private-server-detail");
+    expect(writes).toEqual([{ sessionId: "A", mode: "full" }]);
+  } finally { await f.close(); }
 });
 
 test("legacy boolean button preserves true to off and false to full requests", async ({ page }) => {

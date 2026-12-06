@@ -1,6 +1,6 @@
 import { useId } from "react";
 import type { Translation } from "./i18n.js";
-import { COMMIT_KEYS, COMMIT_ENV, draftValues } from "./commit-tuning-model.js";
+import { COMMIT_KEYS, COMMIT_ENV, invalidDraftKeys } from "./commit-tuning-model.js";
 import { useCommitTuning } from "./use-commit-tuning.js";
 
 export function CommitTuningCard({ apiPrefix, fetchFn, t, disabled = false, cwd }: {
@@ -10,32 +10,39 @@ export function CommitTuningCard({ apiPrefix, fetchFn, t, disabled = false, cwd 
   const instance = useId();
   const { view, draft, dirty, status, acknowledged } = state;
   const blocked = disabled || state.blocked;
-  const invalidDraft = draftValues(draft) === null;
+  const invalidKeys = invalidDraftKeys(draft);
+  const invalidDraft = invalidKeys.length > 0;
   const actionStatus = status !== "" && !["commitTuningLoading", "commitTuningError", "commitTuningUnavailable"].includes(status);
-  const sources = { env: "commitTuningSourceEnv", workspace: "commitTuningSourceWorkspace", "plugin.dsh": "commitTuningSourceDsh", plugin: "commitTuningSourceShared", default: "commitTuningSourceDefault" } as const;
+  const sources = { env: "commitTuningSourceEnv", workspace: "commitTuningSourceWorkspace", "plugin.dsh": "commitTuningSourceDsh", plugin: "commitTuningSourceShared", "ov.conf": "commitTuningSourceLegacy", host: "commitTuningSourceHost", default: "commitTuningSourceDefault" } as const;
   const labels = { commitTokenThreshold: "commitTuningLimitTitle", commitIdleSeconds: "commitTuningIdleLabel", autoCommitOnCompact: "commitTuningCompactLabel" } as const;
   const hints = { commitTokenThreshold: "commitTuningLimitHelp", commitIdleSeconds: "commitTuningIdleHint", autoCommitOnCompact: "commitTuningCompactHint" } as const;
+  const errors = { commitTokenThreshold: "commitTuningTokenInvalid", commitIdleSeconds: "commitTuningIdleInvalid", autoCommitOnCompact: "commitTuningCompactInvalid" } as const;
   return <section className="ovm-card" aria-label={t("commitTuningTitle")} aria-busy={state.busy}>
     <h2>{t("commitTuningTitle")}</h2>
     <p className="ovm-hint">{t("commitTuningIntro")}</p>
     <p role={actionStatus ? "status" : undefined} aria-live="polite" className="ovm-status">{status ? t(status) : ""}</p>
     {view?.kind === "ready" ? <>
-      {view.restartPending ? <p className="ovm-warning">{t("commitTuningPending")}</p> : null}
+      {view.restartPending ? <p className="ovm-warning">{t(view.runtimeState === "unknown" || view.runtimeState === undefined ? "commitTuningRuntimeUnknown" : "commitTuningPending")}</p> : null}
       <form onSubmit={(event) => { event.preventDefault(); if (!blocked) void state.save(); }}>
         <div className="ovm-tuningGrid">
           {COMMIT_KEYS.map((key) => {
             const knob = view.knobs[key];
+            const fieldInvalid = invalidKeys.includes(key);
+            const describedBy = `${instance}-${key}-hint ${instance}-${key}-effective${fieldInvalid ? ` ${instance}-${key}-error` : ""}`;
             return <div className="ovm-tuningField" key={key}>
               <label htmlFor={`${instance}-${key}-input`}>{t(labels[key])}</label>
-              {key === "autoCommitOnCompact" ? <select id={`${instance}-${key}-input`} value={draft[key]} disabled={blocked} aria-describedby={`${instance}-${key}-hint ${instance}-${key}-effective`} onChange={(event) => state.change(key, event.target.value)}>
+              {key === "autoCommitOnCompact" ? <select id={`${instance}-${key}-input`} value={draft[key]} disabled={blocked} aria-invalid={fieldInvalid} aria-describedby={describedBy} onChange={(event) => state.change(key, event.target.value)}>
                 <option value="">{t("commitTuningInherit")}</option><option value="true">{t("commitTuningEnabled")}</option><option value="false">{t("commitTuningDisabled")}</option>
               </select> : <input id={`${instance}-${key}-input`} type="number" step={1} min={key === "commitTokenThreshold" ? 1000 : 0} max={key === "commitTokenThreshold" ? 1000000 : 604800}
-                value={draft[key]} placeholder={t("commitTuningInherit")} disabled={blocked} aria-describedby={`${instance}-${key}-hint ${instance}-${key}-effective`} onChange={(event) => state.change(key, event.target.value)} />}
+                value={draft[key]} placeholder={t("commitTuningInherit")} disabled={blocked} aria-invalid={fieldInvalid} aria-describedby={describedBy} onChange={(event) => state.change(key, event.target.value)} />}
               <p className="ovm-hint" id={`${instance}-${key}-hint`}>{t(hints[key])}</p>
               <p className="ovm-hint" id={`${instance}-${key}-effective`}>{t("commitTuningEffective", { value: String(knob.value), source: t(sources[knob.source]) })}</p>
+              {fieldInvalid ? <p className="ovm-warning" id={`${instance}-${key}-error`} aria-live="polite">{t(errors[key])}</p> : null}
               <p className="ovm-hint">{t("commitTuningOfficialDefault", { value: String(knob.default) })}</p>
               {knob.source === "env" ? <p className="ovm-warning">{t("commitTuningEnvOverride", { variable: COMMIT_ENV[key] })}</p> : null}
               {knob.source === "workspace" ? <p className="ovm-warning">{t("commitTuningWorkspaceOverride")}</p> : null}
+              {knob.source === "ov.conf" ? <p className="ovm-warning">{t("commitTuningLegacyOverride")}</p> : null}
+              {knob.source === "host" ? <p className="ovm-warning">{t("commitTuningHostOverride")}</p> : null}
             </div>;
           })}
         </div>

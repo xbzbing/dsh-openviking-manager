@@ -1,8 +1,9 @@
 import type { Translation } from "./i18n.js";
+import { SOURCE_KEYS, isConfigSource, isConfigRuntimeState, type ConfigSource, type ConfigRuntimeState } from "./view-keys.js";
 
 export interface RecallTuningKnobView<T> {
   value: T;
-  source: "env" | "workspace" | "plugin.dsh" | "plugin" | "default";
+  source: Exclude<ConfigSource, "ovcli">;
   configured: boolean;
   envOverride: string;
   workspaceLayer: string;
@@ -20,6 +21,7 @@ export interface RecallTuningView {
   timeoutMs: RecallTuningKnobView<number>;
   recallContextTimeoutMs: RecallTuningKnobView<number>;
   restartPending: boolean;
+  runtimeState?: ConfigRuntimeState;
   /** Pinned knobs no layer supplies yet — written once on first load. */
   initPatch: { scoreThreshold?: number; recallLimit?: number; recallQueryExpansion?: "auto" | "off"; recallExcludeUris?: string[]; timeoutMs?: number; recallContextTimeoutMs?: number };
 }
@@ -52,6 +54,14 @@ export function TuningCard(props: {
   t: Translation;
 }) {
   const { view, draft, dirtyCount, busy, initializing, envVars, workspaceLayers, onChange, onSave, t } = props;
+  const knobs = [
+    ["scoreThreshold", view.scoreThreshold], ["recallLimit", view.recallLimit], ["recallQueryExpansion", view.recallQueryExpansion],
+    ["recallExcludeUris", view.recallExcludeUris], ["recallEventsDecayProtection", view.recallEventsDecayProtection],
+    ["timeoutMs", view.timeoutMs], ["recallContextTimeoutMs", view.recallContextTimeoutMs],
+  ] as const;
+  if (!knobs.every(([, knob]) => isConfigSource(knob?.source)) || !isConfigRuntimeState(view.runtimeState)) {
+    return <section className="ovm-card" aria-label={t("tuningTitle")}><h2>{t("tuningTitle")}</h2><p className="ovm-warning" role="alert">{t("configSourceUnavailable")}</p></section>;
+  }
   return (
 
       <section className="ovm-card" aria-label={t("tuningTitle")}>
@@ -170,6 +180,11 @@ export function TuningCard(props: {
             not hide that the file value is not the effective one. */}
         {envVars.length > 0 ? <p className="ovm-warning" role="alert">{t("tuningEnvWarning", { vars: envVars.join(", ") })}</p> : null}
         {workspaceLayers.length > 0 ? <p className="ovm-warning" role="alert">{t("tuningWorkspaceWarning", { keys: workspaceLayers.join(", ") })}</p> : null}
+        {(["ov.conf", "host"] as const).map(source => {
+          const keys = knobs.filter(([, knob]) => knob.source === source).map(([key]) => key);
+          return keys.length > 0 ? <p className="ovm-hint" key={source}>{t("configSourceKeys", { keys: keys.join(", "), source: t(SOURCE_KEYS[source]) })} {t("configExternalDraftNotice")}</p> : null;
+        })}
+        {view.runtimeState === "unknown" || view.runtimeState === "pending" ? <p className="ovm-hint">{t(view.runtimeState === "unknown" ? "configRuntimeUnknown" : "configRuntimePending")}</p> : null}
       </section>
   );
 }

@@ -16,6 +16,7 @@ async function fixture(t, source) {
   await writeFile(join(root, "package.json"), '{"type":"module"}', "utf8");
   await copyFile(new URL("../../lib/commit-tuning.js", import.meta.url), join(root, "commit-tuning.js"));
   await copyFile(new URL("../../lib/config-mutation.js", import.meta.url), join(root, "config-mutation.js"));
+  await copyFile(new URL("../../lib/official-settings.js", import.meta.url), join(root, "official-settings.js"));
   if (source !== undefined) {
     const packageDir = join(root, "node_modules/@openviking/dsh-memory-plugin");
     await mkdir(join(packageDir, "shared"), { recursive: true });

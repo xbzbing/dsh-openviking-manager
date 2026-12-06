@@ -44,7 +44,7 @@ test("file layers resolve with official coercion while preserving read-only byte
   assert.equal(view.knobs.commitTokenThreshold.value, 250000);
   assert.equal(view.knobs.commitTokenThreshold.source, "plugin.dsh");
   assert.equal(view.knobs.commitTokenThreshold.configured, true);
-  assert.equal(view.knobs.commitTokenThreshold.fileValue, null);
+  assert.equal(view.knobs.commitTokenThreshold.fileValue, 250000);
   assert.equal(view.knobs.commitIdleSeconds.value, 45);
   assert.equal(view.knobs.commitIdleSeconds.source, "plugin");
   assert.equal(view.knobs.autoCommitOnCompact.value, true);
@@ -115,9 +115,9 @@ test("effective values and configured flags match the installed official resolve
   const { resolveKnobs } = await import(pathToFileURL(join(dirname(packagePath), "shared/config-schema.mjs")).href);
   const keys = ["commitTokenThreshold", "commitIdleSeconds", "autoCommitOnCompact"];
   for (const raw of [null, "", " ", "invalid-dummy-secret", 0, 1, -1, 1000001, 1234.5, true, false, [], [120000]]) {
-    const harness = Object.fromEntries(keys.map((key) => [key, raw]));
-    const path = await tempConfig(t, { plugin: { dsh: harness } });
-    const expected = resolveKnobs({ harness: "dsh", layers: [{ name: "plugin.dsh", data: harness }], env: {} });
+    const shared = Object.fromEntries(keys.map((key) => [key, raw]));
+    const path = await tempConfig(t, { plugin: shared });
+    const expected = resolveKnobs({ harness: "dsh", layers: [{ name: "plugin", data: shared }], env: {} });
     const view = await readCommitTuning(path, { env: {} });
     assert.equal(view.kind, "ready");
     for (const key of keys) {

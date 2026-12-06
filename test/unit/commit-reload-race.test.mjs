@@ -5,11 +5,15 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
+import { performance } from "node:perf_hooks";
 import { makeManagerRoutes, MANAGER_API_PREFIX } from "../../lib/manager-api.js";
 
 const VALUES = { commitTokenThreshold: 250000, commitIdleSeconds: 0, autoCommitOnCompact: false };
 const COMMIT_PATH = `${MANAGER_API_PREFIX}/commit-tuning`;
 const RESTART_PATH = `${MANAGER_API_PREFIX}/recall-scope/restart`;
+// The watchdog must remain real even when the production deadline is mocked.
+const realSetTimeout = globalThis.setTimeout;
+const realClearTimeout = globalThis.clearTimeout;
 
 function latch() {
   let resolve;
@@ -21,10 +25,10 @@ function latch() {
 async function withinBudget(operation) {
   let timer;
   const deadline = new Promise((_, reject) => {
-    timer = setTimeout(() => reject(new Error("Route did not reach the expected checkpoint")), 2000);
+    timer = realSetTimeout(() => reject(new Error("Route did not reach the expected checkpoint")), 2000);
   });
   try { return await Promise.race([operation, deadline]); }
-  finally { clearTimeout(timer); }
+  finally { realClearTimeout(timer); }
 }
 
 async function fixture(t, restartMemoryPlugin, restartTimeoutMs) {
@@ -40,7 +44,8 @@ async function fixture(t, restartMemoryPlugin, restartTimeoutMs) {
     await rm(root, { recursive: true, force: true });
   });
   const routes = new Map(makeManagerRoutes({
-    ovcliPath: configPath, ovconfPath, env: {}, restartMemoryPlugin, restartTimeoutMs,
+    ovcliPath: configPath, ovconfPath, env: { DSH_HOME: join(root, "dsh"), OPENVIKING_HOME: join(root, "home"), OPENVIKING_STATE_DIR: join(root, "state"),
+      OPENVIKING_CLI_CONFIG_FILE: configPath, OPENVIKING_CONFIG_FILE: ovconfPath }, restartMemoryPlugin, restartTimeoutMs,
   }).map(route => [route.path, route.handler]));
   const request = async (path, method = "GET", body) => {
     const req = Readable.from(body === undefined ? [] : [Buffer.from(JSON.stringify(body))]);
@@ -60,6 +65,9 @@ async function fixture(t, restartMemoryPlugin, restartTimeoutMs) {
 
 for (const timedOut of [false, true]) {
   test(`commit save does not dispatch another reload when manual restart ${timedOut ? "times out but remains in flight" : "wins the pre-save async window"}`, async t => {
+    let clock = 0;
+    t.mock.method(performance, "now", () => clock);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
     const restartStarted = latch();
     const releaseRestart = latch();
     const projectReadEntered = latch();
@@ -97,6 +105,10 @@ for (const timedOut of [false, true]) {
       manualRequest = f.request(RESTART_PATH, "POST");
       await withinBudget(restartStarted.promise);
       if (timedOut) {
+        // Exercise a DISPATCHED timeout, not a sampler that happened to run
+        // slowly under full-suite load. Pre-dispatch time is deliberately frozen.
+        clock += 25;
+        t.mock.timers.tick(25);
         const manual = await manualRequest;
         assert.equal(manual.status, 200);
         assert.equal(manual.body.value.reason, "restart-timeout");
@@ -124,6 +136,9 @@ for (const timedOut of [false, true]) {
 
       releaseRestart.resolve();
       await manualRequest;
+      // The HTTP timeout may have settled before the underlying restart's
+      // continuation. Flush that continuation before checking the released fence.
+      await new Promise(resolve => setImmediate(resolve));
       // A no-op after settlement proves the fence was released without causing
       // an automatic retry or claiming the separately saved plan was applied.
       const noOp = await f.request(COMMIT_PATH, "PUT", { revision: saved.body.value.revision, values: VALUES });
@@ -135,6 +150,7 @@ for (const timedOut of [false, true]) {
       releaseProjectRead.resolve();
       releaseRestart.resolve();
       await Promise.allSettled([saveRequest, manualRequest]);
+      t.mock.timers.reset();
       t.mock.restoreAll();
       syncBuiltinESMExports();
     }

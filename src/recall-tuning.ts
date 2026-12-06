@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { readOvcliObject } from "./ovcli-config.js";
-import { harnessSection, pluginSection } from "./recall-scope.js";
+import { readOfficialSettings, resolveOfficialSettings, type OfficialSettingsOptions, type OfficialSource, type SettingsResolution } from "./official-settings.js";
 
 /** Config-face resolution for the official recall tuning knobs.
  *
@@ -23,13 +23,10 @@ import { harnessSection, pluginSection } from "./recall-scope.js";
  * save) lives in `recall-tuning-persistence.ts`, which imports the specs
  * exported here so both paths share one definition.
  *
- * Resolution mirrors `effectiveRecallScope` and the official loader:
- * `env` first (it outranks any file this plugin can write and the UI must show
- * the override rather than let a file value pretend), then the workspace layers
- * the caller resolved (a repository's committed `.openviking/config.json`
- * outranks ovcli.conf), then `plugin.dsh`, then `plugin`, then the official
- * default. The legacy `ov.conf` layer sits below everything written here and is
- * deliberately not read. Writes go to `plugin.dsh` only: this is the DSH panel
+ * Reads delegate to the actual official schema and raw-merge projection:
+ * file overrides are merged before coercion, workspace uses the official
+ * normalized settings, and env outranks every file. Legacy ov.conf and mounted
+ * host input remain visible below the file layer. Writes go to `plugin.dsh` only: this is the DSH panel
  * and the shared `plugin` section belongs to every other harness on the
  * machine. A restore-to-stock retires the key from both sections, because a
  * leftover shared value would otherwise keep pinning the knob.
@@ -47,16 +44,14 @@ import { harnessSection, pluginSection } from "./recall-scope.js";
  * (official default 0 = derive) so it only takes effect when someone sets it to
  * cap the server-assembled search below the expansion/rewrite floors.
  *
- * Like the official loader, a layer whose value does not parse is ignored
- * rather than overriding the layer below it. The one deliberate simplification
- * is a blank string: the official coercion treats it as "keep the previous
- * value but mark the knob configured", while here it counts as absent. */
+ * Raw invalid/blank overrides follow the actual official coercion rather than
+ * a local approximation; neither defaults nor configured flags are invented. */
 
 export type RecallTuningEnv = { [key: string]: string | undefined };
 
 export type RecallQueryExpansion = "auto" | "off";
 
-export type RecallTuningSource = "env" | "workspace" | "plugin.dsh" | "plugin" | "default";
+export type RecallTuningSource = OfficialSource;
 
 export interface RecallTuningKnob<T> {
   /** Effective value after the layers, already clamped into the official domain. */
@@ -232,124 +227,25 @@ export const PRODUCT_DEFAULTS = new Map<KnobSpec, unknown>([
   [TIMEOUT_MS, 15000],
 ]);
 
-const UNPARSEABLE = Symbol("unparseable");
-
 export function asRecord(value: unknown): Record<string, unknown> | undefined {
   return typeof value === "object" && value !== null && !Array.isArray(value)
     ? value as Record<string, unknown>
     : undefined;
 }
 
-/** Same coercion as the official `coerceKnobValue`, clamping into the declared
- * domain instead of rejecting: a config file must never kill a hook. */
-function coerce(spec: KnobSpec, raw: unknown): unknown {
-  switch (spec.kind) {
-    case "number":
-    case "int": {
-      if (typeof raw === "string" && raw.trim() === "") return UNPARSEABLE;
-      const value = spec.kind === "int" ? Math.round(Number(raw)) : Number(raw);
-      if (!Number.isFinite(value)) return UNPARSEABLE;
-      const floored = spec.min === undefined ? value : Math.max(spec.min, value);
-      return spec.max === undefined ? floored : Math.min(spec.max, floored);
-    }
-    case "enum": {
-      const word = String(raw ?? "").trim();
-      return spec.values !== undefined && spec.values.includes(word) ? word : UNPARSEABLE;
-    }
-    case "list": {
-      const items = Array.isArray(raw) ? raw : typeof raw === "string" ? raw.split(",") : null;
-      if (items === null) return UNPARSEABLE;
-      return items
-        .filter((item): item is string => typeof item === "string")
-        .map((item) => item.trim())
-        .filter(Boolean);
-    }
-    case "string": {
-      // Official default for this kind of knob is "unset"; the server owns the
-      // syntax, so a blank string is "no value" rather than a configured one.
-      const value = typeof raw === "string" ? raw.trim() : "";
-      return value === "" ? UNPARSEABLE : value;
-    }
-  }
-}
-
-interface KnobLayer {
-  name: Exclude<RecallTuningSource, "default">;
-  data: Record<string, unknown> | undefined;
-}
-
-function layersOf(config: Record<string, unknown>): KnobLayer[] {
-  return [
-    // Low to high: within ovcli.conf the harness section wins over the shared
-    // one, exactly as loadPluginSettings merges them, and env is applied last.
-    { name: "plugin", data: pluginSection(config) },
-    { name: "plugin.dsh", data: harnessSection(config) },
-  ];
-}
-
-function resolveKnob<T>(
-  spec: KnobSpec,
-  layers: KnobLayer[],
-  env: RecallTuningEnv,
-  workspace?: { value: unknown; layer: string },
-): RecallTuningKnob<T> {
-  let value = spec.fallback as T;
-  let source: RecallTuningSource = "default";
-  let configured = false;
-  let workspaceLayer = "";
-
-  for (const layer of layers) {
-    const data = layer.data;
-    if (data === undefined) continue;
-    // Aliases first so the canonical name wins when one layer carries both.
-    for (const key of [...spec.aliases, spec.key]) {
-      if (!Object.prototype.hasOwnProperty.call(data, key)) continue;
-      const raw = data[key];
-      if (raw === undefined) continue;
-      const coerced = coerce(spec, raw);
-      if (coerced === UNPARSEABLE) continue;
-      value = coerced as T;
-      configured = true;
-      source = layer.name;
-    }
-  }
-
-  // A workspace layer outranks ovcli.conf — the official loader merges it on
-  // top — but the environment still outranks the workspace.
-  if (workspace !== undefined) {
-    const coerced = coerce(spec, workspace.value);
-    if (coerced !== UNPARSEABLE) {
-      value = coerced as T;
-      configured = true;
-      source = "workspace";
-      workspaceLayer = workspace.layer;
-    }
-  }
-
-  const rawEnv = env[spec.envVar];
-  if (rawEnv !== undefined && rawEnv !== null && String(rawEnv) !== "") {
-    const coerced = coerce(spec, rawEnv);
-    if (coerced !== UNPARSEABLE) {
-      value = coerced as T;
-      configured = true;
-      source = "env";
-      workspaceLayer = "";
-    }
-  }
-
-  const pinned = PRODUCT_DEFAULTS.has(spec);
-  return {
-    value,
-    source,
-    configured,
-    envOverride: source === "env" ? String(rawEnv ?? "") : "",
-    workspaceLayer,
-    envVar: spec.envVar,
-    // A product default changes what "restore the default" means for this
-    // knob; it never changes the effective value of a keyless file.
-    default: (pinned ? PRODUCT_DEFAULTS.get(spec) : spec.fallback) as T,
-    pinned,
-  };
+function projectedRecallTuning(resolved: SettingsResolution, workspace: WorkspaceKnobValues): RecallTuningState {
+  return Object.fromEntries(SPECS.map(spec => {
+    const source = resolved.sources[spec.key]!;
+    const value = resolved.settings[spec.key];
+    const valid = spec.kind === "list" ? Array.isArray(value) && value.every(item => typeof item === "string")
+      : spec.kind === "string" ? typeof value === "string"
+        : spec.kind === "enum" ? spec.values?.includes(String(value))
+          : typeof value === "number" && Number.isFinite(value) && (spec.kind !== "int" || Number.isInteger(value));
+    if (!valid || source === undefined) throw new Error("Official recall tuning schema unavailable");
+    return [spec.key, { value, source, configured: resolved.configured.has(spec.key),
+      envOverride: source === "env" ? String(value) : "", workspaceLayer: source === "workspace" ? workspace[spec.workspaceKey ?? ""]?.layer ?? "" : "",
+      envVar: spec.envVar, default: PRODUCT_DEFAULTS.has(spec) ? PRODUCT_DEFAULTS.get(spec) : resolved.defaults[spec.key], pinned: PRODUCT_DEFAULTS.has(spec) }];
+  })) as unknown as RecallTuningState;
 }
 
 /** Workspace declarations, keyed by the official dotted key each knob projects
@@ -363,29 +259,9 @@ export function effectiveRecallTuning(
   config: Record<string, unknown>,
   env: RecallTuningEnv = {},
   workspace: WorkspaceKnobValues = {},
+  options: OfficialSettingsOptions = {},
 ): RecallTuningState {
-  const layers = layersOf(config);
-  const declared = (spec: KnobSpec): { value: unknown; layer: string } | undefined =>
-    spec.workspaceKey === undefined ? undefined : workspace[spec.workspaceKey];
-  return {
-    scoreThreshold: resolveKnob<number>(SCORE_THRESHOLD, layers, env, declared(SCORE_THRESHOLD)),
-    recallLimit: resolveKnob<number>(RECALL_LIMIT, layers, env, declared(RECALL_LIMIT)),
-    recallQueryExpansion: resolveKnob<RecallQueryExpansion>(QUERY_EXPANSION, layers, env, declared(QUERY_EXPANSION)),
-    recallExcludeUris: resolveKnob<string[]>(EXCLUDE_URIS, layers, env, declared(EXCLUDE_URIS)),
-    recallEventsDecayProtection: resolveKnob<string>(
-      EVENTS_DECAY_PROTECTION,
-      layers,
-      env,
-      declared(EVENTS_DECAY_PROTECTION),
-    ),
-    timeoutMs: resolveKnob<number>(TIMEOUT_MS, layers, env, declared(TIMEOUT_MS)),
-    recallContextTimeoutMs: resolveKnob<number>(
-      RECALL_CONTEXT_TIMEOUT_MS,
-      layers,
-      env,
-      declared(RECALL_CONTEXT_TIMEOUT_MS),
-    ),
-  };
+  return projectedRecallTuning(resolveOfficialSettings(config, env, { ...options, workspace }), workspace);
 }
 
 function readConfigObject(path: string): Record<string, unknown> {
@@ -397,9 +273,8 @@ function readConfigObject(path: string): Record<string, unknown> {
   }
 }
 
-/** Synchronous snapshot taken when the routes are constructed — the moment the
- * official plugin applied with this file. A missing or unparsable file means
- * the official defaults, never a thrown startup error. */
+/** Legacy file-plan snapshot helper, not a runtime acknowledgement.
+ * Manager routes use the shared reload coordinator instead. */
 export function snapshotLoadedRecallTuning(
   path: string,
   env: RecallTuningEnv = {},
@@ -412,8 +287,9 @@ export async function currentRecallTuning(
   path: string,
   env: RecallTuningEnv = {},
   workspace: WorkspaceKnobValues = {},
+  options: OfficialSettingsOptions = {},
 ): Promise<RecallTuningState> {
-  return effectiveRecallTuning(await readOvcliObject(path), env, workspace);
+  return projectedRecallTuning(await readOfficialSettings(await readOvcliObject(path), env, { ...options, workspace }), workspace);
 }
 
 function sameValue(left: unknown, right: unknown): boolean {
@@ -453,11 +329,11 @@ export function recallTuningInitPatch(state: RecallTuningState): RecallTuningPat
 
 export async function recallTuningView(
   path: string,
-  options: { env?: RecallTuningEnv; loaded: RecallTuningState; workspace?: WorkspaceKnobValues },
+  options: OfficialSettingsOptions & { env?: RecallTuningEnv; loaded: RecallTuningState; workspace?: WorkspaceKnobValues },
 ): Promise<RecallTuningView> {
   const env = options.env ?? process.env;
   const workspace = options.workspace ?? {};
-  const current = await currentRecallTuning(path, env, workspace);
+  const current = await currentRecallTuning(path, env, workspace, options);
   // An env-configured knob cannot drift: the plugin loaded the same variable
   // at startup and file edits never reach it, so it never reads as pending.
   return {

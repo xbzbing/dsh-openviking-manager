@@ -57,7 +57,7 @@ async function requestToggle(
 
 export function OpenVikingToggle({ sessionId, t, apiPrefix = DEFAULT_TOGGLE_API_PREFIX, fetchFn = fetch }: OpenVikingToggleProps) {
   const scope = { sessionId, apiPrefix, fetchFn };
-  const [state, setState] = useState({ ...scope, enabled: true, mode: "full" as MemoryMode, available: false });
+  const [state, setState] = useState({ ...scope, enabled: true, mode: "full" as MemoryMode, available: false, restricted: false });
   const [busy, setBusy] = useState(true);
   const [failed, setFailed] = useState(false);
   const generation = useRef(0);
@@ -69,7 +69,7 @@ export function OpenVikingToggle({ sessionId, t, apiPrefix = DEFAULT_TOGGLE_API_
 
   useEffect(() => {
     mutationGeneration.current = undefined;
-    setState({ ...scope, enabled: true, mode: "full", available: false });
+    setState({ ...scope, enabled: true, mode: "full", available: false, restricted: false });
     const load = () => {
       // A focus change must not race a write already in flight.
       if (mutationGeneration.current !== undefined) return;
@@ -86,7 +86,7 @@ export function OpenVikingToggle({ sessionId, t, apiPrefix = DEFAULT_TOGGLE_API_
             signal: controller.signal,
           });
           if (generation.current !== current) return;
-          if (value.kind === "available") setState({ ...scope, enabled: value.enabled, mode: value.mode, available: true });
+          if (value.kind === "available") setState({ ...scope, enabled: value.enabled, mode: value.mode, available: true, restricted: false });
           // A read failure is retryable, but it must not masquerade as the
           // capability being gone; focus/visibilitychange re-reads clear it.
           else if (value.kind === "failed") setFailed(true);
@@ -137,7 +137,8 @@ export function OpenVikingToggle({ sessionId, t, apiPrefix = DEFAULT_TOGGLE_API_
       if (value.kind === "failed") throw new Error("toggle rejected");
       // Effective policy can be stricter than the user's choice (e.g. a
       // subagent requesting full). Only the server response confirms state.
-      setState({ ...scope, enabled: value.enabled, mode: value.mode, available: true });
+      const requestedFull = "mode" in choice ? choice.mode === "full" : choice.enabled;
+      setState({ ...scope, enabled: value.enabled, mode: value.mode, available: true, restricted: requestedFull && value.mode !== "full" });
       setFailed(false);
     } catch {
       if (generation.current === current) setFailed(true);
@@ -150,12 +151,13 @@ export function OpenVikingToggle({ sessionId, t, apiPrefix = DEFAULT_TOGGLE_API_
   // pending > failed > unavailable: a failed write on a known state says
   // "could not update", a failed read says "could not read", and only a
   // server-confirmed unavailability claims the gate is gone.
-  const stateHint = pending
+  const modeHint = pending
     ? t("toggleLoading")
     : failed ? t(available ? "toggleFailed" : "toggleReadFailed")
       : !available ? t("toggleUnavailable")
         : state.mode === "read-only" ? t("toggleStateReadOnly")
           : t(state.mode === "full" ? "toggleModeFullHint" : "toggleModeOffHint");
+  const stateHint = !pending && !failed && available && state.restricted ? `${modeHint} ${t("togglePolicyRestricted")}` : modeHint;
   // aria-disabled keeps the pill focusable so keyboard and screen-reader users
   // reach the reason; changeMode() itself refuses the write. The reason travels via
   // aria-describedby on a visually hidden node, not `title`, which would stack a
@@ -196,7 +198,7 @@ export function OpenVikingToggle({ sessionId, t, apiPrefix = DEFAULT_TOGGLE_API_
         <option value="read-only">{t("toggleModeReadOnly")}</option>
         <option value="off">{t("toggleModeOff")}</option>
       </select>
-      <span id={hintId} className="ovm-vh">{stateHint}</span>
+      <span id={hintId} className="ovm-vh" role="status" aria-live="polite">{stateHint}</span>
     </div>
   );
 }

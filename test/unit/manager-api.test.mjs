@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createServer, request as httpRequest } from "node:http";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { makeManagerRoutes } from "../../lib/manager-api.js";
 import { isSessionOpenVikingEnabled } from "../../lib/session-toggle.js";
 
@@ -12,9 +12,16 @@ const SESSION_TOGGLE_PATH = "/plugins/dsh-openviking-manager/api/session-toggle"
 const VERSION_PATH = "/plugins/dsh-openviking-manager/api/version";
 
 async function withRoutes(t, ovcliPath, options = {}) {
-  const routes = new Map(makeManagerRoutes({ ovcliPath, sessionGateStatus: () => ({ available: true, kind: "flow" }), ...options }).map((route) => [route.path, route.handler]));
+  const root = dirname(ovcliPath);
+  const ovconfPath = options.ovconfPath ?? join(root, "ov.conf");
+  const env = { DSH_HOME: join(root, "dsh"), OPENVIKING_HOME: join(root, "home"), OPENVIKING_STATE_DIR: join(root, "state"),
+    OPENVIKING_CLI_CONFIG_FILE: ovcliPath, OPENVIKING_CONFIG_FILE: ovconfPath, ...options.env };
+  const routes = new Map(makeManagerRoutes({ ovcliPath, ovconfPath, sessionGateStatus: () => ({ available: true, kind: "flow" }), ...options, env }).map((route) => [route.path, route.handler]));
   const server = createServer((req, res) => {
-    const path = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    if (!url.searchParams.has("cwd")) url.searchParams.set("cwd", root);
+    req.url = url.pathname + url.search;
+    const path = url.pathname;
     const handler = routes.get(path);
     if (!handler) {
       res.writeHead(404).end();

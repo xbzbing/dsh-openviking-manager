@@ -2,10 +2,12 @@ import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { readConfigSnapshot } from "./config-mutation.js";
+import { resolveOfficialKnobSettings, type OfficialKnobSchema } from "./official-settings.js";
 import type { RecallTuningEnv, RecallTuningSource, WorkspaceKnobValues } from "./recall-tuning.js";
 
 export const COMMIT_TUNING_KEYS = ["commitTokenThreshold", "commitIdleSeconds", "autoCommitOnCompact"] as const;
 export type CommitTuningKey = typeof COMMIT_TUNING_KEYS[number];
+export type CommitTuningSource = RecallTuningSource | "ov.conf" | "host";
 
 export interface CommitTuningPatch {
   commitTokenThreshold: number | null;
@@ -15,7 +17,7 @@ export interface CommitTuningPatch {
 
 export interface CommitTuningKnob<T> {
   value: T;
-  source: RecallTuningSource;
+  source: CommitTuningSource;
   configured: boolean;
   default: T;
   envVar: string;
@@ -55,7 +57,8 @@ interface OfficialResolution {
 
 interface OfficialSchema {
   knobs: OfficialKnob[];
-  resolve: (input: { harness: string; layers: Array<{ name: string; data: Record<string, unknown> }>; env: RecallTuningEnv }) => OfficialResolution;
+  resolve: OfficialKnobSchema["resolveKnobs"];
+  coerce: OfficialKnobSchema["coerceKnobValue"];
 }
 
 const DECLARATIONS = {
@@ -82,7 +85,7 @@ async function officialSchema(officialPackageDir?: string): Promise<OfficialSche
     .resolve("@openviking/dsh-memory-plugin/package.json"));
   const module: unknown = await import(pathToFileURL(join(packageDir, "shared/config-schema.mjs")).href);
   const schema = record(module);
-  if (!schema || !Array.isArray(schema.KNOBS) || typeof schema.resolveKnobs !== "function") {
+  if (!schema || !Array.isArray(schema.KNOBS) || typeof schema.resolveKnobs !== "function" || typeof schema.coerceKnobValue !== "function") {
     throw new Error("Official schema contract mismatch");
   }
   const declarations = schema.KNOBS;
@@ -104,26 +107,44 @@ async function officialSchema(officialPackageDir?: string): Promise<OfficialSche
     }
     return declaration;
   });
-  return { knobs, resolve: schema.resolveKnobs as OfficialSchema["resolve"] };
+  return { knobs, resolve: schema.resolveKnobs as OfficialSchema["resolve"], coerce: schema.coerceKnobValue as OfficialSchema["coerce"] };
 }
 
 function projectedKnob(
-  knob: OfficialKnob, result: OfficialResolution, harness: Record<string, unknown>, workspace: WorkspaceKnobValues,
+  knob: OfficialKnob, result: OfficialResolution, fileValues: CommitTuningPatch, workspace: WorkspaceKnobValues,
 ): CommitTuningKnob<number | boolean> {
   const value = result.settings[knob.name];
   const fallback = knob.harness?.dsh ?? knob.default;
   if (!validValue(knob, value) || !validValue(knob, fallback)) throw new Error("Official resolution contract mismatch");
   const source = result.sources[knob.name] ?? "default";
-  if (source !== "default" && source !== "plugin" && source !== "plugin.dsh" && source !== "workspace" && source !== "env") {
+  if (source !== "default" && source !== "plugin" && source !== "plugin.dsh" && source !== "workspace" && source !== "env" && source !== "ov.conf" && source !== "host") {
     throw new Error("Official resolution contract mismatch");
   }
-  const fileValue = harness[knob.name];
   return {
     value, source, configured: result.configured.has(knob.name), default: fallback,
     envVar: knob.env, envOverride: source === "env" ? String(value) : "",
     workspaceLayer: source === "workspace" && knob.workspace ? workspace[knob.workspace]?.layer ?? "" : "",
-    fileValue: validValue(knob, fileValue) ? fileValue : null,
+    fileValue: fileValues[knob.name],
   };
+}
+
+function canonicalFileValues(schema: OfficialSchema, harness: Record<string, unknown>): CommitTuningPatch {
+  const resolved = schema.resolve({ harness: "dsh", layers: [{ name: "plugin.dsh", data: harness }], env: {} });
+  const values: Record<string, number | boolean | null> = {};
+  for (const knob of schema.knobs) {
+    if (!Object.hasOwn(harness, knob.name)) { values[knob.name] = null; continue; }
+    const value = resolved.settings[knob.name];
+    // An invalid present field cannot look absent: a complete three-value PUT
+    // would otherwise silently delete it during an unrelated edit.
+    if (!resolved.configured.has(knob.name) || !validValue(knob, value)) throw new Error("Invalid DSH commit setting");
+    values[knob.name] = value;
+  }
+  return values as unknown as CommitTuningPatch;
+}
+
+/** Safe scalar drafts and semantic equality both use the actual schema. */
+export async function readCanonicalCommitFileValues(harness: Record<string, unknown>, officialPackageDir?: string): Promise<CommitTuningPatch> {
+  return canonicalFileValues(await officialSchema(officialPackageDir), harness);
 }
 
 /** Read-only configuration plan, not proof of the mounted plugin's loaded
@@ -133,6 +154,8 @@ export async function readCommitTuning(
   options: {
     env: RecallTuningEnv;
     workspace?: WorkspaceKnobValues;
+    legacy?: Record<string, unknown>;
+    hostInput?: Record<string, unknown>;
     /** Host-only binding to a verified official plugin; never request input. */
     officialPackageDir?: string;
   },
@@ -156,20 +179,16 @@ export async function readCommitTuning(
   }
   try {
     const schema = await officialSchema(options.officialPackageDir);
+    const fileValues = canonicalFileValues(schema, harness);
     const workspace = options.workspace ?? {};
-    const workspaceData = Object.fromEntries(schema.knobs
-      .filter((knob) => knob.workspace && workspace[knob.workspace] !== undefined)
-      .map((knob) => [knob.name, workspace[knob.workspace!]!.value]));
-    const pick = (data: Record<string, unknown>) => Object.fromEntries(COMMIT_TUNING_KEYS
-      .filter((key) => Object.hasOwn(data, key)).map((key) => [key, data[key]]));
-    const resolved = schema.resolve({ harness: "dsh", layers: [
-      { name: "plugin", data: pick(shared) }, { name: "plugin.dsh", data: pick(harness) },
-      { name: "workspace", data: workspaceData },
-    ], env: Object.fromEntries(schema.knobs.map((knob) => [knob.env, options.env[knob.env]])) });
+    const resolved = resolveOfficialKnobSettings({ KNOBS: schema.knobs, resolveKnobs: schema.resolve, coerceKnobValue: schema.coerce },
+      { plugin: { ...shared, dsh: harness } },
+      Object.fromEntries(schema.knobs.map(knob => [knob.env, options.env[knob.env]])),
+      { legacy: options.legacy, hostInput: options.hostInput, workspace });
     if (!record(resolved.settings) || !(resolved.configured instanceof Set) || !record(resolved.sources)) {
       throw new Error("Official resolution contract mismatch");
     }
-    const knobs = Object.fromEntries(schema.knobs.map((knob) => [knob.name, projectedKnob(knob, resolved, harness, workspace)])) as unknown as CommitTuningKnobs;
+    const knobs = Object.fromEntries(schema.knobs.map((knob) => [knob.name, projectedKnob(knob, resolved, fileValues, workspace)])) as unknown as CommitTuningKnobs;
     return { kind: "ready", revision, knobs };
   } catch {
     return { kind: "unavailable", revision, reason: "Official commit tuning schema is unavailable or incompatible" };

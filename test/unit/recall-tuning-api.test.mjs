@@ -3,18 +3,25 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { makeManagerRoutes } from "../../lib/manager-api.js";
 
 const TUNING_PATH = "/plugins/dsh-openviking-manager/api/recall-tuning";
 const RESTART_PATH = "/plugins/dsh-openviking-manager/api/recall-scope/restart";
 
 async function withRoutes(t, ovcliPath, options = {}) {
+  const root = dirname(ovcliPath);
+  const ovconfPath = options.ovconfPath ?? join(root, "ov.conf");
+  const env = { DSH_HOME: join(root, "dsh"), OPENVIKING_HOME: join(root, "home"), OPENVIKING_STATE_DIR: join(root, "state"),
+    OPENVIKING_CLI_CONFIG_FILE: ovcliPath, OPENVIKING_CONFIG_FILE: ovconfPath, ...options.env };
   const routes = new Map(
-    makeManagerRoutes({ ovcliPath, env: {}, ...options }).map((route) => [route.path, route.handler]),
+    makeManagerRoutes({ ovcliPath, ovconfPath, ...options, env }).map((route) => [route.path, route.handler]),
   );
   const server = createServer((req, res) => {
-    const path = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    if (!url.searchParams.has("cwd")) url.searchParams.set("cwd", root);
+    req.url = url.pathname + url.search;
+    const path = url.pathname;
     const handler = routes.get(path);
     if (!handler) {
       res.writeHead(404).end();
@@ -36,7 +43,7 @@ async function request(base, path, { method = "GET", body, headers = {} } = {}) 
   return { status: response.status, headers: response.headers, json: await response.json() };
 }
 
-test("the default view reports the official defaults with nothing pending", async (t) => {
+test("the default view reports official defaults without inventing a runtime acknowledgement", async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "dsh-ovm-tuning-api-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const base = await withRoutes(t, join(directory, "ovcli.conf"));
@@ -57,7 +64,8 @@ test("the default view reports the official defaults with nothing pending", asyn
     recallEventsDecayProtection: { value: "30d", source: "default", configured: false, envOverride: "", workspaceLayer: "", envVar: "OPENVIKING_RECALL_EVENTS_DECAY_PROTECTION", default: "30d", pinned: false },
     timeoutMs: { value: 10000, source: "default", configured: false, envOverride: "", workspaceLayer: "", envVar: "OPENVIKING_TIMEOUT_MS", default: 15000, pinned: true },
     recallContextTimeoutMs: { value: 0, source: "default", configured: false, envOverride: "", workspaceLayer: "", envVar: "OPENVIKING_RECALL_CONTEXT_TIMEOUT_MS", default: 0, pinned: false },
-    restartPending: false,
+    restartPending: true,
+    runtimeState: "unknown",
     initPatch: { scoreThreshold: 0.5, recallQueryExpansion: "off", timeoutMs: 15000 },
   });
 });
@@ -209,8 +217,9 @@ test("an env-configured knob is reported as env and stays read-only in effect", 
   assert.equal(json.value.scoreThreshold.source, "env");
   assert.equal(json.value.scoreThreshold.envOverride, "0.9");
   assert.equal(json.value.recallLimit.source, "default");
-  // The plugin loaded the same variable, so a file value cannot read as pending.
-  assert.equal(json.value.restartPending, false);
+  // The live environment is a plan, not evidence of the plugin's cached value.
+  assert.equal(json.value.restartPending, true);
+  assert.equal(json.value.runtimeState, "unknown");
 });
 
 test("cross-origin requests are refused and other methods get 405", async (t) => {

@@ -1,5 +1,6 @@
 import { SegmentedControl } from "@deepseek-ai/dsh-client-ui-primitives";
 import type { Translation } from "./i18n.js";
+import { SOURCE_KEYS, isConfigSource, isConfigRuntimeState, type ConfigSource, type ConfigRuntimeState } from "./view-keys.js";
 
 /** The isolation switch and the scope it applies to. The per-directory peer
  * preview lived here and was removed: it looked like a saved project path and
@@ -7,11 +8,12 @@ import type { Translation } from "./i18n.js";
  * every sidebar workspace's peer and its isolation risks. */
 export interface RecallScopeView {
   scope: "all" | "actor";
-  source: "env" | "workspace" | "plugin.dsh" | "plugin" | "default";
+  source: Exclude<ConfigSource, "ovcli">;
   envOverride: string;
   workspaceLayer: string;
   sharedScope: string;
   restartPending: boolean;
+  runtimeState?: ConfigRuntimeState;
 }
 
 /** The isolation control's two modes, in render order: each owns a panel id. */
@@ -25,6 +27,9 @@ export function IsolationCard(props: {
   t: Translation;
 }) {
   const { scope, busy, initializing, onScopeChange, t } = props;
+  if (!isConfigSource(scope.source) || !isConfigRuntimeState(scope.runtimeState)) {
+    return <section className="ovm-card" aria-label={t("projectTitle")}><h2>{t("projectTitle")}</h2><p className="ovm-warning" role="alert">{t("configSourceUnavailable")}</p></section>;
+  }
   return (
     <section className="ovm-card" aria-label={t("projectTitle")}>
       <h2>{t("projectTitle")}</h2>
@@ -56,6 +61,9 @@ export function IsolationCard(props: {
         </div>
       ))}
       <p className="ovm-hint ovm-isolationHint">{t("reloadNotice")}</p>
+      <p className="ovm-hint">{t("configSourceValue", { value: scope.scope, source: t(SOURCE_KEYS[scope.source]) })}</p>
+      {scope.source === "ov.conf" || scope.source === "host" ? <p className="ovm-hint">{t("configExternalDraftNotice")}</p> : null}
+      {scope.runtimeState === "unknown" || scope.runtimeState === "pending" ? <p className="ovm-hint">{t(scope.runtimeState === "unknown" ? "configRuntimeUnknown" : "configRuntimePending")}</p> : null}
       {scope.source === "env" ? <p className="ovm-warning" role="alert">{t("envOverrideWarning", { variable: "OPENVIKING_RECALL_PEER_SCOPE" })}</p> : null}
       {scope.source === "workspace" ? <p className="ovm-warning" role="alert">{t("tuningWorkspaceWarning", { keys: "recall.peer_scope" })}</p> : null}
       {scope.sharedScope !== "" ? <p className="ovm-hint">{t("projectSharedNote", { scope: scope.sharedScope })}</p> : null}

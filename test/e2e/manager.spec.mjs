@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test, expect } from "@playwright/test";
+import { bindFixtureCwd, managerFixtureOptions } from "../fixtures/manager-env.mjs";
 
 const root = fileURLToPath(new URL("../..", import.meta.url));
 
@@ -37,7 +38,7 @@ async function startManagerFixture({
   if (showInputToggle !== undefined) await writeFile(preferencesPath, JSON.stringify({ showInputToggle }), "utf8");
   const script = await readFile(join(root, "lib", "standalone.js"));
   const api = await import(join(root, "lib", "manager-api.js"));
-  const routes = new Map(api.makeManagerRoutes({ ovcliPath: configPath, preferencesPath, sessionGateStatus }).map((route) => [route.path, route.handler]));
+  const routes = new Map(api.makeManagerRoutes(managerFixtureOptions(directory, { ovcliPath: configPath, preferencesPath, sessionGateStatus })).map((route) => [route.path, route.handler]));
   const server = createServer(async (req, res) => {
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
     if (url.pathname === "/") {
@@ -50,6 +51,7 @@ async function startManagerFixture({
       res.end(script);
       return;
     }
+    bindFixtureCwd(req, url, directory);
     const handler = routes.get(url.pathname);
     if (handler) {
       if (url.pathname.endsWith("/session-toggle") && req.method === "GET" && beforeSessionToggleGet) {
@@ -506,6 +508,29 @@ test("collapses the toggle to a dot when the screen or the composer row gets nar
   } finally {
     await fixture.close();
   }
+});
+
+test("read-only mode remains labelled by its select without overflowing a compact desktop composer pill", async ({ page }) => {
+  const fixture = await startManagerFixture({ showInputToggle: true });
+  await page.route("**/session-toggle**", route => route.fulfill({ json: { ok: true, value: {
+    sessionId: "standalone-session", enabled: true, available: true, mode: "read-only", canRead: true, canWrite: false,
+  } } }));
+  try {
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await page.goto(fixture.url);
+    const toggle = page.getByRole("button", { name: "Toggle OpenViking memory for this session" });
+    const modeLabel = toggle.locator(".ovm-ovToggleModeLabel");
+    const select = page.getByRole("combobox", { name: "OpenViking memory mode for this session" });
+    await expect(modeLabel).toBeVisible();
+    await page.addStyleTag({ content: "#root{container-type:inline-size;width:380px}" });
+    await expect(toggle.locator(".ovm-ovToggleLabel")).toBeHidden();
+    await expect(modeLabel).toBeHidden();
+    await expect(select).toHaveValue("read-only");
+    await expect(toggle).toHaveAccessibleDescription(/read-only.*reading on.*writing off/i);
+    expect(Math.round((await toggle.boundingBox()).width)).toBe(28);
+    await page.locator("#root").evaluate(element => { element.style.width = "900px"; });
+    await expect(modeLabel).toBeVisible();
+  } finally { await fixture.close(); }
 });
 
 test("hides the composer pill by default and shows it once the setting turns it on", async ({ page }) => {

@@ -3,18 +3,25 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { makeManagerRoutes } from "../../lib/manager-api.js";
 
 const SCOPE_PATH = "/plugins/dsh-openviking-manager/api/recall-scope";
 const RESTART_PATH = "/plugins/dsh-openviking-manager/api/recall-scope/restart";
 
 async function withRoutes(t, ovcliPath, options = {}) {
+  const root = dirname(ovcliPath);
+  const ovconfPath = options.ovconfPath ?? join(root, "ov.conf");
+  const env = { DSH_HOME: join(root, "dsh"), OPENVIKING_HOME: join(root, "home"), OPENVIKING_STATE_DIR: join(root, "state"),
+    OPENVIKING_CLI_CONFIG_FILE: ovcliPath, OPENVIKING_CONFIG_FILE: ovconfPath, ...options.env };
   const routes = new Map(
-    makeManagerRoutes({ ovcliPath, env: {}, ...options }).map((route) => [route.path, route.handler]),
+    makeManagerRoutes({ ovcliPath, ovconfPath, ...options, env }).map((route) => [route.path, route.handler]),
   );
   const server = createServer((req, res) => {
-    const path = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    if (!url.searchParams.has("cwd")) url.searchParams.set("cwd", root);
+    req.url = url.pathname + url.search;
+    const path = url.pathname;
     const handler = routes.get(path);
     if (!handler) {
       res.writeHead(404).end();
@@ -36,7 +43,7 @@ async function request(base, path, { method = "GET", body, headers = {} } = {}) 
   return { status: response.status, json: await response.json() };
 }
 
-test("the default view reports cross-topic sharing with nothing pending", async (t) => {
+test("the default view reports a cross-topic file plan with unknown runtime state", async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "dsh-ovm-scope-api-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const base = await withRoutes(t, join(directory, "ovcli.conf"));
@@ -47,7 +54,8 @@ test("the default view reports cross-topic sharing with nothing pending", async 
   assert.equal(json.ok, true);
   assert.equal(json.value.scope, "all");
   assert.equal(json.value.source, "default");
-  assert.equal(json.value.restartPending, false);
+  assert.equal(json.value.restartPending, true);
+  assert.equal(json.value.runtimeState, "unknown");
   assert.equal(json.value.sharedScope, "");
   // The project block is resolved by the official loader for the host
   // directory; its exact content is covered by the memory-project tests.
@@ -96,7 +104,7 @@ test("restart without an injectable plugin answers plugin-unavailable and keeps 
   const configPath = join(directory, "ovcli.conf");
   await writeFile(configPath, JSON.stringify({ plugin: { recallPeerScope: "actor" } }), "utf8");
   // No restartMemoryPlugin: the file already asks for `actor`, which the
-  // snapshot loaded at construction, so only the restart is unavailable.
+  // A construction-time disk read is not evidence of the mounted runtime.
   const base = await withRoutes(t, configPath, {});
 
   const restarted = await request(base, RESTART_PATH, { method: "POST" });
@@ -104,7 +112,8 @@ test("restart without an injectable plugin answers plugin-unavailable and keeps 
   assert.deepEqual(restarted.json.value, { restarted: false, count: 0, reason: "plugin-unavailable" });
 
   const view = await request(base, SCOPE_PATH);
-  assert.equal(view.json.value.restartPending, false);
+  assert.equal(view.json.value.restartPending, true);
+  assert.equal(view.json.value.runtimeState, "unknown");
 });
 
 test("restart reports plugin-unavailable after a change when no plugin can be reloaded", async (t) => {

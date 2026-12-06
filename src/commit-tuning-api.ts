@@ -1,47 +1,40 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { WebRoute } from "@deepseek-ai/dsh-host-webserver";
-import { readCommitTuning, type CommitTuningView } from "./commit-tuning.js";
+import type { CommitTuningPatch, CommitTuningView } from "./commit-tuning.js";
 import { parseCommitTuningPatch, RevisionConflictError, saveCommitTuning } from "./commit-tuning-persistence.js";
 import { withConfigMutation } from "./config-mutation.js";
 import type { RestartResult } from "./openviking-restart.js";
-import type { RecallTuningEnv, WorkspaceKnobValues } from "./recall-tuning.js";
+import type { RuntimePlanState } from "./manager-reload-state.js";
 
 interface RouteOptions {
   path: string;
   configPath: string;
-  env: RecallTuningEnv;
-  workspace(req: IncomingMessage): Promise<WorkspaceKnobValues>;
+  read(req: IncomingMessage): Promise<CommitTuningView & { restartPending: boolean; runtimeState: RuntimePlanState }>;
+  officialPackageDir(): string | undefined;
+  fileRevision(req: IncomingMessage, revision: string): Promise<string>;
   readJson(req: IncomingMessage): Promise<unknown>;
   writeJson(res: ServerResponse, status: number, body: unknown): void;
   refuse(req: IncomingMessage, res: ServerResponse): boolean;
-  restart(): Promise<RestartResult>;
+  restart(req: IncomingMessage): Promise<RestartResult>;
   isRestarting(): boolean;
+  onSaved(): void;
 }
 
-function effective(view: CommitTuningView): string {
-  return view.kind === "ready" ? JSON.stringify(Object.values(view.knobs).map(knob => knob.value)) : "unavailable";
-}
-
-/** The view is the current file/env plan. A successful reload acknowledges
- * that plan separately; a saved file never masquerades as an applied runtime. */
+/** File saves and reload acknowledgements are separate outcomes. A save holds
+ * the cooperating write queue only while it reads and replaces the file. */
 export function makeCommitTuningRoute(options: RouteOptions): WebRoute {
-  let loaded = readCommitTuning(options.configPath, { env: options.env }).then(effective);
-  const view = async (req: IncomingMessage) => {
-    const value = await readCommitTuning(options.configPath, { env: options.env, workspace: await options.workspace(req) });
-    return { ...value, restartPending: effective(value) !== await loaded };
-  };
   return {
     kind: "exact", path: options.path,
     handler: async (req, res) => {
       if (options.refuse(req, res)) return;
       if (req.method === "GET") {
-        try { options.writeJson(res, 200, { ok: true, value: await view(req) }); }
+        try { options.writeJson(res, 200, { ok: true, value: await options.read(req) }); }
         catch { options.writeJson(res, 500, { ok: false, error: "Unable to read commit settings" }); }
         return;
       }
       if (req.method !== "PUT") { options.writeJson(res, 405, { ok: false, error: "method not allowed" }); return; }
       let revision: string;
-      let values;
+      let values: CommitTuningPatch;
       try {
         const body = await options.readJson(req);
         if (typeof body !== "object" || body === null || Array.isArray(body)) throw new Error();
@@ -54,26 +47,34 @@ export function makeCommitTuningRoute(options: RouteOptions): WebRoute {
         return;
       }
       try {
-        await withConfigMutation(options.configPath, async () => {
-          if (options.isRestarting()) {
-            options.writeJson(res, 409, { ok: false, code: "restart-in-progress", error: "A plugin restart is already running" });
-            return;
-          }
-          const current = await view(req);
-          if (current.kind !== "ready") {
-            options.writeJson(res, 409, { ok: false, code: "commit-tuning-unavailable", error: "Official commit settings are unavailable" });
-            return;
-          }
-          const save = await saveCommitTuning(options.configPath, values, revision);
-          let restart: RestartResult = { restarted: false, count: 0 };
-          if (save.changed) {
-            try { restart = await options.restart(); }
-            catch { restart = { restarted: false, count: 0, reason: "restart-failed" }; }
-            if (restart.restarted) loaded = readCommitTuning(options.configPath, { env: options.env }).then(effective);
-          }
-          const { error: _privateError, ...safeRestart } = restart;
-          options.writeJson(res, 200, { ok: true, value: { ...await view(req), save, restart: safeRestart } });
+        const outcome = await withConfigMutation(options.configPath, async () => {
+          if (options.isRestarting()) return { blocked: "restart-in-progress" } as const;
+          if ((await options.read(req)).kind !== "ready") return { blocked: "commit-tuning-unavailable" } as const;
+          const fileRevision = await options.fileRevision(req, revision);
+          const save = await saveCommitTuning(options.configPath, values, fileRevision, options.officialPackageDir());
+          if (save.changed) options.onSaved();
+          return { save };
         });
+        if ("blocked" in outcome) {
+          options.writeJson(res, 409, { ok: false, code: outcome.blocked, error: outcome.blocked === "restart-in-progress" ? "A plugin restart is already running" : "Official commit settings are unavailable" });
+          return;
+        }
+        const { save } = outcome;
+        let restart: RestartResult = { restarted: false, count: 0 };
+        if (save.changed) {
+          try { restart = await options.restart(req); }
+          catch { restart = { restarted: false, count: 0, reason: "restart-failed" }; }
+        }
+        const { error: _privateError, ...safeRestart } = restart;
+        let current;
+        try { current = await options.read(req); } catch { /* Persistence is already confirmed; a view failure is separate. */ }
+        if (!current || current.kind !== "ready") {
+          options.writeJson(res, 200, { ok: true, value: { kind: "unavailable", revision: save.revision,
+            reason: "Saved settings are awaiting a readable official configuration", runtimeState: "unknown", restartPending: true,
+            save, restart: safeRestart } });
+          return;
+        }
+        options.writeJson(res, 200, { ok: true, value: { ...current, save: { ...save, revision: current.revision }, restart: safeRestart } });
       } catch (error) {
         const conflict = error instanceof RevisionConflictError;
         options.writeJson(res, conflict ? 409 : 500, {
