@@ -1,4 +1,5 @@
 import { parse } from "acorn";
+import { indexScopes } from "./openviking-scope-contract.js";
 
 // A bounded structural grammar, not an executor or a general JS interpreter.
 export type Ast = { type: string; [key: string]: any };
@@ -6,7 +7,11 @@ export function parseModule(source: string): Ast {
   if (source.length > 1_000_000) throw new Error("contract source budget");
   const tree = parse(source, { ecmaVersion: "latest", sourceType: "module" }) as Ast;
   let nodes = 0;
-  walk(tree, () => { if (++nodes > 100_000) throw new Error("contract node budget"); });
+  walk(tree, node => {
+    if (++nodes > 100_000) throw new Error("contract node budget");
+    if (node.type === "Literal" && typeof node.value === "number" && !Number.isFinite(node.value)) throw new Error("contract nonfinite literal");
+  });
+  indexScopes(tree);
   return tree;
 }
 
@@ -21,6 +26,7 @@ export function walk(node: Ast, visit: (node: Ast) => void, depth = 0): void {
 }
 
 function normalized(value: any): any {
+  if (typeof value === "number" && !Number.isFinite(value)) throw new Error("contract nonfinite AST value");
   if (Array.isArray(value)) return value.map(normalized);
   if (!value || typeof value !== "object") return value;
   return Object.fromEntries(Object.entries(value)
@@ -77,20 +83,7 @@ export function bindings(tree: Ast, source: string, names: string[]): void {
       .flatMap((node: Ast) => node.specifiers)
       .filter((node: Ast) => node.local.name === name && (node.imported?.name ?? "default") === (name === "host" ? "default" : name));
     if (imports.length !== 1) throw new Error("contract import");
-    // No nested redeclaration of a protected imported identifier.
-    walk(tree, node => {
-      if (node.type === "VariableDeclarator" && declares(node.id, name)) throw new Error("contract shadow");
-      if (/Function/.test(node.type) || node.type === "ArrowFunctionExpression") {
-        if (node.id?.name === name || node.params.some((param: Ast) => declares(param, name))) throw new Error("contract shadow");
-      }
-    });
+    // Complete executed-function grammars preserve the import's call sites
+    // and local scopes. An unrelated closure's parameter is not an import use.
   }
-}
-export function declares(pattern: Ast, name: string): boolean {
-  if (pattern.type === "Identifier") return pattern.name === name;
-  if (pattern.type === "AssignmentPattern") return declares(pattern.left, name);
-  if (pattern.type === "RestElement") return declares(pattern.argument, name);
-  if (pattern.type === "ObjectPattern") return pattern.properties.some((item: Ast) => declares(item.value || item.argument, name));
-  if (pattern.type === "ArrayPattern") return pattern.elements.some((item: Ast | null) => item && declares(item, name));
-  return false;
 }

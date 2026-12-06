@@ -1,6 +1,7 @@
-import { declares, walk, type Ast } from "./openviking-contract-ast.js";
+import { type Ast } from "./openviking-contract-ast.js";
+import { assertModuleGlobals } from "./openviking-scope-contract.js";
 
-const BUILTINS = ["Array", "Boolean", "Buffer", "Date", "Error", "JSON", "Map", "Math", "Number", "Object", "Promise", "RegExp", "Set", "String", "Symbol", "URL", "WeakSet", "process"];
+const BUILTINS = ["Array", "Boolean", "Buffer", "Date", "Error", "JSON", "Map", "Math", "Number", "Object", "Promise", "RegExp", "Set", "String", "Symbol", "URL", "WeakSet", "console", "process"];
 
 /** Check module edges and eager initializers before importing official code.
  * Closures may be declared, but cannot be coerced/iterated/called eagerly unless
@@ -19,17 +20,7 @@ export function verifyModuleBoundary(tree: Ast, imports: string[], eagerCalls: s
       if (item.source.value === "./credentials.mjs" && ["CONNECTION_ENV_VARS", "CREDENTIAL_ENV_VARS"].includes(spec.local.name)) arrays.add(spec.local.name);
     }
   }
-  walk(tree, node => {
-    const patterns: Ast[] = [];
-    if (node.type === "VariableDeclarator") patterns.push(node.id);
-    if (["ImportSpecifier", "ImportDefaultSpecifier", "ImportNamespaceSpecifier"].includes(node.type)) patterns.push(node.local);
-    if (["FunctionDeclaration", "FunctionExpression", "ArrowFunctionExpression"].includes(node.type)) {
-      if (node.id) patterns.push(node.id);
-      patterns.push(...node.params);
-    }
-    if (node.type === "CatchClause" && node.param) patterns.push(node.param);
-    if (patterns.some(pattern => BUILTINS.some(name => declares(pattern, name)))) throw new Error("contract builtin shadow");
-  });
+  assertModuleGlobals(tree, BUILTINS);
   const primitive = (node: Ast, depth = 0): boolean => {
     if (depth > 16) return false;
     if (node.type === "Literal") return node.value === null || ["string", "number", "boolean"].includes(typeof node.value);
@@ -44,6 +35,12 @@ export function verifyModuleBoundary(tree: Ast, imports: string[], eagerCalls: s
     if (node.type === "ArrayExpression") return true;
     return node.type === "Identifier" && (arrays.has(node.name) || (constants.has(node.name) && arrayOrigin(constants.get(node.name)!, depth + 1)));
   };
+  const objectOrigin = (node: Ast, depth = 0): boolean => {
+    if (depth > 16) return false;
+    if (node.type === "Identifier") return constants.has(node.name) && objectOrigin(constants.get(node.name)!, depth + 1);
+    return node.type === "ObjectExpression" && node.properties.every((item: Ast) => item.type === "SpreadElement" ? objectOrigin(item.argument, depth + 1)
+      : item.type === "Property" && !item.computed && item.kind === "init");
+  };
   const initializer = (node: Ast, depth = 0): void => {
     if (depth > 128) throw new Error("contract initializer budget");
     switch (node.type) {
@@ -54,6 +51,7 @@ export function verifyModuleBoundary(tree: Ast, imports: string[], eagerCalls: s
       case "ObjectExpression":
         for (const item of node.properties) {
           if (item.computed || (item.type !== "SpreadElement" && item.kind !== "init")) throw new Error("contract eager object");
+          if (item.type === "SpreadElement" && !objectOrigin(item.argument)) throw new Error("contract unproved eager object spread");
           initializer(item.type === "SpreadElement" ? item.argument : item.value, depth + 1);
         }
         return;
@@ -98,6 +96,11 @@ export function verifyModuleBoundary(tree: Ast, imports: string[], eagerCalls: s
     if (item.type === "ExportDefaultDeclaration" && node.type === "Identifier" && node.name === "dsh") continue;
     if (node.type === "FunctionDeclaration") continue;
     if (node.type !== "VariableDeclaration" || node.kind !== "const") throw new Error("contract eager module statement");
-    for (const value of node.declarations) initializer(value.init);
+    for (const value of node.declarations) {
+      // Pattern defaults, computed keys and iterators are eager execution too.
+      // The audited module grammar has only simple immutable declarations.
+      if (value.id.type !== "Identifier") throw new Error("contract eager binding pattern");
+      initializer(value.init);
+    }
   }
 }

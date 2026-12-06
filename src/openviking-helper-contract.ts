@@ -1,44 +1,34 @@
-import { bindings, declaration, expression, functionShape, parseModule, requireShape, walk, type Ast } from "./openviking-contract-ast.js";
-import { assertCalls, opaqueClosures, receivers } from "./openviking-call-verifier.js";
-import { constant, params, verifyPureHelpers } from "./openviking-pure-helper-contract.js";
+// Source-derived OpenViking grammar patterns: Apache-2.0; see THIRD_PARTY_NOTICES.md.
+import { bindings, declaration, expression, functionShape, parseModule, requireShape, type Ast } from "./openviking-contract-ast.js";
+import { opaqueClosures } from "./openviking-call-verifier.js";
+import { verifyPureHelpers } from "./openviking-pure-helper-contract.js";
 
-/** The executed preparation path uses explicit factories, callback placement,
- * data receivers and imports. Configuration/peer providers remain named trust
- * boundaries, not a universal proof about future transitive implementations.
- * Debug mkdir/append and warning stderr are the known local-I/O exceptions. */
+/** Preparation uses complete small statement/dataflow grammars. Callee,
+ * receiver, initialized value and argument placement are proved together;
+ * unrelated declarations are not evidence about an executed helper. Only the
+ * identified returned HTTP/file/budget closures remain lazy trust boundaries. */
 export function verifyHelperContract(files: Record<string, string>): void {
   const flow = parseModule(files["shared/flow/index.mjs"]!);
-  const transcript = declaration(flow, "transcriptReader");
-  params(transcript, "host => {}");
-  const textReader = transcript.body.body.at(-1).argument;
-  requireShape(opaqueClosures(textReader), opaqueClosures(expression("ref => {}")));
-  // The verified DSH read method never invokes this returned file reader.
-  assertCalls(transcript, { calls: [], opaque: [textReader], readonlyBindings: ["host"] });
-  const budget = declaration(flow, "withRequestBudget");
-  params(budget, "(fetchJSON, budgetMs, defaultTimeoutMs = 0) => {}");
-  const budgetReturn = budget.body.body.at(-1).argument;
-  requireShape(opaqueClosures(budgetReturn), opaqueClosures(expression('Object.assign((path, init = {}, options = {}) => {}, { origin: fetchJSON.origin })')));
-  // Object.assign is admitted only at this exact factory return, not as an
-  // unrestricted mutator of a trusted object. Its callback runs after skip.
-  assertCalls(budget, { calls: ["Date.now"], exactCalls: [budgetReturn], opaque: [budgetReturn.arguments[0]], readonlyBindings: ["fetchJSON", "budgetMs", "defaultTimeoutMs"] });
-
+  lazyShape(flow, "transcriptReader", 'function transcriptReader(host) { return ref => {}; }');
+  lazyShape(flow, "withRequestBudget", [
+    'function withRequestBudget(fetchJSON, budgetMs, defaultTimeoutMs = 0) { if (!budgetMs) return fetchJSON;',
+    'const deadline = Date.now() + budgetMs;',
+    'return Object.assign((path, init = {}, options = {}) => {}, { origin: fetchJSON.origin }); }',
+  ].join("\n"));
   const runtime = parseModule(files["shared/agent-hook-runtime.mjs"]!);
   bindings(runtime, "./ov-http.mjs", ["createOvHttp"]);
   bindings(runtime, "./debug-log.mjs", ["createLogger"]);
   bindings(runtime, "node:crypto", ["createHash"]);
   bindings(runtime, "./workspace-peer.mjs", ["resolveEffectivePeerId"]);
-  const logger = declaration(runtime, "createAgentLogger");
-  params(logger, "(clientId, hookName, cfg) => {}");
-  assertCalls(logger, { calls: ["createLogger"], readonlyBindings: ["clientId", "hookName", "cfg"] });
-  const factory = declaration(runtime, "makeAgentFetchJSON");
-  params(factory, "(cfg, cwd = process.cwd(), { defaultTimeoutMs, getActorPeerId, requireJsonBody = false } = {}) => {}");
-  const result = factory.body.body.at(-1).argument;
-  requireShape(result, expression('({ fetchJSON, get effectivePeer() { return workspacePeer(); } })'));
-  const getter = result.properties.find((node: Ast) => node.key.name === "effectivePeer");
-  const workspacePeer = constant(factory, "workspacePeer", '() => (resolved ??= resolveEffectivePeerId({ cfg, cwd }))');
-  const http = requireCall(factory, "createOvHttp", 'createOvHttp(cfg, { defaultTimeoutMs: defaultTimeoutMs ?? cfg.timeoutMs, resolveActorPeerId: getActorPeerId || (() => workspacePeer().peerId), requireJsonBody })');
-  const peerCallback = http.arguments[1].properties.find((node: Ast) => node.key.name === "resolveActorPeerId").value.right;
-  assertCalls(factory, { calls: ["process.cwd", "createOvHttp"], opaque: [workspacePeer.init, peerCallback, getter.value], getters: [getter], readonlyBindings: ["cfg", "cwd", "defaultTimeoutMs", "getActorPeerId", "requireJsonBody", "workspacePeer", "fetchJSON"] });
+  functionShape(runtime, "createAgentLogger", 'function createAgentLogger(clientId, hookName, cfg) { return createLogger(`${clientId}:${hookName}`, cfg); }');
+  functionShape(runtime, "makeAgentFetchJSON", [
+    'function makeAgentFetchJSON(cfg, cwd = process.cwd(), { defaultTimeoutMs, getActorPeerId, requireJsonBody = false } = {}) {',
+    'let resolved = null; const workspacePeer = () => (resolved ??= resolveEffectivePeerId({ cfg, cwd }));',
+    'const fetchJSON = createOvHttp(cfg, { defaultTimeoutMs: defaultTimeoutMs ?? cfg.timeoutMs,',
+    'resolveActorPeerId: getActorPeerId || (() => workspacePeer().peerId), requireJsonBody });',
+    'return { fetchJSON, get effectivePeer() { return workspacePeer(); } }; }',
+  ].join("\n"));
+  verifyNativeReadEntries(runtime);
   verifyPureHelpers(files);
   const tool = parseModule(files["shared/flow/tool.mjs"]!);
   bindings(tool, "../agent-hook-runtime.mjs", ["resolveNativeSessionId"]);
@@ -51,30 +41,68 @@ export function verifyHelperContract(files: Record<string, string>): void {
   verifyDshConfig(files["config.mjs"]!);
 }
 
+/** Only these named helpers return a closure the pre-skip path does not call.
+ * Its position and complete signature remain part of the outer grammar. */
+function lazyShape(tree: Ast, name: string, source: string): void {
+  requireShape(opaqueClosures(declaration(tree, name)), opaqueClosures(declaration(parseModule(source), name)));
+}
+
+/** Direct native reads do not enter mixed-stage locks, hook-state or pending
+ * capture. Official config/peer/filter/recall providers are explicit trust
+ * boundaries: recall may update its own ledger/cache, perform server query
+ * expansion and use a host compressor, not client capture/commit/replay. */
+function verifyNativeReadEntries(runtime: Ast): void {
+  bindings(runtime, "./recall-core.mjs", ["isRecallEnabled", "buildRecallBlockDetailed"]);
+  bindings(runtime, "./input-filters.mjs", ["compileInputFilters", "applyInputFilters"]);
+  bindings(runtime, "./session-model.mjs", ["isBypassed"]);
+  functionShape(runtime, "recallQuery", [
+    'function recallQuery(cfg, prompt, log = () => {}) { let query = String(prompt || "").trim();',
+    'const filters = compileInputFilters(cfg.recallQueryFilters); if (filters.errors.length) log("query_filter_errors", filters.errors);',
+    'if (filters.rules.length) { const verdict = applyInputFilters(query, filters.rules, { role: "user" });',
+    'if (verdict.dropped) { log("skip", { reason: "query_filter", rule: verdict.ruleIndex, op: verdict.op }); return ""; }',
+    'query = verdict.text; } if (query.length < cfg.minQueryLength) { log("skip", { reason: "short_query" }); return ""; } return query; }',
+  ].join("\n"));
+  functionShape(runtime, "recallDetailsForPrompt", [
+    'async function recallDetailsForPrompt(fetchJSON, cfg, prompt, cwd, log = () => {}, options = {}) {',
+    'if (!isRecallEnabled(cfg)) return { block: "", stage: "disabled" }; const query = recallQuery(cfg, prompt, log);',
+    'if (!query) return { block: "", stage: "no_query" }; const peer = resolveEffectivePeerId({ cfg, cwd });',
+    'const details = await buildRecallBlockDetailed(fetchJSON, cfg, query, { actorPeerId: peer.peerId, legacyPeerId: peer.legacyPeerId,',
+    'sessionId: options.sessionId || "", excludeUris: cfg.recallExcludeUris, log,',
+    '...(options.runCompressor ? { runCompressor: options.runCompressor, localCompressorAvailable: true } : {}), });',
+    'if (details.error) console.error(details.error); return details; }',
+  ].join("\n"));
+  functionShape(runtime, "shouldBypassAgent", 'function shouldBypassAgent(cfg, input = {}) { return isBypassed(cfg, { sessionId: resolveNativeSessionId(input), cwd: resolveAgentCwd(input) }); }');
+}
+
 function verifyHttpFactory(source: string, headersSource: string): void {
   const tree = parseModule(source);
   bindings(tree, "./mcp-proxy-config.mjs", ["parseExtraHeaders"]);
   const factory = declaration(tree, "createOvHttp");
-  params(factory, '(cfg = {}, { defaultTimeoutMs = 0, resolveActorPeerId = () => "", identityHeaders, extraHeaders, requireJsonBody = false } = {}) => {}');
-  const last: Ast = factory.body.body.at(-1);
-  if (last.type !== "ReturnStatement" || last.argument?.type !== "FunctionExpression" || !last.argument.async) throw new Error("contract delayed HTTP factory");
-  const defaultPeer = factory.params[1].left.properties.find((node: Ast) => node.key.name === "resolveActorPeerId").value.right;
-  assertCalls(factory, { calls: ["parseExtraHeaders"], opaque: [last.argument], callbacks: [defaultPeer], readonlyBindings: ["cfg", "defaultTimeoutMs", "resolveActorPeerId", "identityHeaders", "extraHeaders", "requireJsonBody"] });
-  requireCall(factory, "parseExtraHeaders", 'parseExtraHeaders(process.env.OPENVIKING_EXTRA_HEADERS)');
+  const expected = declaration(parseModule([
+    'function createOvHttp(cfg = {}, { defaultTimeoutMs = 0, resolveActorPeerId = () => "", identityHeaders, extraHeaders, requireJsonBody = false } = {}) {',
+    'const baseUrl = cfg.baseUrl || cfg.endpoint || "";',
+    'const resolvedExtraHeaders = extraHeaders ?? parseExtraHeaders(process.env.OPENVIKING_EXTRA_HEADERS);',
+    'return async function fetchJSON(path, init = {}, options = {}) {}; }',
+  ].join("\n")), "createOvHttp");
+  requireShape(factory.params, expected.params);
+  const last = factory.body.body.at(-1);
+  if (last?.type !== "ReturnStatement" || last.argument?.type !== "FunctionExpression" || !last.argument.async) throw new Error("contract delayed HTTP transport");
+  requireShape({ ...factory, body: { ...factory.body, body: [...factory.body.body.slice(0, -1), { ...last, argument: opaqueClosures(last.argument) }] } },
+    { ...expected, body: { ...expected.body, body: [...expected.body.body.slice(0, -1), { ...expected.body.body.at(-1), argument: opaqueClosures(expected.body.body.at(-1).argument) }] } });
   const headers = parseModule(headersSource);
-  const parser = declaration(headers, "parseExtraHeaders");
-  params(parser, "(raw, { onWarn = null } = {}) => {}");
-  const warn = constant(parser, "warn", 'message => { if (typeof onWarn === "function") onWarn(message); else process.stderr.write(`${message}\\n`); }');
-  constant(parser, "out", "{}");
-  constant(parser, "name", 'String(key || "").trim()');
   const names = declaration(headers, "RESERVED_HEADER_NAMES");
   if (names.type !== "NewExpression" || names.callee.name !== "Set" || names.arguments.length !== 1 || names.arguments[0].type !== "ArrayExpression"
     || names.arguments[0].elements.some((node: Ast) => node.type !== "Literal" || typeof node.value !== "string")) throw new Error("contract header Set receiver");
-  const writes: Ast[] = [];
-  walk(parser, node => { if (node.type === "AssignmentExpression" && node.left.type === "MemberExpression") writes.push(node); });
-  if (writes.length !== 1) throw new Error("contract header output write");
-  requireShape(writes[0], expression("out[name] = String(value)"));
-  assertCalls(parser, { calls: ["String", "JSON.parse", "Array.isArray", "Object.entries", "onWarn", "process.stderr.write", "warn"], methods: receivers({ trim: ['String(raw || "")', 'String(key || "")'], has: ["RESERVED_HEADER_NAMES"], toLowerCase: ["name"] }), callbacks: [warn.init], writes, readonlyBindings: ["raw", "onWarn", "warn", "out", "name", "RESERVED_HEADER_NAMES"], iterables: [expression("Object.entries(parsed)")] });
+  functionShape(headers, "parseExtraHeaders", [
+    'function parseExtraHeaders(raw, { onWarn = null } = {}) { const source = String(raw || "").trim(); if (!source) return {};',
+    'const warn = message => { if (typeof onWarn === "function") onWarn(message); else process.stderr.write(`${message}\\n`); };',
+    'let parsed; try { parsed = JSON.parse(source); } catch (err) { warn(`OPENVIKING_EXTRA_HEADERS is not valid JSON; ignoring (${err.message})`); return {}; }',
+    'if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) { warn("OPENVIKING_EXTRA_HEADERS must be a JSON object of string values; ignoring"); return {}; }',
+    'const out = {}; for (const [key, value] of Object.entries(parsed)) { const name = String(key || "").trim(); if (!name) continue;',
+    'if (RESERVED_HEADER_NAMES.has(name.toLowerCase())) { warn(`OPENVIKING_EXTRA_HEADERS: ignoring reserved header "${name}"`); continue; }',
+    'if (value === null || value === undefined) continue; if (typeof value === "object") { warn(`OPENVIKING_EXTRA_HEADERS: header "${name}" must be a scalar; ignoring`); continue; }',
+    'out[name] = String(value); } return out; }',
+  ].join("\n"));
 }
 
 function verifyDebug(source: string): void {
@@ -82,38 +110,33 @@ function verifyDebug(source: string): void {
   bindings(tree, "node:fs", ["appendFileSync", "mkdirSync"]);
   bindings(tree, "node:path", ["dirname"]);
   requireShape(declaration(tree, "noop"), expression("() => {}"));
-  assertCalls(declaration(tree, "ensureDir"), { calls: ["mkdirSync", "dirname"], readonlyBindings: ["filePath"] });
-  assertCalls(declaration(tree, "writeLine"), { calls: ["appendFileSync", "JSON.stringify"], readonlyBindings: ["filePath", "obj"] });
-  const logger = declaration(tree, "createLogger");
-  const callbacks = logger.body.body.filter((node: Ast) => node.type === "FunctionDeclaration" && ["log", "logError"].includes(node.id?.name));
-  if (callbacks.length !== 2) throw new Error("contract logger callbacks");
-  assertCalls(logger, { calls: ["ensureDir", "writeLine", "localISO", "String"], callbacks, readonlyBindings: ["hookName", "overrideCfg", "c", "logPath", "log", "logError"] });
-  const clock = declaration(tree, "localISO");
-  constant(clock, "d", "new Date()");
-  constant(clock, "off", "d.getTimezoneOffset()");
-  constant(clock, "abs", "Math.abs(off)");
-  constant(clock, "local", "new Date(d.getTime() - off * 60000)");
-  assertCalls(clock, { calls: ["Math.abs", "Math.floor", "String"], constructors: ["Date"], methods: receivers({ getTimezoneOffset: ["d"], getTime: ["d"], toISOString: ["local"], replace: ["local.toISOString()"], padStart: ["String(Math.floor(abs / 60))", "String(abs % 60)"] }), readonlyBindings: ["d", "off", "abs", "local", "sign"] });
+  functionShape(tree, "ensureDir", 'function ensureDir(filePath) { try { mkdirSync(dirname(filePath), { recursive: true }); } catch {} }');
+  functionShape(tree, "writeLine", 'function writeLine(filePath, obj) { try { appendFileSync(filePath, JSON.stringify(obj) + "\\n"); } catch {} }');
+  functionShape(tree, "createLogger", [
+    'function createLogger(hookName, overrideCfg) { const c = overrideCfg || {}; if (!c.debug) return { log: noop, logError: noop };',
+    'const logPath = c.debugLogPath; if (!logPath) return { log: noop, logError: noop }; ensureDir(logPath);',
+    'function log(stage, data) { writeLine(logPath, { ts: localISO(), hook: hookName, stage, data }); }',
+    'function logError(stage, err) { const error = err instanceof Error ? { message: err.message, stack: err.stack } : String(err);',
+    'writeLine(logPath, { ts: localISO(), hook: hookName, stage, error }); } return { log, logError }; }',
+  ].join("\n"));
+  functionShape(tree, "localISO", [
+    'function localISO() { const d = new Date(); const off = d.getTimezoneOffset(); const sign = off <= 0 ? "+" : "-";',
+    'const abs = Math.abs(off); const local = new Date(d.getTime() - off * 60000);',
+    'return local.toISOString().replace("Z", `${sign}${String(Math.floor(abs / 60)).padStart(2, "0")}:${String(abs % 60).padStart(2, "0")}`); }',
+  ].join("\n"));
 }
 
 function verifyDshConfig(source: string): void {
   const tree = parseModule(source);
   bindings(tree, "./shared/plugin-config.mjs", ["buildPluginConfig"]);
   bindings(tree, "./shared/credentials.mjs", ["loadCredentialFiles", "readManifestVersion"]);
-  const resolver = declaration(tree, "resolveConfig");
-  params(resolver, "(input = {}, env = process.env, cwd = process.cwd()) => {}");
-  assertCalls(resolver, { calls: ["loadCredentialFiles", "buildPluginConfig", "process.cwd"], readonlyBindings: ["input", "env", "cwd", "config"] });
-  requireShape(resolver.body.body.at(-1).argument, expression("({ ...config, peerId: config.effectivePeer.peerId })"));
+  functionShape(tree, "resolveConfig", [
+    'function resolveConfig(input = {}, env = process.env, cwd = process.cwd()) { const ovSection = loadCredentialFiles(env).ovFile.dsh;',
+    'const config = buildPluginConfig("dsh", { env, cwd, legacy: { ...(ovSection && typeof ovSection === "object" ? ovSection : {}), ...input },',
+    'version: PLUGIN_VERSION, hostInput: { peerId: input.peerId, account: input.account, user: input.user, apiKey: input.apiKey, baseUrl: input.endpoint,',
+    'authMode: input.authMode || input.auth_mode, }, deriveEffectivePeer: true }); return { ...config, peerId: config.effectivePeer.peerId }; }',
+  ].join("\n"));
   // These official configuration/credential providers are the explicit trust
   // boundary; no universal effect guarantee is claimed for their internals.
   requireShape(expression('"openviking"'), declaration(tree, "MCP_SERVER_NAME"));
-  requireCall(resolver, "loadCredentialFiles", "loadCredentialFiles(env)");
-}
-
-function requireCall(root: Ast, name: string, expected: string): Ast {
-  const calls: Ast[] = [];
-  walk(root, node => { if (node.type === "CallExpression" && node.callee.type === "Identifier" && node.callee.name === name) calls.push(node); });
-  if (calls.length !== 1) throw new Error("contract factory binding");
-  requireShape(calls[0], expression(expected));
-  return calls[0]!;
 }

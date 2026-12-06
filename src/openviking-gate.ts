@@ -31,7 +31,11 @@ const RUNTIME_METHODS = ["initialize", "profileMessage", "recallMessage", "captu
 /** A version label safe to carry into diagnostics: semantic versions only, so
  * a malformed manifest value can never smuggle a path or free-form text. */
 function versionLabel(version: unknown): string {
-  return typeof version === "string" && /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(version) ? version : "unknown";
+  if (typeof version !== "string" || version.length > 128) return "unknown";
+  const numeric = "(?:0|[1-9]\\d*)";
+  const prerelease = `(?:${numeric}|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)`;
+  const semver = new RegExp(`^${numeric}\\.${numeric}\\.${numeric}(?:-${prerelease}(?:\\.${prerelease})*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$`);
+  return semver.test(version) ? version : "unknown";
 }
 
 function unavailable(reason: SessionGateReason, version?: string): Adapter {
@@ -122,7 +126,6 @@ export async function resolveOpenVikingAdapter(entry?: string): Promise<Adapter>
     const legacy = typeof manifest.version === "string" && /^0\.5\.(?:29|3\d|4[0-4])$/.test(manifest.version);
     // Keep the historically audited runtime range unchanged. All other
     // candidates are selected by architecture, never a shared-flow patch list.
-    if (!legacy && typeof manifest.version === "string" && /^0\.5\./.test(manifest.version)) return unavailable("unsupported-version", version);
     if (!legacy) {
       const contract = verifySharedFlowContract(entry);
       if (contract.kind === "unavailable") return unavailable(contract.reason, version);

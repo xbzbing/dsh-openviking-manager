@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, writeFile, rm, realpath, cp } from "node:fs/promises";
+import { mkdtemp, writeFile, rm, realpath, cp, readFile, symlink } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { createServer } from "node:http";
@@ -104,6 +104,31 @@ test("an unknown version label alone cannot admit a missing architecture", async
 test("a manifest version that is not a semantic version is reported as unknown", async (t) => {
   const pkg = await tempPackage(t, "../../etc/passwd");
   assert.deepEqual(await resolveOpenVikingAdapter(pkg.entry), { kind: "unavailable", reason: "adapter-unavailable", version: "unknown" });
+});
+
+test("shared-flow candidates outside the legacy range are selected by architecture, not their version prefix", async t => {
+  const pkg = await tempPackage(t, "0.5.45");
+  const official = new URL("../../node_modules/@openviking/dsh-memory-plugin/", import.meta.url);
+  await cp(official, pkg.directory, { recursive: true });
+  const manifest = JSON.parse(await readFile(join(pkg.directory, "package.json"), "utf8"));
+  await writeFile(join(pkg.directory, "package.json"), JSON.stringify({ ...manifest, version: "0.5.45" }));
+  await symlink(new URL("../../node_modules", import.meta.url), join(pkg.directory, "node_modules"), "dir");
+  const adapter = await resolveOpenVikingAdapter(pkg.entry);
+  assert.equal(adapter.kind, "flow");
+  assert.equal(adapter.version, "0.5.45");
+  await writeFile(join(pkg.directory, "host.mjs"), 'throw new Error("unverified code must not be imported");');
+  assert.deepEqual(await resolveOpenVikingAdapter(pkg.entry), { kind: "unavailable", reason: "contract-mismatch", version: "0.5.45" });
+});
+
+test("version diagnostics accept complete semver labels and reject malformed or oversized labels", async t => {
+  for (const version of ["1.0.0-rc.1+build.2", "0.0.0+build.01", "1.2.3-alpha-1.0"]) {
+    const pkg = await tempPackage(t, version);
+    assert.deepEqual(await resolveOpenVikingAdapter(pkg.entry), { kind: "unavailable", reason: "adapter-unavailable", version });
+  }
+  for (const version of ["01.0.0", "1.0.0-01", "1.0.0-..", "1.0.0+", `1.0.0+${"a".repeat(256)}`]) {
+    const pkg = await tempPackage(t, version);
+    assert.deepEqual(await resolveOpenVikingAdapter(pkg.entry), { kind: "unavailable", reason: "adapter-unavailable", version: "unknown" });
+  }
 });
 
 test("1.0.0 with a modified seam is rejected before importing that seam", async (t) => {

@@ -35,7 +35,9 @@
     "cordis.patch.yml",
     "README.md",
     "README.en.md",
-    "LICENSE"
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md",
+    "licenses/*.txt"
   ],
   "dsh": {
     "bundle": {

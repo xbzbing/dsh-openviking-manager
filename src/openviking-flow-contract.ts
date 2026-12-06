@@ -43,7 +43,7 @@ const EXPORTS: Record<string, string[]> = {
   "shared/flow/start.mjs": ["sessionStart", "profileBlock", "contextBlock", "archiveBlock"],
   "shared/flow/pointer.mjs": ["contextEvent", "reachesModel", "deferContext", "deliverPointer"],
   "shared/flow/tool.mjs": ["toolCall", "nativeSessionId", "eventSessionId"],
-  "shared/agent-hook-runtime.mjs": ["createAgentLogger", "resolveAgentCwd", "resolveNativeSessionId", "makeAgentFetchJSON", "buildAgentProfile", "stableHash"],
+  "shared/agent-hook-runtime.mjs": ["createAgentLogger", "resolveAgentCwd", "resolveNativeSessionId", "makeAgentFetchJSON", "buildAgentProfile", "stableHash", "recallDetailsForPrompt", "shouldBypassAgent"],
   "shared/session-model.mjs": ["isBypassed", "deriveHarnessSessionId"],
   "shared/ov-http.mjs": ["createOvHttp"],
   "shared/debug-log.mjs": ["createLogger"],
