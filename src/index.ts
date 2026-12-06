@@ -6,6 +6,7 @@ import {
   endOpenVikingStep,
   isOpenVikingEnabledForActiveStep,
   isSessionOpenVikingEnabled,
+  normalizeSessionId,
 } from "./session-toggle.js";
 import { stripOpenVikingInjectedMessages } from "./ov-prestep.js";
 import { openVikingToolDenialReason } from "./ov-tool-guard.js";
@@ -17,32 +18,46 @@ import {
   type RememberToolAgent,
 } from "./remember-tool-restriction.js";
 import { loadUiPreferencesSync, resolveUiPreferencesPath } from "./ui-preferences.js";
+import { SessionAdmissionRegistry, type AdmissionSession } from "./session-admission-state.js";
+import type { FlowPolicy } from "./openviking-flow-gate.js";
+import { createNativeOpenVikingReader, type NativeReadAgent } from "./openviking-native-read.js";
+import { nativeReadBindings } from "./openviking-read-bindings.js";
+import { readOnlyOpenVikingToolDenial } from "./ov-read-tool-policy.js";
+import { loadSessionModesSync, saveSessionMode } from "./session-mode-preferences.js";
+import type { MemoryAdmission, MemoryMode } from "./session-admission.js";
 
 export const name = "openviking-manager";
 export const inject = ["webServer", "tools"];
 
 type Decision = {
   kind: "enter" | "reject";
-  messages: Array<{ source?: { kind?: string; plugin?: string } }>;
+  messages: Array<{ id?: string; source?: { kind?: string; plugin?: string } }>;
 };
 type AgentLike = {
   id?: string;
-  session?: { id?: string };
+  status?: string;
+  inject?(message: unknown): void;
+  session?: AdmissionSession & { ownEvents?(): Array<{ type?: string; data?: unknown }> };
   ctx?: { tools?: { restrict?(filter: { deny: readonly string[] }): () => void } };
 };
+type PublicFiber = { state?: number; config?: unknown; runtime?: unknown };
 type HostContext = {
   registry?: RegistryLike;
   effect(setup: () => void | (() => void), label: string): void;
   on(
     event: "agent/pre-step",
-    listener: (payload: { agent: AgentLike; turn: number; step: number }, next: () => Promise<Decision>) => Promise<Decision>,
+    listener: (payload: { agent: AgentLike; messages?: Decision["messages"]; turn: number; step: number; signal?: AbortSignal }, next: () => Promise<Decision>) => Promise<Decision>,
     options: { prepend: true },
   ): () => void;
   on(
     event: "session/event",
-    listener: (session: { id?: string }, event: { type?: string }) => void,
+    listener: (session: AdmissionSession, event: { type?: string; data?: unknown }) => void,
   ): () => void;
-  on(event: "agent/created", listener: (payload: { agent: AgentLike }) => void): () => void;
+  on(event: "agent/created", listener: (payload: { agent: AgentLike; source?: string; signal?: AbortSignal }) => void | Promise<void>, options?: { prepend: true }): () => void;
+  on(event: "session/created", listener: (session: AdmissionSession) => void): () => void;
+  on(event: "session/disposed", listener: (session: AdmissionSession) => void): () => void;
+  on(event: "internal/status", listener: (fiber: PublicFiber, oldState: number) => void): () => void;
+  on(event: "internal/plugin", listener: (fiber: PublicFiber) => void): () => void;
   on(event: "agent/disposed", listener: (payload: { agent: AgentLike }) => void): () => void;
   on(event: "tools/change", listener: () => void): () => void;
   logger?: { warn?(message: string, ...args: unknown[]): void };
@@ -52,7 +67,7 @@ type HostContext = {
    * workspace registry to load would disappear entirely on a host that does
    * not provide one. */
   reflect?: { get?: (name: string, strict?: boolean) => unknown };
-  tools: { guard(guard: (exec: { name: string; agent?: AgentLike }) => string | undefined): () => void };
+  tools: { guard(guard: (exec: { name: string; arguments?: unknown; agent?: AgentLike }) => string | undefined): () => void };
 };
 
 /** Absolute workspace directories the sidebar shows.
@@ -128,8 +143,83 @@ function rememberAgentsOf(host: HostContext): RememberToolAgent[] {
  * against version drift or an already-queued official injection. */
 export function apply(ctx: Context): void {
   const host = ctx as unknown as HostContext;
+  const preferencesPath = resolveUiPreferencesPath();
+  const configuredModes = new Map<string, MemoryMode>();
+  const admission = new SessionAdmissionRegistry(isSessionOpenVikingEnabled, id => configuredModes.get(id));
+  let preferenceError = false;
+  try {
+    for (const [id, mode] of Object.entries(loadSessionModesSync(preferencesPath))) configuredModes.set(id, mode);
+  } catch { preferenceError = true; }
+  const failedPreferencePolicy: MemoryAdmission = { mode: "read-only", reason: "preferences-unavailable", canRead: true, canWrite: false };
+  const policyFor = (id: string, event: string, subagent = false): MemoryAdmission => {
+    const policy = admission.forEvent(id, event, subagent);
+    return preferenceError && policy.mode !== "off" ? failedPreferencePolicy : policy;
+  };
+  // Legacy initialize/profile/recall share session creation and pending replay
+  // with writes. Without a native read-only seam, only full admits any runtime
+  // work. Consume the same persisted/derived policy and step snapshot as flow;
+  // copying modes into the old boolean map would lose read-only and lineage.
+  const legacyCanWriteFor = (sessionId: unknown, event: string): boolean => {
+    const id = normalizeSessionId(sessionId);
+    return id ? policyFor(id, event).canWrite : !preferenceError;
+  };
+  const hydrated = new Set<string>();
+  const liveAgents = new Map<string, AgentLike>();
+  let gateStatus = () => ({ available: false } as { available: boolean; kind?: string });
+  let trackedFiber: PublicFiber | undefined;
+  let readerReloading = false;
+  const activeOfficialFiber = (): PublicFiber | undefined => {
+    try {
+      if (!gateStatus().available || resolvedOpenVikingAdapter.kind !== "flow") return undefined;
+      const runtime = host.registry?.get?.(resolvedOpenVikingAdapter.plugin);
+      const fibers = runtime?.fibers;
+      if (!fibers || typeof (fibers as Iterable<unknown>)[Symbol.iterator] !== "function") return undefined;
+      // Fiber.config and Fiber.state are public Cordis instance properties.
+      // ACTIVE=2 on the audited Cordis 4.x contract; ambiguity never defaults.
+      const active = [...fibers as Iterable<PublicFiber>].filter(fiber => fiber.state === 2);
+      return active.length === 1 ? active[0] : undefined;
+    } catch { return undefined; }
+  };
+  const officialInput = (): unknown | undefined => {
+    const fiber = activeOfficialFiber();
+    return !readerReloading && fiber && fiber === trackedFiber ? fiber.config ?? {} : undefined;
+  };
+  const makeReader = () => nativeReadBindings ? createNativeOpenVikingReader({
+    ...nativeReadBindings, getInput: officialInput,
+  }) : undefined;
+  let reader = makeReader();
+  const resetReader = () => {
+    trackedFiber = activeOfficialFiber();
+    reader?.dispose();
+    reader = makeReader();
+  };
+  const ensureReader = () => { if (activeOfficialFiber() !== trackedFiber) resetReader(); };
+  const nativeAgent = (agent: AgentLike): NativeReadAgent | undefined =>
+    agent.session?.id && agent.session.header && typeof agent.status === "string" ? agent as NativeReadAgent : undefined;
+  const flowPolicy: FlowPolicy = {
+    modeForEvent: (id, event, payload) => policyFor(id, event, payload.subagent === true).mode,
+    useNativeReads: true,
+  };
+  const observeSession = (session: AgentLike["session"]) => {
+    if (!session?.id) return;
+    admission.observeSession(session);
+    // Restore source facts from the session's own suffix, not an ancestor's
+    // fork seed. Live events below maintain the derived state incrementally.
+    if (!hydrated.has(session.id)) {
+      admission.restoreSession(session, session.ownEvents?.() ?? []);
+      hydrated.add(session.id);
+    }
+  };
+  host.effect(() => () => { admission.clear(); configuredModes.clear(); hydrated.clear(); liveAgents.clear(); }, "openviking-manager: release derived admission policies");
   host.effect(() => {
-    const gate = installOpenVikingSessionGate(host.registry, isSessionOpenVikingEnabled, isOpenVikingEnabledForActiveStep);
+    const legacy = resolvedOpenVikingAdapter.kind === "legacy";
+    const gate = installOpenVikingSessionGate(
+      host.registry,
+      legacy ? id => legacyCanWriteFor(id, "session/dispose") : isSessionOpenVikingEnabled,
+      legacy ? id => legacyCanWriteFor(id, "session/event") : isOpenVikingEnabledForActiveStep,
+      resolvedOpenVikingAdapter, flowPolicy,
+    );
+    gateStatus = gate.status;
     let warned = false;
     const removeStatus = registerSessionGateStatus(() => {
       const status = gate.status();
@@ -147,10 +237,29 @@ export function apply(ctx: Context): void {
     });
     return () => { removeStatus(); gate.dispose(); };
   }, "openviking-manager: version-checked OpenViking session gate");
+  host.effect(() => {
+    if (resolvedOpenVikingAdapter.kind !== "legacy") return;
+    // A resumed child need not emit session/created. Observe its authoritative
+    // header before legacy's serial startup listener can initialize or replay,
+    // including when the official plugin was mounted first. Flow already has
+    // source facts in its payload and retains its existing listener order.
+    return host.on("agent/created", ({ agent }) => { observeSession(agent.session); }, { prepend: true });
+  }, "openviking-manager: hydrate legacy startup admission before initialization");
+  host.effect(() => () => reader?.dispose(), "openviking-manager: release native read snapshots");
+  host.effect(() => {
+    // Cordis declares these lifecycle notifications publicly in Events. They
+    // also cover reloads not initiated through this manager's HTTP routes.
+    const changed = (fiber: PublicFiber) => {
+      const runtime = resolvedOpenVikingAdapter.kind === "flow" ? host.registry?.get?.(resolvedOpenVikingAdapter.plugin) : undefined;
+      if (fiber === trackedFiber || (runtime !== undefined && fiber.runtime === runtime)) resetReader();
+    };
+    const offStatus = host.on("internal/status", changed);
+    const offPlugin = host.on("internal/plugin", changed);
+    return () => { offStatus(); offPlugin(); };
+  }, "openviking-manager: invalidate native reads on official fiber lifecycle");
   // The tool guard is synchronous, so the MCP remember policy is loaded once
   // here and kept current by the preferences route after a save. A malformed or
   // missing file keeps the default: explicit writes stay blocked.
-  const preferencesPath = resolveUiPreferencesPath();
   const rememberPolicy = { blocked: loadUiPreferencesSync(preferencesPath).disableMcpRemember };
   const rememberRestriction = new RememberToolRestriction({
     isBlocked: () => rememberPolicy.blocked,
@@ -166,10 +275,24 @@ export function apply(ctx: Context): void {
     // official plugin so an ovcli.conf change is re-read without restarting
     // the DSH instance. The official code and behaviour stay untouched.
     const disposers = makeManagerRoutes({
-      restartMemoryPlugin: () => restartOfficialOpenViking(ctx),
+      restartMemoryPlugin: async () => {
+        readerReloading = true;
+        reader?.dispose();
+        try { return await restartOfficialOpenViking(ctx); }
+        finally { readerReloading = false; resetReader(); }
+      },
       workspacePaths: () => workspacePathsOf(host),
       allowedHosts: allowedHostsOf(host),
       preferencesPath,
+      sessionAdmission: {
+        get: id => policyFor(id, "agent/created"),
+        setMode: async (id, mode) => {
+          await saveSessionMode(preferencesPath, id, mode);
+          if (mode === "full") configuredModes.delete(id); else configuredModes.set(id, mode);
+          admission.setMode(id, mode);
+        },
+        readOnlyAvailable: () => !preferenceError && !readerReloading && Boolean(reader && gateStatus().available && gateStatus().kind === "flow" && activeOfficialFiber()),
+      },
       onPreferencesSaved: (preferences) => {
         rememberPolicy.blocked = preferences.disableMcpRemember;
         // Apply/lift on the current sessions before the response returns, so a
@@ -183,19 +306,50 @@ export function apply(ctx: Context): void {
   }, "openviking-manager: API routes");
 
   host.effect(() => {
-    const offCreated = host.on("agent/created", ({ agent }) => {
+    const offSessionCreated = host.on("session/created", session => admission.observeSession(session));
+    const offCreated = host.on("agent/created", async ({ agent, source, signal }) => {
+      observeSession(agent.session);
+      const id = agentSessionId(agent);
+      if (id) liveAgents.set(id, agent);
       const target = rememberAgentOf(agent);
       if (target !== undefined) rememberRestriction.remember(target);
+      const native = nativeAgent(agent);
+      ensureReader();
+      if (native && reader && policyFor(native.session.id, "agent/created").mode === "read-only") {
+        const value = await reader.read("agent/created", native, { source, signal, isCurrent: () => liveAgents.get(native.session.id) === agent && policyFor(native.session.id, "agent/created").canRead });
+        if (value.kind === "ready" && value.message) agent.inject?.(value.message);
+      }
+    });
+    const offSessionDisposed = host.on("session/disposed", session => {
+      if (!session.id) return;
+      admission.forget(session.id);
+      hydrated.delete(session.id);
+      liveAgents.delete(session.id);
     });
     const offDisposed = host.on("agent/disposed", ({ agent }) => {
       const id = agentSessionId(agent);
-      if (id !== undefined) rememberRestriction.forget(id);
+      if (id !== undefined) {
+        rememberRestriction.forget(id);
+        admission.forget(id);
+        hydrated.delete(id);
+        liveAgents.delete(id);
+      }
     });
     // A late MCP `tools/list` makes the deny name valid; this is also the retry
     // path for agents created before the official plugin finished mounting.
     const offToolsChange = host.on("tools/change", () => rememberRestriction.sync());
     rememberRestriction.sync();
+    try {
+      const registry = host.reflect?.get?.("agents", false) as { list?(): AgentLike[] } | undefined;
+      for (const agent of registry?.list?.() ?? []) {
+        observeSession(agent.session);
+        const id = agentSessionId(agent);
+        if (id) liveAgents.set(id, agent);
+      }
+    } catch { /* Optional live registry: future payloads still carry subagent identity. */ }
     return () => {
+      offSessionCreated();
+      offSessionDisposed();
       offCreated();
       offDisposed();
       offToolsChange();
@@ -213,8 +367,24 @@ export function apply(ctx: Context): void {
       async (payload, next) => {
         const sessionId = agentSessionId(payload.agent);
         const enabled = beginOpenVikingStep(sessionId);
+        if (sessionId) {
+          liveAgents.set(sessionId, payload.agent);
+          admission.observeSession(payload.agent.session ?? { id: sessionId });
+          admission.beginStep(sessionId, payload.messages ?? [], payload.turn);
+        }
         const decision = await next();
-        if (decision.kind !== "enter" || enabled) return decision;
+        if (decision.kind !== "enter") return decision;
+        const native = nativeAgent(payload.agent);
+        ensureReader();
+        if (sessionId && native && reader && policyFor(sessionId, "agent/pre-step").mode === "read-only") {
+          const snapshot = policyFor(sessionId, "agent/pre-step");
+          const value = await reader.read("agent/pre-step", native, {
+            messages: admission.taskQueryMessages(sessionId, decision.messages), signal: payload.signal,
+            isCurrent: () => liveAgents.get(sessionId) === payload.agent && policyFor(sessionId, "agent/pre-step") === snapshot,
+          });
+          if (value.kind === "ready" && value.message) return { ...decision, messages: [...decision.messages, value.message as Decision["messages"][number]] };
+        }
+        if (enabled && (!sessionId || policyFor(sessionId, "agent/pre-step").canRead)) return decision;
         const messages = stripOpenVikingInjectedMessages(decision.messages);
         return messages.length === decision.messages.length ? decision : { ...decision, messages };
       },
@@ -225,16 +395,32 @@ export function apply(ctx: Context): void {
 
   host.effect(() => {
     const dispose = host.on("session/event", (session, event) => {
-      if (event.type === "turn/end") endOpenVikingStep(session.id);
+      if (session.id) admission.observeEvent(session.id, event);
+      if (session.id && event.type === "compaction/start") {
+        const agent = liveAgents.get(session.id);
+        const native = agent && nativeAgent(agent);
+        if (native) reader?.invalidateProfile(native);
+      }
+      if (event.type === "turn/end") {
+        endOpenVikingStep(session.id);
+        if (session.id) admission.endStep(session.id);
+      }
     });
     return () => dispose();
   }, "openviking-manager: end OpenViking step policy");
 
-  host.effect(() => host.tools.guard((exec) =>
-    openVikingToolDenialReason(
+  host.effect(() => host.tools.guard((exec) => {
+    const id = agentSessionId(exec.agent ?? {});
+    if (id) admission.observeSession(exec.agent?.session ?? { id });
+    const policy = id ? policyFor(id, "session/event") : undefined;
+    const denied = openVikingToolDenialReason(
       exec.name,
       isOpenVikingEnabledForActiveStep(exec.agent?.id),
-      rememberPolicy.blocked,
-    ),
-  ), "openviking-manager: gate OpenViking MCP tools");
+      policy?.mode === "read-only" ? false : rememberPolicy.blocked,
+    );
+    if (denied) return denied;
+    if (!id) return undefined;
+    if (policy?.mode === "off") return openVikingToolDenialReason(exec.name, false);
+    return policy?.mode === "read-only" ? readOnlyOpenVikingToolDenial(exec.name, exec.arguments) : undefined;
+  }), "openviking-manager: gate OpenViking MCP tools");
 }
