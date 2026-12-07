@@ -189,9 +189,11 @@ export function OpenVikingToggle({ sessionId, t, apiPrefix = DEFAULT_TOGGLE_API_
 
   return (
     <div className="ovm-ovToggleControls">
-      {/* One control: the pill carries the current mode and opens the same
-          three-way choice the settings page documents, instead of a switch
-          plus a separate select saying the same thing twice. */}
+      {/* One control: the dot carries the current mode (filled, ring, hollow)
+          and the pill opens the same three-way choice the settings page
+          documents, instead of a switch plus a select saying it twice. The
+          mode is named in the menu and in the described hint, never as text
+          next to the plugin name. */}
       <Menu
         open={showMenu}
         side="top"
@@ -226,7 +228,6 @@ export function OpenVikingToggle({ sessionId, t, apiPrefix = DEFAULT_TOGGLE_API_
           >
             <span className="ovm-ovToggleDot" aria-hidden="true" />
             <span className="ovm-ovToggleLabel">{t("toggleLabel")}</span>
-            <span className="ovm-ovToggleModeLabel">{t(available ? MODE_LABEL_KEYS[state.mode] : "toggleModeUnknown")}</span>
             <IconChevronDownOutlineRegular size={12} className="ovm-ovToggleChevron" />
           </button>
         )}

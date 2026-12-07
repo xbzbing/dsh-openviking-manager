@@ -464,10 +464,10 @@ test("shows the session state as a color marker with the detail on hover", async
       return { content: style.content, opacity: style.opacity };
     });
 
-    // One pill carries the plugin name and the mode it is in; the dot is the
-    // second, glanceable signal rather than the only one.
+    // One pill names the plugin; the dot is the only visual signal for the
+    // mode, which the menu and the described hint name in words.
     await expect(toggle.locator(".ovm-ovToggleLabel")).toHaveText("OpenViking");
-    await expect(toggle.locator(".ovm-ovToggleModeLabel")).toHaveText("Read and write");
+    await expect(toggle.locator(".ovm-ovToggleModeLabel")).toHaveCount(0);
     await expect(toggle).toHaveAttribute("data-mode", "full");
     expect(await dotColor()).toBe("rgb(31, 138, 112)");
     expect((await tooltip()).opacity).toBe("0");
@@ -478,7 +478,6 @@ test("shows the session state as a color marker with the detail on hover", async
 
     await chooseMode(page, "Off");
     await expect(toggle).toHaveAttribute("data-mode", "off");
-    await expect(toggle.locator(".ovm-ovToggleModeLabel")).toHaveText("Off");
     await expect(toggle).toHaveClass(/ovm-ovToggleOff/);
     expect(await dotColor()).toBe("rgb(154, 165, 177)");
     await toggle.hover();
@@ -525,7 +524,7 @@ test("collapses the toggle to a dot when the screen or the composer row gets nar
   }
 });
 
-test("read-only mode remains labelled by the pill without overflowing a compact desktop composer pill", async ({ page }) => {
+test("read-only mode is a hollow dot, not a label, in a compact composer pill", async ({ page }) => {
   const fixture = await startManagerFixture({ showInputToggle: true });
   await page.route("**/session-toggle**", route => route.fulfill({ json: { ok: true, value: {
     sessionId: "standalone-session", enabled: true, available: true, mode: "read-only", canRead: true, canWrite: false,
@@ -534,17 +533,20 @@ test("read-only mode remains labelled by the pill without overflowing a compact 
     await page.setViewportSize({ width: 1280, height: 720 });
     await page.goto(fixture.url);
     const toggle = page.getByRole("button", { name: "Toggle OpenViking memory for this session" });
-    const modeLabel = toggle.locator(".ovm-ovToggleModeLabel");
-    await expect(modeLabel).toBeVisible();
-    await expect(modeLabel).toHaveText("Read-only");
+    const dot = toggle.locator(".ovm-ovToggleDot");
+    // The mode is styling only: a hollow ring, never "Read-only" text.
+    await expect(toggle).toHaveAttribute("data-mode", "read-only");
+    await expect(toggle).not.toContainText("Read-only");
+    expect(await dot.evaluate(element => {
+      const style = getComputedStyle(element);
+      return { background: style.backgroundColor, border: style.borderTopStyle };
+    })).toEqual({ background: "rgba(0, 0, 0, 0)", border: "solid" });
+    await expect(toggle).toHaveAccessibleDescription(/read-only.*reading on.*writing off/i);
     await page.addStyleTag({ content: "#root{container-type:inline-size;width:380px}" });
     await expect(toggle.locator(".ovm-ovToggleLabel")).toBeHidden();
-    await expect(modeLabel).toBeHidden();
-    await expect(toggle).toHaveAttribute("data-mode", "read-only");
-    await expect(toggle).toHaveAccessibleDescription(/read-only.*reading on.*writing off/i);
     expect(Math.round((await toggle.boundingBox()).width)).toBe(28);
     await page.locator("#root").evaluate(element => { element.style.width = "900px"; });
-    await expect(modeLabel).toBeVisible();
+    await expect(toggle.locator(".ovm-ovToggleLabel")).toBeVisible();
   } finally { await fixture.close(); }
 });
 

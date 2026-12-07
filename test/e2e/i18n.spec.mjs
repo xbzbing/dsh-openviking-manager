@@ -30,11 +30,12 @@ test("uses Simplified Chinese when the browser language is Chinese", async ({ pa
     await page.goto(`http://127.0.0.1:${server.address().port}`);
     await expect(page.getByRole("heading", { name: "连接你的记忆工作区" })).toBeVisible();
     await expect(page.getByRole("button", { name: "保存配置" })).toBeVisible();
-    // The pill names the plugin and its mode; the longer Chinese wording lives
-    // in the tooltip.
+    // The pill names the plugin only; the mode is styling (the dot) and the
+    // longer Chinese wording lives in the tooltip.
     const toggle = page.getByRole("button", { name: "切换本会话的 OpenViking 记忆开关" });
     await expect(toggle.locator(".ovm-ovToggleLabel")).toHaveText("OpenViking");
-    await expect(toggle.locator(".ovm-ovToggleModeLabel")).toHaveText("读写");
+    await expect(toggle.locator(".ovm-ovToggleModeLabel")).toHaveCount(0);
+    await expect(toggle).toHaveAttribute("data-mode", "full");
     await toggle.hover();
     await expect.poll(() => toggle.evaluate((element) => getComputedStyle(element, "::after").opacity)).toBe("1");
     expect(await toggle.evaluate((element) => getComputedStyle(element, "::after").content)).toContain("本会话 OpenViking 记忆已开启");
