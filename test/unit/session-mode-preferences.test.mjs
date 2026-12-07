@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { loadSessionModesSync, saveSessionMode } from "../../lib/session-mode-preferences.js";
 import { withConfigMutation } from "../../lib/config-mutation.js";
-import { loadUiPreferencesSync } from "../../lib/ui-preferences.js";
+import { loadUiPreferencesSync, saveUiPreferences } from "../../lib/ui-preferences.js";
 
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
 const modeEntries = (count) => Object.fromEntries(Array.from({ length: count }, (_, i) => [`session-${i}`, "off"]));
@@ -250,4 +250,59 @@ test("rejected saves do not poison the mutation queue", async (t) => {
   await writeFile(path, "{}", "utf8");
   await saveSessionMode(path, "main", "read-only");
   assert.deepEqual(loadSessionModesSync(path), { main: "read-only" });
+});
+
+test("UI preference saves reuse the mode writers' storage contract", async (t) => {
+  const path = await temporaryPreferences(t);
+  await writeFile(path, JSON.stringify({
+    showInputToggle: true, futureRoot: { keep: 1 }, disableMcpRemember: false,
+    sessionModes: { main: "off", other: "read-only" },
+  }), "utf8");
+
+  await saveUiPreferences(path, { showInputToggle: false });
+  const stored = JSON.parse(await readFile(path, "utf8"));
+  assert.deepEqual(stored.sessionModes, { main: "off", other: "read-only" });
+  assert.deepEqual(stored.futureRoot, { keep: 1 });
+  assert.equal(stored.showInputToggle, false);
+  // Only writing the level retires the boolean it replaced.
+  assert.equal(stored.disableMcpRemember, false);
+  assert.deepEqual(await readdir(dirname(path)), ["preferences.json"]);
+
+  await saveUiPreferences(path, { mcpTools: "off" });
+  assert.equal(Object.hasOwn(JSON.parse(await readFile(path, "utf8")), "disableMcpRemember"), false);
+  assert.deepEqual(loadSessionModesSync(path), { main: "off", other: "read-only" });
+});
+
+test("neither writer repairs a damaged preferences file", async (t) => {
+  const path = await temporaryPreferences(t);
+  const damaged = '{"sessionModes":{"main":"off"';
+  await writeFile(path, damaged, "utf8");
+  await assert.rejects(saveUiPreferences(path, { showInputToggle: true }), /unreadable/i);
+  await assert.rejects(saveSessionMode(path, "main", "read-only"), /preferences/i);
+  assert.equal(await readFile(path, "utf8"), damaged);
+  assert.deepEqual(await readdir(dirname(path)), ["preferences.json"]);
+});
+
+test("UI preference saves create a private file and tighten a loosened one", { skip: process.platform === "win32" }, async (t) => {
+  const rootPath = await temporaryPreferences(t);
+  const path = join(dirname(rootPath), "plugin-data", "manager", "preferences.json");
+  await saveUiPreferences(path, { showInputToggle: true });
+  assert.equal((await stat(path)).mode & 0o777, 0o600);
+  assert.equal((await stat(dirname(path))).mode & 0o777, 0o700);
+  assert.equal((await stat(dirname(dirname(path)))).mode & 0o777, 0o700);
+  await chmod(path, 0o644);
+  await saveUiPreferences(path, { showInputToggle: false });
+  assert.equal((await stat(path)).mode & 0o777, 0o600);
+});
+
+test("a UI save keeps a prototype-shaped root key as own data", async (t) => {
+  const path = await temporaryPreferences(t);
+  await writeFile(path, '{"__proto__":{"dummy":true},"showInputToggle":true}', "utf8");
+  await saveUiPreferences(path, { mcpTools: "off" });
+  const stored = JSON.parse(await readFile(path, "utf8"));
+  assert.equal(Object.hasOwn(stored, "__proto__"), true);
+  assert.deepEqual(stored.__proto__, { dummy: true });
+  assert.equal(stored.showInputToggle, true);
+  assert.equal(stored.mcpTools, "off");
+  assert.equal({}.dummy, undefined);
 });

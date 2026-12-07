@@ -556,7 +556,13 @@ export function makeManagerRoutes(options: ManagerApiOptions = {}): WebRoute[] {
       handler: async (req, res) => {
         if (rejectCrossOrigin(req, res, allowedHosts)) return;
         if (req.method === "GET") {
-          writeJson(res, 200, { ok: true, value: await loadUiPreferences(preferencesPath) });
+          try {
+            writeJson(res, 200, { ok: true, value: await loadUiPreferences(preferencesPath) });
+          } catch (error) {
+            // A file that exists but cannot be read is reported, not replaced by
+            // the defaults: the route must never look like the user chose them.
+            writeJson(res, 500, { ok: false, error: error instanceof Error ? error.message : "Unable to read preferences" });
+          }
           return;
         }
         if (req.method !== "PUT") {

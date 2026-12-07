@@ -1,13 +1,22 @@
-import { readFileSync } from "node:fs";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { DEFAULT_MCP_TOOLS_MODE, isMcpToolsMode, type McpToolsMode } from "./mcp-tool-policy.js";
-import { isMemoryMode, type MemoryMode } from "./session-admission.js";
+import {
+  mergePreferences,
+  readPreferences,
+  readPreferencesSync,
+  writePreferences,
+} from "./preferences-file.js";
+import {
+  DEFAULT_RESTRICTED_SESSION_DEFAULTS,
+  isMemoryMode,
+  type MemoryMode,
+} from "./session-admission.js";
 
 /** Preferences owned by this manager, not by OpenViking. They live in the
  * plugin's own file under the DSH home rather than in ovcli.conf: that file
- * only carries keys the official plugin declares. */
+ * only carries keys the official plugin declares. The same file also holds the
+ * per-session modes, so both readers share one storage contract. */
 export interface UiPreferences {
   /** Whether the composer shows the per-session OpenViking pill. Off by default:
    * the session toggle keeps working (and defaults to on) while hidden. */
@@ -25,11 +34,13 @@ export interface UiPreferences {
   automationMode: MemoryMode;
 }
 
+/** The restricted-mode defaults have one source, shared with the admission
+ * registry; this file only maps them onto its own key names. */
 export const DEFAULT_UI_PREFERENCES: UiPreferences = {
   showInputToggle: false,
   mcpTools: DEFAULT_MCP_TOOLS_MODE,
-  subagentMode: "read-only",
-  automationMode: "read-only",
+  subagentMode: DEFAULT_RESTRICTED_SESSION_DEFAULTS.subagent,
+  automationMode: DEFAULT_RESTRICTED_SESSION_DEFAULTS.automation,
 };
 
 export function resolveUiPreferencesPath(env: { [key: string]: string | undefined } = process.env): string {
@@ -49,40 +60,32 @@ function normalizePreferences(stored: Record<string, unknown>): UiPreferences {
   };
 }
 
-async function readObject(path: string): Promise<Record<string, unknown>> {
-  try {
-    const parsed: unknown = JSON.parse(await readFile(path, "utf8"));
-    return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {};
-  } catch {
-    // Missing or unreadable: a preference falls back to its default instead of
-    // breaking the composer or the tool guard.
-    return {};
-  }
-}
-
-function readObjectSync(path: string): Record<string, unknown> {
-  try {
-    const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
-    return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {};
-  } catch {
-    return {};
-  }
-}
-
+/** Request-path read. A file that exists but cannot be parsed throws instead of
+ * looking empty, so the route can report it and refuse to overwrite it. */
 export async function loadUiPreferences(path: string): Promise<UiPreferences> {
-  return normalizePreferences(await readObject(path));
+  return normalizePreferences(await readPreferences(path));
 }
 
-/** Startup read for the synchronous tool guard. The file is tiny (two booleans);
- * a missing or malformed file keeps the safety default: remember blocked. */
+/** Startup read for the synchronous tool guard. Unlike the request path this
+ * cannot fail the plugin mount: a missing or damaged file keeps the safe
+ * defaults (remember blocked, restricted sessions read-only). Damaged mode
+ * storage is caught separately by the session-mode reader, which fails the
+ * admission closed instead of admitting a lost `off` choice as full. */
 export function loadUiPreferencesSync(path: string): UiPreferences {
-  return normalizePreferences(readObjectSync(path));
+  try {
+    return normalizePreferences(readPreferencesSync(path));
+  } catch {
+    return { ...DEFAULT_UI_PREFERENCES };
+  }
 }
 
-const PREFERENCE_KEYS = ["showInputToggle", "mcpTools", "disableMcpRemember", "subagentMode", "automationMode"] as const;
+/** The retired boolean is read for migration but is not writable: a client
+ * still sending it gets the unknown-key error, so the file cannot carry two
+ * answers to the same question. */
+const PREFERENCE_KEYS = ["showInputToggle", "mcpTools", "subagentMode", "automationMode"] as const;
 
 /** Validate a PUT body: only known keys with the right type are accepted. A
- * patch may carry either key or both; an empty object is not a no-op. */
+ * patch may carry any subset of the known keys; an empty object is not a no-op. */
 export function parseUiPreferencesPatch(body: unknown): Partial<UiPreferences> {
   if (typeof body !== "object" || body === null || Array.isArray(body)) throw new Error("body must be a JSON object");
   const record = body as Record<string, unknown>;
@@ -94,16 +97,9 @@ export function parseUiPreferencesPatch(body: unknown): Partial<UiPreferences> {
     if (typeof record.showInputToggle !== "boolean") throw new Error("showInputToggle must be a boolean");
     patch.showInputToggle = record.showInputToggle;
   }
-  if ("mcpTools" in record && "disableMcpRemember" in record) {
-    throw new Error("mcpTools and disableMcpRemember cannot be sent together");
-  }
   if ("mcpTools" in record) {
     if (!isMcpToolsMode(record.mcpTools)) throw new Error("mcpTools must be all, no-remember, read-only, or off");
     patch.mcpTools = record.mcpTools;
-  }
-  if ("disableMcpRemember" in record) {
-    if (typeof record.disableMcpRemember !== "boolean") throw new Error("disableMcpRemember must be a boolean");
-    patch.mcpTools = record.disableMcpRemember ? "no-remember" : "all";
   }
   if ("subagentMode" in record) {
     if (!isMemoryMode(record.subagentMode)) throw new Error("subagentMode must be full, read-only, or off");
@@ -118,15 +114,12 @@ export function parseUiPreferencesPatch(body: unknown): Partial<UiPreferences> {
 }
 
 /** Merge the patch into the stored object and replace the file atomically.
- * Keys a later version may add survive a write from this one. */
+ * The read is strict: a damaged file is never replaced by a patch-only root,
+ * which would drop the stored session modes and any key a later version added.
+ * Writing the level retires the boolean it replaced. */
 export async function saveUiPreferences(path: string, patch: Partial<UiPreferences>): Promise<UiPreferences> {
-  const next: Record<string, unknown> = { ...(await readObject(path)), ...patch };
-  // The boolean is a migration input only; writing the level retires it so the
-  // file cannot carry two answers to the same question.
+  const next = mergePreferences(await readPreferences(path), patch);
   if (patch.mcpTools !== undefined) delete next.disableMcpRemember;
-  await mkdir(dirname(path), { recursive: true });
-  const temporary = `${path}.tmp-${process.pid}-${Date.now()}`;
-  await writeFile(temporary, `${JSON.stringify(next, null, 2)}\n`, "utf8");
-  await rename(temporary, path);
-  return loadUiPreferences(path);
+  await writePreferences(path, next);
+  return normalizePreferences(next);
 }
