@@ -469,6 +469,9 @@ test("shows the session state as a color marker with the detail on hover", async
     await expect(toggle.locator(".ovm-ovToggleLabel")).toHaveText("OpenViking");
     await expect(toggle.locator(".ovm-ovToggleModeLabel")).toHaveCount(0);
     await expect(toggle).toHaveAttribute("data-mode", "full");
+    // Same 28px line as the platform composer chips (permission selector,
+    // workspace chip); otherwise the pill looks smaller than its neighbours.
+    expect(await toggle.evaluate((element) => getComputedStyle(element).height)).toBe("28px");
     expect(await dotColor()).toBe("rgb(31, 138, 112)");
     expect((await tooltip()).opacity).toBe("0");
 
