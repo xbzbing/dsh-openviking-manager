@@ -617,22 +617,26 @@ test("restricted session defaults are editable, saved, and kept across a reload"
   }
 });
 
-test("blocks MCP remember by default and can allow it from the configuration page", async ({ page }) => {
+test("limits the MCP tools from the configuration page, defaulting to no remember", async ({ page }) => {
   const fixture = await startManagerFixture();
   try {
     await page.goto(fixture.url);
-    const card = page.getByRole("region", { name: "MCP remember" });
-    const allow = card.getByRole("tab", { name: "Allow" });
-    const block = card.getByRole("tab", { name: "Block" });
-    await expect(block).toHaveAttribute("aria-selected", "true");
+    const card = page.getByRole("region", { name: "MCP tools" });
+    const level = card.getByRole("combobox", { name: "OpenViking MCP tools the model may call" });
+    await expect(level).toHaveAttribute("data-value", "no-remember");
+    await expect(level).toContainText("No remember");
+    // The card says the automatic pipeline is HTTP, not MCP.
+    await expect(card.getByText(/long-term memory does not depend on MCP/)).toBeVisible();
 
-    await allow.click();
-    await expect(card.getByRole("status")).toHaveText("MCP remember setting saved.");
-    expect(JSON.parse(await readFile(fixture.preferencesPath, "utf8"))).toEqual({ disableMcpRemember: false });
+    await level.click();
+    await page.getByRole("menuitem", { name: "Read-only", exact: true }).click();
+    await expect(card.getByRole("status")).toHaveText("MCP tools setting saved.");
+    await expect(level).toHaveAttribute("data-value", "read-only");
+    expect(JSON.parse(await readFile(fixture.preferencesPath, "utf8"))).toEqual({ mcpTools: "read-only" });
 
-    // The stored policy survives a reload.
+    // The stored level survives a reload.
     await page.reload();
-    await expect(page.getByRole("region", { name: "MCP remember" }).getByRole("tab", { name: "Allow" })).toHaveAttribute("aria-selected", "true");
+    await expect(page.getByRole("region", { name: "MCP tools" }).getByRole("combobox", { name: "OpenViking MCP tools the model may call" })).toHaveAttribute("data-value", "read-only");
   } finally {
     await fixture.close();
   }

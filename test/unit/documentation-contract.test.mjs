@@ -27,5 +27,5 @@ test("install instructions distinguish first add from updates and follow applied
 test("historical screenshots are labelled and English details retain remember policy", () => {
   assert.match(read("README.md"), /历史界面示意/);
   assert.match(read("README.en.md"), /historical illustrations/);
-  assert.match(read("docs/details/DETAIL.en.md"), /MCP remember.*blocked by default/);
+  assert.match(read("docs/details/DETAIL.en.md"), /No remember \(the default\).*long-term memory does not depend on MCP/);
 });

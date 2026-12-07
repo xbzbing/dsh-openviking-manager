@@ -40,7 +40,7 @@ dsh plugin --profile web add https://github.com/xbzbing/dsh-openviking-manager/r
 - 根据当前 endpoint 推导 Studio 地址（`<endpoint>/studio`），允许用户手工改为反向代理地址；
 - 会话级 OpenViking 模式：对话输入框左侧只有一个「OpenViking」胶囊，当前模式由胶囊内的圆点表示（实心=读写、空心圈=只读、灰点=关闭、虚线=未知），不在胶囊上写模式文字；点开是同一个三选一菜单，不再有一个开关加一个下拉的双控件。胶囊默认隐藏，可在配置页「输入框胶囊」卡片中显示；隐藏不会关闭记忆。普通主会话默认读写；正式项目子代理（包括可继续的子代理）和已确认自动化任务批次默认只读，可在配置页「受限会话」里分别改为关闭或读写（默认保持不变），缺少用途元数据的普通会话不被排除。父会话全关时子代理也全关；选择正常读写是恢复自动规则，不会越过子代理/自动化只读准入。显式只读/全关选择持久保存。适配不可用时拒绝修改，不显示虚假的“已关闭”（只读能力要求通过契约核验的 shared-flow）；
 - 只读保留官方 profile、原生召回与记忆/Working Memory 读取，禁止新增客户端捕获、会话创建/配置、commit、显式 WM 生成和 OpenViking MCP 写工具。自动化按已确认任务批次生效，不永久关闭整个项目；管理通知不是任务查询。原生读取仍可产生查询扩展、压缩、审计和本地状态，服务端读取内部行为不由管理器控制；只读不是零费用/零日志，也不撤销旧在途或排队写入；
-- MCP `remember` 开关（**默认禁止**）：配置页「MCP remember」卡片默认禁止 agent 显式调用 `mcp__openviking__remember`，避免它把内容写进用户级空间、与其他项目混在一起。禁止后该工具会从每个会话的工具列表中移除（不只是拒绝调用），自动捕获照常按会话的项目 peer 写入；可在配置页改回允许，设置对所有会话生效，保存在本插件自己的 `preferences.json`；
+- MCP 工具四档（**默认摘除 remember**）：配置页「MCP 工具」可选 全开 / 摘除 remember / 只读 / 全关。摘除 remember 避免它把内容写进用户级空间（该工具没有 peer 参数）；只读档再摘除 write、edit、forget、add_resource、add_skill 等写工具；全关摘除全部 OpenViking MCP 工具。摘除是从每个会话的模型可见工具列表中移除，不只是拒绝调用。四档都只影响模型手动调用——**长期记忆不依赖 MCP**：自动捕获、提交与召回都走 HTTP，照常按会话的项目 peer 写入；设置对所有会话生效，保存在本插件自己的 `preferences.json`；
 - 项目记忆隔离（**默认开启**）：写入 `plugin.dsh.recallPeerScope`，首次打开配置页且没有任何层定义该值时自动写入 `actor` 并重载。`actor` 只召回本项目 peer 的记忆；peer 由官方插件按每个会话所在 workspace 的 git 身份（远端优先、无远端用仓库根）推导，于是**同一项目跨 agent、跨机器、跨 clone/worktree 共享一份记忆，不同项目即使同机同 agent 也互相隔离**。关闭开关写 `plugin.dsh.recallPeerScope: "all"`，回到官方默认的「本项目优先、跨项目降权」；写的是 DSH 作用域，不会改动本机其他 harness 的共享 `plugin` 段；
 - 项目隔离规则：在「Memory isolation rule」卡片选择哪些目录算同一个项目。默认「仓库优先，其次目录」——同一仓库的克隆共享记忆，仓库外的普通目录各自独立；也可一键切回官方 `git` 预设。仓库自己声明了 `peer.source` 时卡片只读，并标明来自工作区层。
 - 工作区状态：只读列出侧栏每个 workspace「如果会话在这里」解析出的 peer、与哪些目录共享同一命名空间、以及仓库里 `.openviking/config.json`、`config.local.json`、`~/.openviking/workspaces/<slot>.json` 声明了哪些键（优先级**高于** `ovcli.conf`）；会把隔离改宽的项（`recall.peer_scope: all`、`recall.enabled: false`、`capture.enabled: false`、`peer.id` 钉死）以错误/警告列在对应目录下，并说明「推导不出 peer，会写入所有非项目目录共用的用户级空间」的含义。本插件只读这些文件，**从不写入**工作区配置；
@@ -66,7 +66,7 @@ dsh plugin --profile web add https://github.com/xbzbing/dsh-openviking-manager/r
 - 现有 `user_key` 从服务端本地读取，浏览器只收到掩码；连接验证可在不回显旧 key 的情况下完成。
 - 所有管理路由只接受本服务实际响应的 Host（回环地址加绑定源），浏览器带 Origin 时要求其与 Host 一致，响应使用 `no-store`，且不在日志中记录请求头。反向代理部署可通过 `DSH_OPENVIKING_MANAGER_ALLOWED_HOSTS` 追加公网主机名。更改端点源会清除已存储的用户 Key，避免把它转发给新服务器。
 - 显式 read-only/off 选择保存在 manager 自有偏好文件，重启后恢复；full 清除显式覆盖并重新按正式身份/当前任务来源判定。自动准入和活动 step 快照是派生内存状态，恢复会话时只读取自身事件，不把祖先 fork seed 当作本会话身份。损坏偏好文件会进入禁止新写入的安全态并拒绝模式修改，不静默恢复 full。
-- 「输入框胶囊」的显示设置和「MCP remember」开关属于本插件自身的界面偏好，保存在 `$DSH_HOME/plugin-data/dsh-openviking-manager/preferences.json`（默认 `~/.dsh`），不写入 `ovcli.conf`；remember 开关保存后立即从当前会话的工具列表中摘除（新会话在创建时应用），重启后从该文件恢复。
+- 「输入框胶囊」的显示设置、「MCP 工具」四档和「受限会话」的两个默认模式属于本插件自身的偏好，保存在 `$DSH_HOME/plugin-data/dsh-openviking-manager/preferences.json`（默认 `~/.dsh`），不写入 `ovcli.conf`；MCP 工具档位保存后立即应用到当前会话的工具列表（新会话在创建时应用），重启后从该文件恢复。
 - 关闭只对之后的 agent step 生效：历史消息里已注入的 OpenViking 上下文仍留在该会话中；不撤销已获准任务、共享离线队列或服务端自动提交，所以之前的写入仍可能由其他开启会话的恢复流程补发。debug 开启时官方还可能记录 skip 日志。本插件不启动、停止或修改 OpenViking 服务端，也不替换官方记忆插件。
 - 隔离开关只写官方声明的 `plugin.dsh.recallPeerScope` 键（`actor` / `all` 都显式写入，避免删键回落到共享段的值），只作用于 DSH，不改动共享 `plugin` 段里其他 harness 的设置，`ovcli.conf` 中的其余键（含凭据）一律保留。保存后的自动重载只经宿主 Cordis 公开机制重载官方插件使其重读配置，不修改官方代码；副作用是对打开的会话做一次提交归档并短暂重建 MCP 工具。`OPENVIKING_RECALL_PEER_SCOPE` 与工作区层优先级更高，页面会显示覆盖来源。
 - 工作区配置（`.openviking/config.json`、`config.local.json`、`~/.openviking/workspaces/<slot>.json`）**只读不写**：本插件把它们当作高于 `ovcli.conf` 的声明展示，并标出会破坏隔离的项；编辑工作区配置仍是用户/仓库自己的事。生效值由官方解析器（`shared/plugin-config.mjs`）算出，不自行重写合并规则。
@@ -173,7 +173,7 @@ src/
   session-mode-preferences.ts 显式只读/全关选择的持久化
   commit-tuning*.ts     官方提交三参数、来源、保存与路由
   config-mutation.ts   manager 配置写队列与修订快照
-  ui-preferences.ts     本插件偏好（输入框胶囊、MCP remember 开关）的读写
+  ui-preferences.ts     本插件偏好（输入框胶囊、MCP 工具四档、受限会话默认模式）的读写
   ov-prestep.ts         识别并剥离官方插件注入的 pre-step 消息
   ov-tool-guard.ts      关闭会话对 mcp__openviking__* 工具的拒绝
   openviking-gate.ts    有界官方适配、模块身份和包装健康检查

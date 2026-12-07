@@ -14,9 +14,10 @@ import { installOpenVikingSessionGate, resolvedOpenVikingAdapter } from "./openv
 import { restartOfficialOpenViking, type RegistryLike } from "./openviking-restart.js";
 import { registerSessionGateStatus } from "./session-gate-status.js";
 import {
-  RememberToolRestriction,
-  type RememberToolAgent,
-} from "./remember-tool-restriction.js";
+  McpToolRestriction,
+  type McpToolAgent,
+} from "./mcp-tool-restriction.js";
+import type { McpToolsMode } from "./mcp-tool-policy.js";
 import { loadUiPreferencesSync, resolveUiPreferencesPath } from "./ui-preferences.js";
 import { SessionAdmissionRegistry, type AdmissionSession } from "./session-admission-state.js";
 import type { FlowPolicy } from "./openviking-flow-gate.js";
@@ -118,7 +119,7 @@ function agentSessionId(agent: AgentLike): string | undefined {
 /** The live agent as the remember restriction sees it: one stable id plus the
  * agent-scoped tool registry. Agents without an id cannot be restricted (the
  * host always assigns one; this keeps the manager safe on older shapes). */
-function rememberAgentOf(agent: AgentLike | undefined): RememberToolAgent | undefined {
+function rememberAgentOf(agent: AgentLike | undefined): McpToolAgent | undefined {
   if (agent === undefined) return undefined;
   const id = agentSessionId(agent);
   return id === undefined ? undefined : { id, ctx: agent.ctx };
@@ -126,14 +127,14 @@ function rememberAgentOf(agent: AgentLike | undefined): RememberToolAgent | unde
 
 /** Live agents from the host registry, read through reflection so the manager
  * does not gain a hard dependency on `agents` just to hide one tool. */
-function rememberAgentsOf(host: HostContext): RememberToolAgent[] {
+function rememberAgentsOf(host: HostContext): McpToolAgent[] {
   try {
     const registry = host.reflect?.get?.("agents", false) as { list?: () => unknown } | undefined;
     const agents = registry?.list?.();
     if (!Array.isArray(agents)) return [];
     return agents
       .map((agent) => rememberAgentOf(agent as AgentLike))
-      .filter((agent): agent is RememberToolAgent => agent !== undefined);
+      .filter((agent): agent is McpToolAgent => agent !== undefined);
   } catch {
     return [];
   }
@@ -266,17 +267,17 @@ export function apply(ctx: Context): void {
     const offPlugin = host.on("internal/plugin", changed);
     return () => { offStatus(); offPlugin(); };
   }, "openviking-manager: invalidate native reads on official fiber lifecycle");
-  // The tool guard is synchronous, so the MCP remember policy is loaded once
-  // here and kept current by the preferences route after a save. A malformed or
-  // missing file keeps the default: explicit writes stay blocked.
-  const rememberPolicy = { blocked: initialPreferences.disableMcpRemember };
-  const rememberRestriction = new RememberToolRestriction({
-    isBlocked: () => rememberPolicy.blocked,
+  // The tool guard is synchronous, so the MCP tools level is loaded once here
+  // and kept current by the preferences route after a save. A malformed or
+  // missing file keeps the default: only `remember` is hidden.
+  const mcpPolicy: { mode: McpToolsMode } = { mode: initialPreferences.mcpTools };
+  const mcpRestriction = new McpToolRestriction({
+    mode: () => mcpPolicy.mode,
     listAgents: () => rememberAgentsOf(host),
     onError: (error) => {
       // Expected while the MCP client has not registered its tools yet; the
       // next tools/change retries. Keep it diagnosable without failing a step.
-      host.logger?.warn?.("openviking-manager: could not hide mcp__openviking__remember from a session", error);
+      host.logger?.warn?.("openviking-manager: could not apply the MCP tools level to a session", error);
     },
   });
   host.effect(() => {
@@ -331,12 +332,12 @@ export function apply(ctx: Context): void {
         },
       },
       onPreferencesSaved: (preferences) => {
-        rememberPolicy.blocked = preferences.disableMcpRemember;
+        mcpPolicy.mode = preferences.mcpTools;
         restricted.subagent = preferences.subagentMode;
         restricted.automation = preferences.automationMode;
         // Apply/lift on the current sessions before the response returns, so a
         // save is visible in the next step's tool list.
-        rememberRestriction.sync();
+        mcpRestriction.sync();
       },
     }).map((route) => host.webServer.register(route));
     return () => {
@@ -351,7 +352,7 @@ export function apply(ctx: Context): void {
       const id = agentSessionId(agent);
       if (id) liveAgents.set(id, agent);
       const target = rememberAgentOf(agent);
-      if (target !== undefined) rememberRestriction.remember(target);
+      if (target !== undefined) mcpRestriction.remember(target);
       const native = nativeAgent(agent);
       ensureReader();
       if (native && reader && policyFor(native.session.id, "agent/created").mode === "read-only") {
@@ -368,7 +369,7 @@ export function apply(ctx: Context): void {
     const offDisposed = host.on("agent/disposed", ({ agent }) => {
       const id = agentSessionId(agent);
       if (id !== undefined) {
-        rememberRestriction.forget(id);
+        mcpRestriction.forget(id);
         admission.forget(id);
         hydrated.delete(id);
         liveAgents.delete(id);
@@ -376,8 +377,8 @@ export function apply(ctx: Context): void {
     });
     // A late MCP `tools/list` makes the deny name valid; this is also the retry
     // path for agents created before the official plugin finished mounting.
-    const offToolsChange = host.on("tools/change", () => rememberRestriction.sync());
-    rememberRestriction.sync();
+    const offToolsChange = host.on("tools/change", () => mcpRestriction.sync());
+    mcpRestriction.sync();
     try {
       const registry = host.reflect?.get?.("agents", false) as { list?(): AgentLike[] } | undefined;
       for (const agent of registry?.list?.() ?? []) {
@@ -396,7 +397,7 @@ export function apply(ctx: Context): void {
   }, "openviking-manager: hide the MCP remember tool from live sessions");
 
   host.effect(
-    () => () => rememberRestriction.dispose(),
+    () => () => mcpRestriction.dispose(),
     "openviking-manager: lift remember tool restrictions",
   );
 
@@ -452,14 +453,13 @@ export function apply(ctx: Context): void {
     const id = agentSessionId(exec.agent ?? {});
     if (id) admission.observeSession(exec.agent?.session ?? { id });
     const policy = id ? policyFor(id, "session/event") : undefined;
-    const denied = openVikingToolDenialReason(
-      exec.name,
-      isOpenVikingEnabledForActiveStep(exec.agent?.id),
-      policy?.mode === "read-only" ? false : rememberPolicy.blocked,
-    );
-    if (denied) return denied;
+    const enabled = isOpenVikingEnabledForActiveStep(exec.agent?.id);
+    // A session that is off, or the manager's MCP level off, closes the surface
+    // first; a read-only session still uses the stricter argument contract.
+    if (!enabled || policy?.mode === "off") return openVikingToolDenialReason(exec.name, false, mcpPolicy.mode);
+    if (mcpPolicy.mode === "off") return openVikingToolDenialReason(exec.name, true, "off");
     if (!id) return undefined;
-    if (policy?.mode === "off") return openVikingToolDenialReason(exec.name, false);
-    return policy?.mode === "read-only" ? readOnlyOpenVikingToolDenial(exec.name, exec.arguments) : undefined;
+    if (policy?.mode === "read-only") return readOnlyOpenVikingToolDenial(exec.name, exec.arguments);
+    return openVikingToolDenialReason(exec.name, true, mcpPolicy.mode);
   }), "openviking-manager: gate OpenViking MCP tools");
 }

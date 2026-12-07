@@ -31,6 +31,13 @@ const RESTRICTED_MODE_OPTIONS = (t: Translation) => [
   { value: "full", label: t("restrictedFull") },
 ] as const;
 
+/** The manager's four MCP tool levels, from open to closed. */
+type McpToolsLevel = "all" | "no-remember" | "read-only" | "off";
+
+function mcpToolsLevelOf(value: unknown): McpToolsLevel | undefined {
+  return value === "all" || value === "no-remember" || value === "read-only" || value === "off" ? value : undefined;
+}
+
 /** A persisted file can outlive the host instance that supplied its read view. */
 function savedConfigurationView<T>(envelope: ApiEnvelope): T | undefined {
   const value = envelope.value;
@@ -187,9 +194,9 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
   const [inputPillStatus, setInputPillStatus] = useState("");
   /** Whether the host denies explicit mcp__openviking__remember calls; undefined
    * hides the card on hosts that do not serve the new preference yet. */
-  const [rememberBlocked, setRememberBlocked] = useState<boolean>();
-  const [rememberBusy, setRememberBusy] = useState(false);
-  const [rememberStatus, setRememberStatus] = useState("");
+  const [mcpTools, setMcpTools] = useState<McpToolsLevel>();
+  const [mcpToolsBusy, setMcpToolsBusy] = useState(false);
+  const [mcpToolsStatus, setMcpToolsStatus] = useState("");
   /** Defaults for sessions the host classified (subagents, schedule tasks).
    * undefined hides the card on hosts that do not serve the preference yet. */
   const [restricted, setRestricted] = useState<{ subagentMode: RestrictedMode; automationMode: RestrictedMode }>();
@@ -267,18 +274,18 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
     try {
       const value = (await responseJson(await fetchFn(`${apiPrefix}/ui-preferences`))).value as {
         showInputToggle?: boolean;
-        disableMcpRemember?: boolean;
+        mcpTools?: unknown;
         subagentMode?: unknown;
         automationMode?: unknown;
       };
       setInputPill(typeof value.showInputToggle === "boolean" ? value.showInputToggle : undefined);
-      setRememberBlocked(typeof value.disableMcpRemember === "boolean" ? value.disableMcpRemember : undefined);
+      setMcpTools(mcpToolsLevelOf(value.mcpTools));
       const subagentMode = restrictedModeOf(value.subagentMode);
       const automationMode = restrictedModeOf(value.automationMode);
       setRestricted(subagentMode && automationMode ? { subagentMode, automationMode } : undefined);
     } catch {
       setInputPill(undefined);
-      setRememberBlocked(undefined);
+      setMcpTools(undefined);
       setRestricted(undefined);
     }
   };
@@ -301,23 +308,24 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
       setInputPillStatus(t("inputPillSaveFailed"));
     } finally { setInputPillBusy(false); }
   };
-  const saveRememberBlocked = async (blocked: boolean) => {
-    const previous = rememberBlocked;
-    setRememberBlocked(blocked);
-    setRememberBusy(true);
+  const saveMcpTools = async (next: McpToolsLevel) => {
+    const previous = mcpTools;
+    setMcpTools(next);
+    setMcpToolsBusy(true);
     try {
       const value = (await responseJson(await fetchFn(`${apiPrefix}/ui-preferences`, {
         method: "PUT",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ disableMcpRemember: blocked }),
-      }))).value as { disableMcpRemember?: boolean };
-      if (typeof value.disableMcpRemember !== "boolean") throw new Error("invalid preferences response");
-      setRememberBlocked(value.disableMcpRemember);
-      setRememberStatus(t("rememberSaved"));
+        body: JSON.stringify({ mcpTools: next }),
+      }))).value as { mcpTools?: unknown };
+      const level = mcpToolsLevelOf(value.mcpTools);
+      if (!level) throw new Error("invalid preferences response");
+      setMcpTools(level);
+      setMcpToolsStatus(t("mcpToolsSaved"));
     } catch {
-      setRememberBlocked(previous);
-      setRememberStatus(t("rememberSaveFailed"));
-    } finally { setRememberBusy(false); }
+      setMcpTools(previous);
+      setMcpToolsStatus(t("mcpToolsSaveFailed"));
+    } finally { setMcpToolsBusy(false); }
   };
   const saveRestricted = async (next: { subagentMode: RestrictedMode; automationMode: RestrictedMode }) => {
     const previous = restricted;
@@ -897,22 +905,31 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
         {inputPillStatus !== "" ? <p className="ovm-status" role="status">{inputPillStatus}</p> : null}
       </section>
     )}
-    {rememberBlocked === undefined ? null : (
-      <section className="ovm-card" aria-label={t("rememberTitle")}>
-        <h2>{t("rememberTitle")}</h2>
-        <SegmentedControl
-          id="ovm-remember"
-          label={t("rememberLabel")}
-          value={rememberBlocked ? "blocked" : "allowed"}
-          disabled={rememberBusy}
-          options={[
-            { value: "allowed", label: t("rememberAllow") },
-            { value: "blocked", label: t("rememberBlock") },
-          ]}
-          onChange={(next: string) => void saveRememberBlocked(next === "blocked")}
-        />
-        <p className="ovm-hint ovm-isolationHint">{t("rememberHint")}</p>
-        {rememberStatus !== "" ? <p className="ovm-status" role="status">{rememberStatus}</p> : null}
+    {mcpTools === undefined ? null : (
+      <section className="ovm-card" aria-label={t("mcpToolsTitle")}>
+        <h2>{t("mcpToolsTitle")}</h2>
+        <div className="ovm-tuningField">
+          <label htmlFor="ovm-mcp-tools">{t("mcpToolsLabel")}</label>
+          <MenuSelect
+            id="ovm-mcp-tools"
+            label={t("mcpToolsLabel")}
+            describedBy="ovm-mcp-tools-hint"
+            value={mcpTools}
+            disabled={mcpToolsBusy}
+            options={[
+              { value: "all", label: t("mcpToolsAll") },
+              { value: "no-remember", label: t("mcpToolsNoRemember") },
+              { value: "read-only", label: t("mcpToolsReadOnly") },
+              { value: "off", label: t("mcpToolsOff") },
+            ]}
+            onChange={(next) => {
+              const level = mcpToolsLevelOf(next);
+              if (level) void saveMcpTools(level);
+            }}
+          />
+          <p className="ovm-hint" id="ovm-mcp-tools-hint">{t("mcpToolsHint")}</p>
+        </div>
+        {mcpToolsStatus !== "" ? <p className="ovm-status" role="status">{mcpToolsStatus}</p> : null}
       </section>
     )}
     {restricted === undefined ? null : (
