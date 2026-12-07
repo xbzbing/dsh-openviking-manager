@@ -81,6 +81,8 @@ for (const [setting, title, field, newValue, key, reread] of [
     if (setting === "tuning") {
       await region.locator("summary").click();
       await region.getByLabel(field, { exact: true }).fill(newValue);
+      // Both tuning cards gate the save on acknowledging the reload risk.
+      await region.getByRole("checkbox", { name: "I understand the reload and final-commit risk" }).check();
     } else if (setting === "peer") {
       await region.locator("summary").click();
       await region.getByRole("textbox", { name: field, exact: true }).fill(newValue);
@@ -126,9 +128,10 @@ for (const kind of ["timeout", "partial"]) test(`commit save with a real ${kind}
   page.on("pageerror", error => errors.push(error.message));
   try {
     await page.goto(f.url);
+    await expandCard(page);
     const region = page.getByRole("region", { name: "Capture and commit", exact: true });
     await region.getByRole("button", { name: "Use suggested values" }).click();
-    await region.getByRole("checkbox", { name: "I understand the final-commit risk" }).check();
+    await region.getByRole("checkbox", { name: "I understand the reload and final-commit risk" }).check();
     const response = page.waitForResponse(value => value.request().method() === "PUT" && new URL(value.url()).pathname.endsWith("/commit-tuning"));
     await region.getByRole("button", { name: "Save commit settings" }).click();
     const saved = await response;
@@ -148,10 +151,17 @@ for (const kind of ["timeout", "partial"]) test(`commit save with a real ${kind}
     await region.getByRole("button", { name: "Reread commit settings" }).click();
     await expect(region.getByLabel("Commit token threshold", { exact: true })).toHaveValue("250000");
     await expect(region.getByLabel("Idle commit delay (seconds)", { exact: true })).toHaveValue("0");
-    await expect(region.getByRole("checkbox", { name: "I understand the final-commit risk" })).not.toBeChecked();
+    await expect(region.getByRole("checkbox", { name: "I understand the reload and final-commit risk" })).not.toBeChecked();
     expect(f.requests.filter(request => request.method === "PUT" && request.path.endsWith("/commit-tuning"))).toHaveLength(1);
   } finally { await f.close(); }
 });
+
+async function expandCard(page) {
+  // The card mounts after its first GET, and its title follows the locale.
+  const details = page.locator("section[aria-label='Capture and commit'] details, section[aria-label='捕获与提交'] details");
+  try { await details.first().waitFor({ state: "attached", timeout: 10_000 }); } catch { return; }
+  if (!(await details.first().evaluate((element) => element.open))) await details.first().locator("summary").click();
+}
 
 test("a workspace from a real missing-host getter is unconfirmed, not isolated or user-level", async ({ page }) => {
   const f = await fixture("missing");

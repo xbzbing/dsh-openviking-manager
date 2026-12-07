@@ -17,7 +17,7 @@ const ready = (extra = {}) => ({ kind: "ready", revision, restartPending: false,
 }, ...extra });
 const card = (page) => page.getByRole("region", { name: "Capture and commit" });
 const save = (page) => card(page).getByRole("button", { name: "Save commit settings" });
-const confirm = (page) => card(page).getByRole("checkbox", { name: "I understand the final-commit risk" });
+const confirm = (page) => card(page).getByRole("checkbox", { name: "I understand the reload and final-commit risk" });
 
 async function startFixture(componentOnly = false) {
   const directory = await mkdtemp(join(tmpdir(), "dsh-ov-commit-ui-"));
@@ -79,11 +79,20 @@ async function openCard(page, respond, options = {}) {
   if (options.zh) await page.addInitScript(() => Object.defineProperty(navigator, "language", { configurable: true, value: "zh-CN" }));
   try {
     await page.goto(fixture.url);
+    await expandCard(page);
     return fixture;
   } catch (error) {
     await fixture.close();
     throw error;
   }
+}
+
+/** The card starts folded like every other panel; open it before touching fields. */
+async function expandCard(page) {
+  // The card mounts after its first GET, and its title follows the locale.
+  const details = page.locator("section[aria-label='Capture and commit'] details, section[aria-label='捕获与提交'] details");
+  try { await details.first().waitFor({ state: "attached", timeout: 10_000 }); } catch { return; }
+  if (!(await details.first().evaluate((element) => element.open))) await details.first().locator("summary").click();
 }
 
 test("commit card loads effective defaults without writing and recommendations only change the draft", async ({ page }) => {
@@ -102,7 +111,7 @@ test("commit card loads effective defaults without writing and recommendations o
     await expect(card(page).getByLabel("Idle commit delay (seconds)", { exact: true })).toHaveValue("0");
     await expect(card(page).getByLabel("Commit on compaction", { exact: true })).toHaveAttribute("data-value", "false");
     await expect(card(page).getByText("commitTokenThreshold: inherit → 250000", { exact: true })).toBeVisible();
-    await expect(card(page).getByText(/old instance may commit open sessions one last time/)).toBeVisible();
+    await expect(card(page).getByText(/the old instance may do one final commit for sessions it already opened/)).toBeVisible();
     await expect(save(page)).toBeDisabled();
     expect(methods).toEqual(["GET"]);
   } finally { await fixture.close(); }
@@ -254,7 +263,7 @@ for (const [source, label, warning] of [
 test("unknown runtime acknowledgement is not described as a changed file or an active setting", async ({ page }) => {
   const fixture = await openCard(page, (route) => route.fulfill({ json: { ok: true, value: ready({ restartPending: true, runtimeState: "unknown" }) } }));
   try {
-    await expect(card(page).getByText(/The loaded commit plan has not been confirmed/)).toBeVisible();
+    await expect(card(page).getByText(/The loaded configuration plan has not been confirmed/)).toBeVisible();
     await expect(card(page)).not.toContainText("This file has changes");
     await expect(card(page).getByLabel("Commit token threshold", { exact: true })).toBeEnabled();
     await expect(save(page)).toBeDisabled();
@@ -331,7 +340,7 @@ test("Chinese narrow-screen card is keyboard operable and recommendation never s
     await expect(zhCard.getByLabel("提交 Token 阈值", { exact: true })).toHaveValue("250000");
     await expect(zhCard.getByText(/正数小于 300 时实际请求会提升至 300 秒/)).toBeVisible();
     await expect(zhCard.getByText(/不关闭 end\/teardown 提交/)).toBeVisible();
-    await zhCard.getByRole("checkbox", { name: "我已了解末次提交风险" }).focus();
+    await zhCard.getByRole("checkbox", { name: "我已了解重载与末次提交风险" }).focus();
     await page.keyboard.press("Space");
     await expect(zhCard.getByRole("button", { name: "保存提交设置" })).toBeEnabled();
     expect(methods).toEqual(["GET"]);

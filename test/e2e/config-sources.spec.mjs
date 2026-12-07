@@ -53,8 +53,10 @@ for (const [source, label] of [["ov.conf", "from legacy ov.conf"], ["host", "fro
       const peer = page.getByRole("region", { name: "Project peer id (advanced)", exact: true });
       await expect(scope.getByText(label, { exact: false })).toBeVisible();
       await expect(scope.getByText(/This form changes DSH overrides only/)).toBeVisible();
-      await expect(tuning.getByText(label, { exact: false })).toBeVisible();
-      await expect(tuning.getByText(/scoreThreshold/)).toBeVisible();
+      // Each field names its own source; the panel starts folded like the rest.
+      await tuning.locator("summary").click();
+      await expect(tuning.getByText(label, { exact: false }).first()).toBeVisible();
+      await expect(tuning.getByText(/scoreThreshold/).first()).toBeVisible();
       await expect(peer.getByText(label, { exact: false })).toBeVisible();
       await expect(peer.getByText(/external-project/)).toBeVisible();
       await peer.locator("summary").click();

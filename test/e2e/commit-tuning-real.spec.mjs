@@ -43,12 +43,21 @@ async function startFixture(commitValues) {
   };
 }
 
+/** The card starts folded like every other panel; open it before touching fields. */
+async function expandCard(page) {
+  // The card mounts after its first GET, and its title follows the locale.
+  const details = page.locator("section[aria-label='Capture and commit'] details, section[aria-label='捕获与提交'] details");
+  try { await details.first().waitFor({ state: "attached", timeout: 10_000 }); } catch { return; }
+  if (!(await details.first().evaluate((element) => element.open))) await details.first().locator("summary").click();
+}
+
 test("editing idle alone preserves official-coercible DSH strings and shows every semantic change", async ({ page }) => {
   const fixture = await startFixture({ commitTokenThreshold: "250000.4", commitIdleSeconds: 600, autoCommitOnCompact: "yes" });
   const puts = [];
   page.on("request", request => { if (request.method() === "PUT" && request.url().includes("/commit-tuning")) puts.push(request.postDataJSON()); });
   try {
     await page.goto(fixture.url);
+    await expandCard(page);
     await expect(card(page).getByLabel("Commit token threshold", { exact: true })).toHaveValue("250000");
     await expect(card(page).getByLabel("Commit on compaction", { exact: true })).toHaveAttribute("data-value", "true");
     await expect(card(page).getByText("Effective: 250000 · Source: plugin.dsh", { exact: true })).toBeVisible();
@@ -56,7 +65,7 @@ test("editing idle alone preserves official-coercible DSH strings and shows ever
     await expect(card(page).getByText("commitIdleSeconds: 600 → 0", { exact: true })).toBeVisible();
     await expect(card(page).getByText(/^commitTokenThreshold:/)).toHaveCount(0);
     await expect(card(page).getByText(/^autoCommitOnCompact:/)).toHaveCount(0);
-    await card(page).getByRole("checkbox", { name: "I understand the final-commit risk" }).check();
+    await card(page).getByRole("checkbox", { name: "I understand the reload and final-commit risk" }).check();
     await card(page).getByRole("button", { name: "Save commit settings" }).click();
     await expect(card(page).getByRole("status")).toContainText("the official plugin confirmed a reload");
     expect(puts).toHaveLength(1);
@@ -76,6 +85,7 @@ for (const [name, invalid] of [["null", null], ["blank", ""], ["unparseable", "i
     page.on("request", request => { if (request.method() === "PUT" && request.url().includes("/commit-tuning")) puts.push(request.postDataJSON()); });
     try {
       await page.goto(fixture.url);
+      await expandCard(page);
       await expect(card(page).getByText(/Commit settings are unavailable/)).toBeVisible();
       await expect(card(page).getByRole("button", { name: "Save commit settings" })).toHaveCount(0);
       await expect(card(page).getByLabel("Idle commit delay (seconds)", { exact: true })).toHaveCount(0);

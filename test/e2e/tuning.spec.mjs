@@ -52,11 +52,17 @@ async function startTuningFixture({ restartMemoryPlugin, initialConfig, env } = 
   };
 }
 
-const tuningPanel = (page) => page.locator("details.ovm-tuning");
+const tuningPanel = (page) => page.getByRole("region", { name: "Recall tuning" }).locator("details");
 
 /** The panel starts collapsed like the recovery one; open it before touching the fields. */
 async function expandTuning(page) {
   await tuningPanel(page).locator("summary").click();
+}
+
+/** Both tuning cards gate a save on acknowledging the reload's final-commit risk. */
+async function acknowledgeTuning(page) {
+  const box = page.getByRole("checkbox", { name: "I understand the reload and final-commit risk" });
+  if (!(await box.isChecked())) await box.check();
 }
 
 test("recall tuning writes the official keys and reloads the plugin", async ({ page }) => {
@@ -79,18 +85,19 @@ test("recall tuning writes the official keys and reloads the plugin", async ({ p
     // The panel is collapsed by default, like "Recover or initialize access".
     await expect(tuningPanel(page)).not.toHaveAttribute("open", "");
     await expandTuning(page);
-    // A pinned key loads into its field; an untouched one keeps the empty box
-    // with the default it would be initialised to as the placeholder.
+    // A pinned key loads into its field; an untouched one keeps an empty box.
+    // Every field spells out the effective value and the official default the
+    // same way the commit card does.
     await expect(page.getByLabel("Recall score threshold")).toHaveValue("0.5");
-    await expect(page.getByLabel("Recall score threshold")).toHaveAttribute("placeholder", "default: 0.5");
-    await expect(page.getByLabel("Maximum injected items")).toHaveAttribute("placeholder", "default: 10");
+    await expect(page.getByText("Official default: 0.5", { exact: true })).toBeVisible();
+    await expect(page.getByText("Official default: 10", { exact: true })).toBeVisible();
     await expect(page.getByLabel("Query expansion")).toHaveAttribute("data-value", "off");
     await expect(page.getByLabel("Excluded URIs")).toHaveValue("");
     // The request timeout is a pinned knob that loads its product default.
     await expect(page.getByLabel("Request timeout (ms)")).toHaveValue("15000");
-    await expect(page.getByLabel("Recall search timeout (ms)")).toHaveAttribute("placeholder", "default: 0");
+    await expect(page.getByText("Official default: 0", { exact: true })).toBeVisible();
     // The card warns up front that saving triggers an automatic reload.
-    await expect(page.getByText("Saving these keys reloads the official memory plugin")).toBeVisible();
+    await expect(page.getByRole("region", { name: "Recall tuning" }).getByText(/Saving reloads the official plugin/)).toBeVisible();
 
     await page.getByLabel("Recall score threshold").fill("0.62");
     await page.getByLabel("Maximum injected items").fill("6");
@@ -99,6 +106,7 @@ test("recall tuning writes the official keys and reloads the plugin", async ({ p
     await page.getByLabel("Excluded URIs").fill("viking://user/xubingzhen/skills\nviking://resources\n");
     await page.getByLabel("Request timeout (ms)").fill("12000");
     await page.getByLabel("Recall search timeout (ms)").fill("2000");
+    await acknowledgeTuning(page);
     await page.getByRole("button", { name: "Save recall tuning" }).click();
 
     await expect(page.getByRole("status")).toContainText("The official memory plugin reloaded. The new setting is active.");
@@ -227,6 +235,7 @@ test("clearing a field restores that knob's default: the product one, or the off
     await page.getByLabel("Excluded URIs").fill("");
     await page.getByLabel("Request timeout (ms)").fill("");
     await page.getByLabel("Recall search timeout (ms)").fill("");
+    await acknowledgeTuning(page);
     await page.getByRole("button", { name: "Save recall tuning" }).click();
 
     await expect(page.getByRole("status")).toContainText("The official memory plugin reloaded. The new setting is active.");
@@ -286,14 +295,15 @@ test("renders the recall tuning section in Simplified Chinese", async ({ page })
   try {
     await page.goto(fixture.url);
     await expect(page.getByRole("heading", { name: "召回调优" })).toBeVisible();
-    await expect(tuningPanel(page)).not.toHaveAttribute("open", "");
-    await expandTuning(page);
-    await expect(page.getByLabel("召回分数阈值")).toHaveAttribute("placeholder", "默认：0.5");
-    await expect(page.getByLabel("单次注入条数上限")).toHaveAttribute("placeholder", "默认：10");
+    const chinesePanel = page.locator("details.ovm-tuning", { has: page.getByRole("heading", { name: "召回调优" }) });
+    await expect(chinesePanel).not.toHaveAttribute("open", "");
+    await chinesePanel.locator("summary").click();
+    await expect(page.getByLabel("召回分数阈值")).toHaveAttribute("placeholder", "继承其他层（留空）");
+    await expect(page.getByLabel("单次注入条数上限")).toHaveAttribute("placeholder", "继承其他层（留空）");
     await expect(page.getByLabel("召回分数阈值")).toHaveValue("0.5");
     await expect(page.getByLabel("排除的 URI")).toBeVisible();
     await expect(page.getByRole("button", { name: "保存召回调优" })).toBeVisible();
-    await expect(page.getByText("保存这些键同样会自动重新加载官方记忆插件")).toBeVisible();
+    await expect(chinesePanel.getByText(/保存会重载官方插件/)).toBeVisible();
   } finally {
     await fixture.close();
   }
@@ -323,6 +333,7 @@ test("an unrelated save never copies an env-overridden value into plugin.dsh", a
     // Only the edited knob is submitted. The env value is effective for the
     // process but must not become a file value for the next one.
     await page.getByLabel("Maximum injected items").fill("6");
+    await acknowledgeTuning(page);
     await page.getByRole("button", { name: "Save recall tuning" }).click();
     await expect.poll(() => restarts).toBe(1);
 

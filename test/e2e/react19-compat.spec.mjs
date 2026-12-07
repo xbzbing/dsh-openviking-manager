@@ -149,6 +149,7 @@ for (const [width, productionLoader] of [[320, false], [1440, false], [1440, tru
         return route.continue({ url: url.href });
       });
       await page.goto(fixture.url);
+      await expandCard(page);
       await expect(page.locator("html")).toHaveAttribute("data-react-version", "19.3.1");
       if (productionLoader) {
         await expect(page.locator("html")).toHaveAttribute("data-registered-slots", "plugins.bundle.config,conversation.input.left");
@@ -168,7 +169,7 @@ for (const [width, productionLoader] of [[320, false], [1440, false], [1440, tru
       await card(page).getByLabel("Commit on compaction", { exact: true }).click();
       await page.getByRole("menuitem", { name: "Off (false)", exact: true }).click();
       await expect(save).toBeDisabled();
-      await card(page).getByRole("checkbox", { name: "I understand the final-commit risk" }).check();
+      await card(page).getByRole("checkbox", { name: "I understand the reload and final-commit risk" }).check();
       await save.click();
       await expect(card(page).getByRole("status")).toContainText("the official plugin confirmed a reload");
       expect((await fixture.inspect()).restarts).toBe(1);
@@ -208,6 +209,13 @@ for (const [width, productionLoader] of [[320, false], [1440, false], [1440, tru
       expect(errors).toEqual([]);
     } finally { await fixture.close(); }
   });
+}
+
+async function expandCard(page) {
+  // The card mounts after its first GET, and its title follows the locale.
+  const details = page.locator("section[aria-label='Capture and commit'] details, section[aria-label='捕获与提交'] details");
+  try { await details.first().waitFor({ state: "attached", timeout: 10_000 }); } catch { return; }
+  if (!(await details.first().evaluate((element) => element.open))) await details.first().locator("summary").click();
 }
 
 test("production loader requests the host React and JSX runtime, not the isolated test copy", async () => {

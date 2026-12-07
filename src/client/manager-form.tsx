@@ -150,6 +150,9 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
   const [recallScope, setRecallScope] = useState<RecallScopeView>();
   const [recallTuning, setRecallTuning] = useState<RecallTuningView>();
   const [tuningDraft, setTuningDraft] = useState<RecallTuningDraft>({ scoreThreshold: "", recallLimit: "", recallQueryExpansion: "auto", recallExcludeUris: "", recallEventsDecayProtection: "", timeoutMs: "", recallContextTimeoutMs: "" });
+  // The draft as loaded from disk: the card diffs against it instead of
+  // inventing a second notion of "changed".
+  const [tuningBaseline, setTuningBaseline] = useState<RecallTuningDraft>({ scoreThreshold: "", recallLimit: "", recallQueryExpansion: "auto", recallExcludeUris: "", recallEventsDecayProtection: "", timeoutMs: "", recallContextTimeoutMs: "" });
   const [peerId, setPeerId] = useState<PeerIdView>();
   const [peerIdDraft, setPeerIdDraft] = useState("");
   const [unconfirmedSettings, setUnconfirmedSettings] = useState<Partial<Record<SavedSetting, true>>>({});
@@ -317,7 +320,7 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
     if (!recallTuning) return;
     if (keepTuningDraft.current) { keepTuningDraft.current = false; return; }
     setTuningDirty({});
-    setTuningDraft({
+    const loaded: RecallTuningDraft = {
       scoreThreshold: recallTuning.scoreThreshold.configured ? String(recallTuning.scoreThreshold.value) : "",
       recallLimit: recallTuning.recallLimit.configured ? String(recallTuning.recallLimit.value) : "",
       recallQueryExpansion: recallTuning.recallQueryExpansion.value,
@@ -325,7 +328,9 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
       recallEventsDecayProtection: recallTuning.recallEventsDecayProtection.configured ? recallTuning.recallEventsDecayProtection.value : "",
       timeoutMs: recallTuning.timeoutMs.configured ? String(recallTuning.timeoutMs.value) : "",
       recallContextTimeoutMs: recallTuning.recallContextTimeoutMs.configured ? String(recallTuning.recallContextTimeoutMs.value) : "",
-    });
+    };
+    setTuningDraft(loaded);
+    setTuningBaseline(loaded);
   }, [recallTuning]);
 
   const checkUpdates = async () => {
@@ -551,8 +556,21 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
     setTuningDraft((current) => ({ ...current, [key]: value }));
   };
 
-  const saveTuning = async (event: React.FormEvent) => {
-    event.preventDefault();
+  /** The product defaults the manager pins (threshold 0.5, expansion off,
+   * 15s timeout). Only those three are touched; other knobs keep their draft. */
+  const suggestTuning = (): void => {
+    const tuning = recallTuning;
+    if (!tuning) return;
+    for (const key of ["scoreThreshold", "recallQueryExpansion", "timeoutMs"] as const) markTuning(key);
+    setTuningDraft((current) => ({
+      ...current,
+      scoreThreshold: String(tuning.scoreThreshold.default),
+      recallQueryExpansion: "off",
+      timeoutMs: String(tuning.timeoutMs.default),
+    }));
+  };
+
+  const saveTuning = async () => {
     const tuning = recallTuning;
     if (!tuning) return;
     const dirty = Object.keys(tuningDirty) as Array<keyof RecallTuningDraft>;
@@ -888,13 +906,14 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
       <TuningCard
         view={recallTuning}
         draft={tuningDraft}
-        dirtyCount={Object.keys(tuningDirty).length}
+        baseline={tuningBaseline}
         busy={busy}
         initializing={initializing}
         envVars={tuningEnvVars}
         workspaceLayers={tuningWorkspaceLayers}
         onChange={changeTuning}
-        onSave={saveTuning}
+        onSuggest={suggestTuning}
+        onSave={() => void saveTuning()}
         t={t}
       />
     )}
