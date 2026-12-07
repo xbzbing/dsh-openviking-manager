@@ -392,7 +392,10 @@ async function applied(order) {
     if (order === "official-first") { loadOfficial(); loadManager(); }
     else { loadManager(); loadOfficial(); }
     assert.equal(harness.listenerCount("agent/pre-step"), 2);
-    assert.equal(harness.listenerCount("agent/created"), 2);
+    // The manager registers a separate prepend agent/created observer so an
+    // unannounced resumed child reaches admission before official startup;
+    // the second manager registration remains the normal startup listener.
+    assert.equal(harness.listenerCount("agent/created"), 3);
     assert.equal(harness.listenerCount("session/event"), 2);
     enabled(id, false);
     await harness.serial("agent/created", { agent, source: "new", signal });

@@ -19,7 +19,7 @@ import {
 } from "./mcp-tool-restriction.js";
 import type { McpToolsMode } from "./mcp-tool-policy.js";
 import { loadUiPreferencesSync, resolveUiPreferencesPath } from "./ui-preferences.js";
-import { SessionAdmissionRegistry, type AdmissionSession } from "./session-admission-state.js";
+import { SessionAdmissionRegistry, reloadSessionModesAfterSave, type AdmissionSession } from "./session-admission-state.js";
 import type { FlowPolicy } from "./openviking-flow-gate.js";
 import { createNativeOpenVikingReader, type NativeReadAgent } from "./openviking-native-read.js";
 import { nativeReadBindings } from "./openviking-read-bindings.js";
@@ -248,13 +248,14 @@ export function apply(ctx: Context): void {
     return () => { removeStatus(); gate.dispose(); };
   }, "openviking-manager: version-checked OpenViking session gate");
   host.effect(() => {
-    if (resolvedOpenVikingAdapter.kind !== "legacy") return;
-    // A resumed child need not emit session/created. Observe its authoritative
-    // header before legacy's serial startup listener can initialize or replay,
-    // including when the official plugin was mounted first. Flow already has
-    // source facts in its payload and retains its existing listener order.
+    // A resumed child need not emit session/created, and the official
+    // agent/created listener is registered before this manager's later one.
+    // Observe the authoritative header from this prepend listener so the
+    // official startup admission sees an off parent under both adapters,
+    // including when the official plugin was mounted first. observeSession is
+    // idempotent and never touches the official instance.
     return host.on("agent/created", ({ agent }) => { observeSession(agent.session); }, { prepend: true });
-  }, "openviking-manager: hydrate legacy startup admission before initialization");
+  }, "openviking-manager: hydrate startup admission from the agent header");
   host.effect(() => () => reader?.dispose(), "openviking-manager: release native read snapshots");
   host.effect(() => {
     // Cordis declares these lifecycle notifications publicly in Events. They
@@ -315,9 +316,11 @@ export function apply(ctx: Context): void {
         setMode: async (id, mode) => {
           await saveSessionMode(preferencesPath, id, mode);
           try {
-            // Read the complete repaired table before publishing any capability
-            // change. A failed verification never lifts the fail-closed latch.
-            const loaded = loadSessionModesSync(preferencesPath);
+            // The file is already durable. This read repairs and publishes the
+            // runtime table, proving what the next step will enforce. A failed
+            // read means "saved, runtime unconfirmed", not a failed save, and
+            // it never lifts the fail-closed latch.
+            const loaded = reloadSessionModesAfterSave(() => loadSessionModesSync(preferencesPath));
             configuredModes.clear();
             for (const [sessionId, selected] of Object.entries(loaded)) configuredModes.set(sessionId, selected);
             preferenceError = false;

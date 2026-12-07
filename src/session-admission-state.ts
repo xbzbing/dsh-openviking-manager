@@ -25,6 +25,30 @@ interface SessionState {
   released?: boolean;
 }
 
+/** A session mode is already durable, but the runtime table could not be
+ * re-read to prove it. Reporting this as a rejected save would hide the write;
+ * callers keep their fail-closed latch and the message says so explicitly. */
+export class SessionModeRuntimeUnconfirmedError extends Error {
+  constructor(cause: unknown) {
+    super(
+      "Session mode was saved, but the runtime admission state could not be confirmed; "
+      + "the manager keeps enforcing fail-closed read-only admission until the preferences file can be read again",
+      { cause },
+    );
+    this.name = "SessionModeRuntimeUnconfirmedError";
+  }
+}
+
+/** Re-read the durable mode table after a successful save. A read failure
+ * leaves the runtime state unknown; it does not mean the save failed. */
+export function reloadSessionModesAfterSave<T>(reload: () => T): T {
+  try {
+    return reload();
+  } catch (error) {
+    throw new SessionModeRuntimeUnconfirmedError(error);
+  }
+}
+
 /** Only manager-owned derived state. The event log owns the source facts;
  * message identifiers are used to associate facts, never to guess a purpose. */
 export class SessionAdmissionRegistry {
