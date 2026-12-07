@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState } from "react";
 import type { Translate } from "@deepseek-ai/dsh-client-ui-slots";
+import { IconChevronDownOutlineRegular, Menu, type MenuItem } from "@deepseek-ai/dsh-client-ui-primitives";
 import type { TranslationKey } from "./i18n.js";
 import { useShowInputToggle } from "./ui-preferences.js";
 
@@ -13,6 +14,20 @@ interface ToggleEnvelope {
 
 type MemoryMode = "full" | "read-only" | "off";
 type ToggleResult = { kind: "available"; enabled: boolean; mode: MemoryMode } | { kind: "unavailable" } | { kind: "failed" };
+
+/** Least privilege first: the same ordering the platform's permission menu
+ * uses, so "off" is the first row rather than a separate switch. */
+const MODE_ORDER: readonly MemoryMode[] = ["off", "read-only", "full"];
+const MODE_LABEL_KEYS: Record<MemoryMode, TranslationKey> = {
+  off: "toggleModeOff",
+  "read-only": "toggleModeReadOnly",
+  full: "toggleModeFull",
+};
+const MODE_CLASS: Record<MemoryMode, string> = {
+  off: " ovm-ovToggleOff",
+  "read-only": " ovm-ovToggleReadOnly",
+  full: " ovm-ovToggleFull",
+};
 
 function isMemoryMode(mode: unknown): mode is MemoryMode {
   return mode === "full" || mode === "read-only" || mode === "off";
@@ -60,6 +75,7 @@ export function OpenVikingToggle({ sessionId, t, apiPrefix = DEFAULT_TOGGLE_API_
   const [state, setState] = useState({ ...scope, enabled: true, mode: "full" as MemoryMode, available: false, restricted: false });
   const [busy, setBusy] = useState(true);
   const [failed, setFailed] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
   const generation = useRef(0);
   const loadAbort = useRef<AbortController | undefined>(undefined);
   const mutationGeneration = useRef<number | undefined>(undefined);
@@ -113,8 +129,9 @@ export function OpenVikingToggle({ sessionId, t, apiPrefix = DEFAULT_TOGGLE_API_
     };
   }, [apiPrefix, fetchFn, sessionId]);
 
-  const changeMode = async (choice: { enabled: boolean } | { mode: MemoryMode }): Promise<void> => {
+  const changeMode = async (mode: MemoryMode): Promise<void> => {
     if (pending || !available || mutationGeneration.current !== undefined) return;
+    setMenuOpen(false);
     const current = ++generation.current;
     mutationGeneration.current = current;
     loadAbort.current?.abort();
@@ -126,7 +143,7 @@ export function OpenVikingToggle({ sessionId, t, apiPrefix = DEFAULT_TOGGLE_API_
       const value = await requestToggle(fetchFn, `${apiPrefix}/session-toggle`, sessionId, {
         method: "PUT",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ sessionId, ...choice }),
+        body: JSON.stringify({ sessionId, mode }),
         signal: controller.signal,
       });
       if (generation.current !== current) return;
@@ -137,7 +154,7 @@ export function OpenVikingToggle({ sessionId, t, apiPrefix = DEFAULT_TOGGLE_API_
       if (value.kind === "failed") throw new Error("toggle rejected");
       // Effective policy can be stricter than the user's choice (e.g. a
       // subagent requesting full). Only the server response confirms state.
-      const requestedFull = "mode" in choice ? choice.mode === "full" : choice.enabled;
+      const requestedFull = mode === "full";
       setState({ ...scope, enabled: value.enabled, mode: value.mode, available: true, restricted: requestedFull && value.mode !== "full" });
       setFailed(false);
     } catch {
@@ -163,41 +180,57 @@ export function OpenVikingToggle({ sessionId, t, apiPrefix = DEFAULT_TOGGLE_API_
   // aria-describedby on a visually hidden node, not `title`, which would stack a
   // second native tooltip on the styled bubble.
   const hintId = useId();
+  const menuItems: MenuItem[] = MODE_ORDER.map((mode) => ({
+    id: mode,
+    label: t(MODE_LABEL_KEYS[mode]),
+    disabled: pending || !available,
+  }));
+  const showMenu = menuOpen && available && !pending;
 
   return (
     <div className="ovm-ovToggleControls">
-      <button
-        type="button"
-        className={`ovm-ovToggle${available && state.mode === "off" ? " ovm-ovToggleOff" : ""}${available && state.mode === "read-only" ? " ovm-ovToggleReadOnly" : ""}`}
-        aria-pressed={available ? state.enabled : undefined}
-        aria-busy={pending}
-        aria-label={t("toggleAction")}
-        aria-describedby={hintId}
-        aria-disabled={pending || !available}
-        data-ovm-tip={stateHint}
-        onClick={() => void changeMode({ enabled: !state.enabled })}
-      >
-        <span className="ovm-ovToggleDot" aria-hidden="true" />
-        <span className="ovm-ovToggleLabel">{t("toggleLabel")}</span>
-        {available && state.mode === "read-only" ? <span className="ovm-ovToggleModeLabel">{t("toggleModeReadOnly")}</span> : null}
-      </button>
-      <select
-        className="ovm-ovToggleMode"
-        aria-label={t("toggleModeLabel")}
-        aria-describedby={hintId}
-        aria-busy={pending}
-        disabled={pending || !available}
-        value={available ? state.mode : ""}
-        onChange={(event) => {
-          const mode = event.currentTarget.value;
-          if (isMemoryMode(mode)) void changeMode({ mode });
+      {/* One control: the pill carries the current mode and opens the same
+          three-way choice the settings page documents, instead of a switch
+          plus a separate select saying the same thing twice. */}
+      <Menu
+        open={showMenu}
+        side="top"
+        align="start"
+        selection="check"
+        selectedId={available ? state.mode : undefined}
+        items={menuItems}
+        onClose={() => setMenuOpen(false)}
+        onSelect={(id: string) => {
+          setMenuOpen(false);
+          if (!isMemoryMode(id) || id === state.mode) return;
+          void changeMode(id);
         }}
-      >
-        {!available ? <option value="">{t("toggleModeUnknown")}</option> : null}
-        <option value="full">{t("toggleModeFull")}</option>
-        <option value="read-only">{t("toggleModeReadOnly")}</option>
-        <option value="off">{t("toggleModeOff")}</option>
-      </select>
+        anchor={(
+          <button
+            type="button"
+            className={`ovm-ovToggle${available ? MODE_CLASS[state.mode] : ""}`}
+            aria-haspopup="menu"
+            aria-expanded={showMenu}
+            aria-busy={pending}
+            aria-label={t("toggleAction")}
+            aria-describedby={hintId}
+            aria-disabled={pending || !available}
+            data-mode={available ? state.mode : "unknown"}
+            data-ovm-tip={stateHint}
+            onClick={() => {
+              // A disabled pill still takes focus and reads its reason out;
+              // it simply never opens the menu.
+              if (pending || !available) return;
+              setMenuOpen((open) => !open);
+            }}
+          >
+            <span className="ovm-ovToggleDot" aria-hidden="true" />
+            <span className="ovm-ovToggleLabel">{t("toggleLabel")}</span>
+            <span className="ovm-ovToggleModeLabel">{t(available ? MODE_LABEL_KEYS[state.mode] : "toggleModeUnknown")}</span>
+            <IconChevronDownOutlineRegular size={12} className="ovm-ovToggleChevron" />
+          </button>
+        )}
+      />
       <span id={hintId} className="ovm-vh" role="status" aria-live="polite">{stateHint}</span>
     </div>
   );

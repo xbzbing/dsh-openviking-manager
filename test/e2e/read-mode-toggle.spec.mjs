@@ -9,7 +9,6 @@ import { bindFixtureCwd, managerFixtureOptions } from "../fixtures/manager-env.m
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const action = "Toggle OpenViking memory for this session";
-const modeLabel = "OpenViking memory mode for this session";
 let harness;
 
 test.beforeAll(async () => {
@@ -27,6 +26,9 @@ test.beforeAll(async () => {
       '</>; }',
       'createRoot(document.getElementById("root")).render(<Harness />);',
     ].join("\n") },
+    // The shell provides the platform primitives; this harness has no shell,
+    // so the same shim the shipped standalone bundle uses stands in.
+    alias: { "@deepseek-ai/dsh-client-ui-primitives": join(root, "src/client/primitives.shim.tsx") },
     bundle: true, write: false, jsx: "automatic", platform: "browser", format: "iife",
   });
   harness = result.outputFiles[0].text;
@@ -62,6 +64,16 @@ async function describedReason(toggle) {
     const id = element.getAttribute("aria-describedby");
     return id ? document.getElementById(id)?.textContent ?? "" : "";
   });
+}
+
+const modeItems = { off: "Off", "read-only": "Read-only", full: "Read and write" };
+const pill = (page) => page.getByRole("button", { name: action });
+
+/** One control: the pill opens the platform menu and a row is the only thing
+ * that writes. Picking the current mode must not send a request. */
+async function chooseMode(page, mode) {
+  await pill(page).click();
+  await page.getByRole("menuitem", { name: modeItems[mode], exact: true }).click();
 }
 
 async function standaloneFixture() {
@@ -113,7 +125,7 @@ test("GET read-only mode displays reading on and writing off, not a writable on 
     await expect(toggle).toHaveAttribute("aria-disabled", "false");
     await expect(toggle).toHaveAttribute("data-ovm-tip", /read-only.*reading on.*writing off/i);
     await expect(toggle).toHaveClass(/ovm-ovToggleReadOnly/);
-    await expect(page.getByRole("combobox", { name: modeLabel })).toHaveValue("read-only");
+    await expect(toggle).toHaveAttribute("data-mode", "read-only");
     expect(writes).toEqual([]);
   } finally { await f.close(); }
 });
@@ -129,24 +141,22 @@ test("explicit mode choices send mode only and follow the server's effective pol
   });
   try {
     await page.goto(f.url);
-    const select = page.getByRole("combobox", { name: modeLabel });
-    const toggle = page.getByRole("button", { name: action });
-    await expect(select).toBeEnabled();
+    const toggle = pill(page);
+    await expect(toggle).toHaveAttribute("aria-disabled", "false");
     expect(writes).toEqual([]);
-    await select.selectOption("read-only"); await arrived.promise;
-    await expect(select).toBeDisabled();
-    await expect(select).toHaveValue("full");
+    await chooseMode(page, "read-only"); await arrived.promise;
+    await expect(toggle).toHaveAttribute("aria-disabled", "true");
+    await expect(toggle).toHaveAttribute("data-mode", "full");
     await expect(toggle).toHaveAttribute("aria-busy", "true");
     release.resolve();
-    await expect(select).toHaveValue("read-only"); await expect(select).toBeEnabled();
+    await expect(toggle).toHaveAttribute("data-mode", "read-only"); await expect(toggle).toHaveAttribute("aria-disabled", "false");
     expect(await describedReason(toggle)).toMatch(/reading on.*writing off/i);
-    expect(await describedReason(toggle)).toMatch(/may still incur costs/i);
-    await select.selectOption("full");
-    await expect(select).toHaveValue("read-only"); await expect(select).toBeEnabled();
+    await chooseMode(page, "full");
+    await expect(toggle).toHaveAttribute("data-mode", "read-only"); await expect(toggle).toHaveAttribute("aria-disabled", "false");
     await expect(page.getByRole("status")).toContainText("Automatic session policy kept a stricter mode");
     expect(await describedReason(toggle)).toMatch(/Full restores automatic policy/);
-    await select.selectOption("off");
-    await expect(select).toHaveValue("off"); await expect(toggle).toHaveAttribute("aria-pressed", "false");
+    await chooseMode(page, "off");
+    await expect(toggle).toHaveAttribute("data-mode", "off");
     expect(writes).toEqual([
       { sessionId: "A", mode: "read-only" }, { sessionId: "A", mode: "full" }, { sessionId: "A", mode: "off" },
     ]);
@@ -164,36 +174,35 @@ test("a refused off-to-full choice never confirms a mode update or retries the w
   });
   try {
     await page.goto(f.url);
-    const select = page.getByRole("combobox", { name: modeLabel }), toggle = page.getByRole("button", { name: action });
-    await expect(select).toHaveValue("off");
-    await select.selectOption("full");
-    await expect(toggle).not.toHaveAttribute("aria-pressed");
-    await expect(select).toHaveValue("");
-    await expect(select).toBeDisabled();
+    const toggle = pill(page);
+    await expect(toggle).toHaveAttribute("data-mode", "off");
+    await chooseMode(page, "full");
+    await expect(toggle).toHaveAttribute("data-mode", "unknown");
+    await expect(toggle).toHaveAttribute("aria-disabled", "true");
     await expect(page.getByRole("status")).toContainText("unavailable");
     await expect(page.locator("body")).not.toContainText("private-server-detail");
     expect(writes).toEqual([{ sessionId: "A", mode: "full" }]);
   } finally { await f.close(); }
 });
 
-test("legacy boolean button preserves true to off and false to full requests", async ({ page }) => {
+test("a legacy server that only echoes enabled still answers an explicit mode choice", async ({ page }) => {
   const f = await harnessFixture(), writes = [];
   let mode = "read-only";
   await page.route("**/session-toggle**", async (route) => {
     if (route.request().method() === "PUT") {
       const body = route.request().postDataJSON(); writes.push(body);
-      mode = body.enabled ? "full" : "off";
+      mode = body.mode ?? (body.enabled ? "full" : "off");
     }
-    await route.fulfill({ json: { ok: true, value: value("A", mode) } });
+    // No `mode` field: the client must derive it from `enabled` alone.
+    await route.fulfill({ json: { ok: true, value: { sessionId: "A", enabled: mode !== "off", available: true } } });
   });
   try {
     await page.goto(f.url);
-    const toggle = page.getByRole("button", { name: action });
+    const toggle = pill(page);
     await expect(toggle).toHaveAttribute("aria-disabled", "false");
-    await toggle.click(); await expect(toggle).toHaveAttribute("aria-pressed", "false");
-    await toggle.click(); await expect(toggle).toHaveAttribute("aria-pressed", "true");
-    await expect(page.getByRole("combobox", { name: modeLabel })).toHaveValue("full");
-    expect(writes).toEqual([{ sessionId: "A", enabled: false }, { sessionId: "A", enabled: true }]);
+    await chooseMode(page, "off"); await expect(toggle).toHaveAttribute("data-mode", "off");
+    await chooseMode(page, "full"); await expect(toggle).toHaveAttribute("data-mode", "full");
+    expect(writes).toEqual([{ sessionId: "A", mode: "off" }, { sessionId: "A", mode: "full" }]);
   } finally { await f.close(); }
 });
 
@@ -203,7 +212,7 @@ for (const enabled of [true, false]) {
     await page.route("**/session-toggle**", (route) => route.fulfill({ json: { ok: true, value: { sessionId: "A", enabled, available: true } } }));
     try {
       await page.goto(f.url);
-      await expect(page.getByRole("combobox", { name: modeLabel })).toHaveValue(enabled ? "full" : "off");
+      await expect(pill(page)).toHaveAttribute("data-mode", enabled ? "full" : "off");
     } finally { await f.close(); }
   });
 }
@@ -224,13 +233,14 @@ for (const [name, patch] of [
     });
     try {
       await page.goto(f.url);
-      const toggle = page.getByRole("button", { name: action });
+      const toggle = pill(page);
       await expect(toggle).toHaveAttribute("data-ovm-tip", /Could not read/);
-      await expect(toggle).not.toHaveAttribute("aria-pressed");
-      await expect(page.getByRole("combobox", { name: modeLabel })).toBeDisabled();
+      await expect(toggle).toHaveAttribute("data-mode", "unknown");
+      await expect(toggle).toHaveAttribute("aria-disabled", "true");
       // aria-disabled keeps the button focusable; exercise its own guard,
       // rather than waiting for Playwright's enabled precondition forever.
       await toggle.click({ force: true }); expect(writes).toEqual([]);
+      await expect(page.getByRole("menu")).toHaveCount(0);
     } finally { await f.close(); }
   });
 }
@@ -241,10 +251,10 @@ for (const available of [false, undefined]) {
     await page.route("**/session-toggle**", (route) => route.fulfill({ json: { ok: true, value: { ...value("A", "off"), available } } }));
     try {
       await page.goto(f.url);
-      const toggle = page.getByRole("button", { name: action });
+      const toggle = pill(page);
       await expect(toggle).toHaveAttribute("data-ovm-tip", /unavailable.*cannot confirm/);
-      await expect(toggle).not.toHaveAttribute("aria-pressed");
-      await expect(page.getByRole("combobox", { name: modeLabel })).toBeDisabled();
+      await expect(toggle).toHaveAttribute("data-mode", "unknown");
+      await expect(toggle).toHaveAttribute("aria-disabled", "true");
     } finally { await f.close(); }
   });
 }
@@ -258,9 +268,9 @@ test("409 capability refusal after a choice is not a successful mode write", asy
   });
   try {
     await page.goto(f.url);
-    const select = page.getByRole("combobox", { name: modeLabel }), toggle = page.getByRole("button", { name: action });
-    await expect(select).toBeEnabled(); await select.selectOption("off");
-    await expect(select).toBeDisabled(); await expect(toggle).not.toHaveAttribute("aria-pressed");
+    const toggle = pill(page);
+    await expect(toggle).toHaveAttribute("aria-disabled", "false"); await chooseMode(page, "off");
+    await expect(toggle).toHaveAttribute("aria-disabled", "true"); await expect(toggle).toHaveAttribute("data-mode", "unknown");
     await expect(toggle).toHaveAttribute("data-ovm-tip", /unavailable.*cannot confirm/);
     await expect(page.locator("body")).not.toContainText("internal diagnostic must not appear");
     expect(writes).toEqual([{ sessionId: "A", mode: "off" }]);
@@ -280,15 +290,15 @@ test("failed read retries on focus without writing and failed choices retain con
   });
   try {
     await page.goto(f.url);
-    const select = page.getByRole("combobox", { name: modeLabel }), toggle = page.getByRole("button", { name: action });
+    const toggle = pill(page);
     await expect(toggle).toHaveAttribute("data-ovm-tip", /Could not read/);
-    await expect(select).toBeDisabled();
+    await expect(toggle).toHaveAttribute("aria-disabled", "true");
     await page.evaluate(() => window.dispatchEvent(new Event("focus")));
-    await expect(select).toBeEnabled(); await expect(select).toHaveValue("read-only");
+    await expect(toggle).toHaveAttribute("aria-disabled", "false"); await expect(toggle).toHaveAttribute("data-mode", "read-only");
     expect(writes).toEqual([]);
-    await select.selectOption("off");
+    await chooseMode(page, "off");
     await expect(toggle).toHaveAttribute("data-ovm-tip", /Unable to update/);
-    await expect(select).toHaveValue("read-only");
+    await expect(toggle).toHaveAttribute("data-mode", "read-only");
     await expect(toggle).toHaveClass(/ovm-ovToggleReadOnly/);
   } finally { await f.close(); }
 });
@@ -312,17 +322,17 @@ for (const mutation of [false, true]) {
       });
       try {
         await page.goto(f.url);
-        const select = page.getByRole("combobox", { name: modeLabel });
-        if (mutation) { await expect(select).toBeEnabled(); await select.selectOption("off"); }
+        const toggle = pill(page);
+        if (mutation) { await expect(toggle).toHaveAttribute("aria-disabled", "false"); await chooseMode(page, "off"); }
         await arrived.promise;
         await page.getByRole("button", { name: target === "unmount" ? "Mount toggle" : `Switch ${target}` }).click();
-        if (target === "unmount") await expect(select).toHaveCount(0);
-        else { await expect(select).toBeEnabled(); await expect(select).toHaveValue("read-only"); }
+        if (target === "unmount") await expect(toggle).toHaveCount(0);
+        else { await expect(toggle).toHaveAttribute("aria-disabled", "false"); await expect(toggle).toHaveAttribute("data-mode", "read-only"); }
         release.resolve();
         if (target === "unmount") {
           await page.getByRole("button", { name: "Mount toggle" }).click();
-          await expect(select).toHaveValue("read-only");
-        } else await expect(select).toHaveValue("read-only");
+          await expect(pill(page)).toHaveAttribute("data-mode", "read-only");
+        } else await expect(toggle).toHaveAttribute("data-mode", "read-only");
         expect(writes).toEqual(mutation ? [{ sessionId: "A", mode: "off" }] : []);
       } finally { release.resolve(); await f.close(); }
     });
@@ -339,10 +349,10 @@ test("focus refresh cannot race a pending mode mutation", async ({ page }) => {
   });
   try {
     await page.goto(f.url);
-    const select = page.getByRole("combobox", { name: modeLabel });
-    await expect(select).toBeEnabled(); await select.selectOption("off"); await arrived.promise;
+    const toggle = pill(page);
+    await expect(toggle).toHaveAttribute("aria-disabled", "false"); await chooseMode(page, "off"); await arrived.promise;
     await page.evaluate(() => window.dispatchEvent(new Event("focus")));
     expect(reads).toBe(1);
-    release.resolve(); await expect(select).toHaveValue("off");
+    release.resolve(); await expect(toggle).toHaveAttribute("data-mode", "off");
   } finally { release.resolve(); await f.close(); }
 });

@@ -9,7 +9,6 @@ import { test, expect } from "@playwright/test";
 import { root, modules, dependencyDirectory, runtimeAliases, assertReact19Dependencies } from "../../scripts/react19-runtime.mjs";
 
 const card = page => page.getByRole("region", { name: "Capture and commit" });
-const modeLabel = "OpenViking memory mode for this session";
 let script;
 let loaderBootstrap;
 let productionClient;
@@ -157,7 +156,7 @@ for (const [width, productionLoader] of [[320, false], [1440, false], [1440, tru
       }
       await expect(card(page).getByLabel("Commit token threshold", { exact: true })).toHaveValue("200000");
       await expect(card(page).getByLabel("Idle commit delay (seconds)", { exact: true })).toHaveValue("600");
-      await expect(page.getByRole("combobox", { name: modeLabel })).toHaveValue("full");
+      await expect(page.getByRole("button", { name: "Toggle OpenViking memory for this session" })).toHaveAttribute("data-mode", "full");
       const initial = await fixture.inspect();
       expect(initial.requests.filter(request => request.method !== "GET")).toEqual([]);
       const cachePath = join(fixture.env.OPENVIKING_STATE_DIR, `ws-identity-${createHash("sha256").update(fixture.workspace).digest("hex").slice(0, 12)}.json`);
@@ -178,17 +177,21 @@ for (const [width, productionLoader] of [[320, false], [1440, false], [1440, tru
       const saved = { ...fixture.original, plugin: { ...fixture.original.plugin,
         dsh: { ...fixture.original.plugin.dsh, commitIdleSeconds: 0, autoCommitOnCompact: false } } };
       expect(JSON.parse(await readFile(fixture.configPath, "utf8"))).toEqual(saved);
-      const selector = page.getByRole("combobox", { name: modeLabel });
-      await selector.selectOption("read-only");
-      await expect(selector).toHaveValue("read-only");
-      await expect(selector).toBeEnabled();
-      await expect(page.getByRole("button", { name: "Toggle OpenViking memory for this session" })).toHaveClass(/ovm-ovToggleReadOnly/);
+      const pillToggle = page.getByRole("button", { name: "Toggle OpenViking memory for this session" });
+      const pickMode = async (label) => {
+        await pillToggle.click();
+        await page.getByRole("menuitem", { name: label, exact: true }).click();
+      };
+      await pickMode("Read-only");
+      await expect(pillToggle).toHaveAttribute("data-mode", "read-only");
+      await expect(pillToggle).toBeEnabled();
+      await expect(pillToggle).toHaveClass(/ovm-ovToggleReadOnly/);
       expect((await fixture.inspect()).modes["standalone-session"]).toBe("read-only");
       await page.reload();
       await expect(card(page).getByLabel("Idle commit delay (seconds)", { exact: true })).toHaveValue("0");
-      await expect(selector).toHaveValue("read-only");
-      await selector.selectOption("off"); await expect(selector).toHaveValue("off"); await expect(selector).toBeEnabled();
-      await selector.selectOption("full"); await expect(selector).toHaveValue("full"); await expect(selector).toBeEnabled();
+      await expect(page.getByRole("button", { name: "Toggle OpenViking memory for this session" })).toHaveAttribute("data-mode", "read-only");
+      await pickMode("Off"); await expect(pillToggle).toHaveAttribute("data-mode", "off"); await expect(pillToggle).toBeEnabled();
+      await pickMode("Read and write"); await expect(pillToggle).toHaveAttribute("data-mode", "full"); await expect(pillToggle).toBeEnabled();
       expect(puts.filter(put => put.path.endsWith("session-toggle")).map(put => put.body)).toEqual([
         { sessionId: "standalone-session", mode: "read-only" }, { sessionId: "standalone-session", mode: "off" }, { sessionId: "standalone-session", mode: "full" },
       ]);
