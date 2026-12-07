@@ -1,4 +1,7 @@
-import { resolveMemoryAdmission, type MemoryAdmission, type MemoryMode } from "./session-admission.js";
+import {
+  DEFAULT_RESTRICTED_SESSION_DEFAULTS, resolveMemoryAdmission,
+  type MemoryAdmission, type MemoryMode, type RestrictedSessionDefaults,
+} from "./session-admission.js";
 
 export interface AdmissionSession {
   readonly id?: string;
@@ -32,6 +35,7 @@ export class SessionAdmissionRegistry {
     private readonly enabled: (id: string) => boolean = () => true,
     private readonly selected: (id: string) => MemoryMode | undefined = () => undefined,
     private readonly fallback: () => MemoryAdmission | undefined = () => undefined,
+    private readonly restricted: () => RestrictedSessionDefaults = () => DEFAULT_RESTRICTED_SESSION_DEFAULTS,
   ) {}
 
   private state(id: string): SessionState {
@@ -140,7 +144,7 @@ export class SessionAdmissionRegistry {
       origin: subagent ? "subagent" : state?.origin,
       parentMode: this.parentIsOff(id, subagent) ? "off" : undefined,
       automation: state?.automation,
-    });
+    }, this.restricted());
     const fallback = nextMode === undefined ? this.fallback() : undefined;
     return fallback && policy.mode !== "off" ? fallback : policy;
   }

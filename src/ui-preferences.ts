@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { isMemoryMode, type MemoryMode } from "./session-admission.js";
 
 /** Preferences owned by this manager, not by OpenViking. They live in the
  * plugin's own file under the DSH home rather than in ovcli.conf: that file
@@ -14,11 +15,19 @@ export interface UiPreferences {
    * tool. On by default: the tool has no peer argument, so an explicit call
    * writes to the user-level space. Automatic capture is never affected. */
   disableMcpRemember: boolean;
+  /** Admission for sessions the host created as subagents. Read-only by
+   * default: reads stay, new capture/commit does not. */
+  subagentMode: MemoryMode;
+  /** Admission for a turn whose input came from a confirmed schedule task.
+   * Read-only by default for the same reason. */
+  automationMode: MemoryMode;
 }
 
 export const DEFAULT_UI_PREFERENCES: UiPreferences = {
   showInputToggle: false,
   disableMcpRemember: true,
+  subagentMode: "read-only",
+  automationMode: "read-only",
 };
 
 export function resolveUiPreferencesPath(env: { [key: string]: string | undefined } = process.env): string {
@@ -30,6 +39,8 @@ function normalizePreferences(stored: Record<string, unknown>): UiPreferences {
   return {
     showInputToggle: typeof stored.showInputToggle === "boolean" ? stored.showInputToggle : DEFAULT_UI_PREFERENCES.showInputToggle,
     disableMcpRemember: typeof stored.disableMcpRemember === "boolean" ? stored.disableMcpRemember : DEFAULT_UI_PREFERENCES.disableMcpRemember,
+    subagentMode: isMemoryMode(stored.subagentMode) ? stored.subagentMode : DEFAULT_UI_PREFERENCES.subagentMode,
+    automationMode: isMemoryMode(stored.automationMode) ? stored.automationMode : DEFAULT_UI_PREFERENCES.automationMode,
   };
 }
 
@@ -63,7 +74,7 @@ export function loadUiPreferencesSync(path: string): UiPreferences {
   return normalizePreferences(readObjectSync(path));
 }
 
-const PREFERENCE_KEYS = ["showInputToggle", "disableMcpRemember"] as const;
+const PREFERENCE_KEYS = ["showInputToggle", "disableMcpRemember", "subagentMode", "automationMode"] as const;
 
 /** Validate a PUT body: only known keys with the right type are accepted. A
  * patch may carry either key or both; an empty object is not a no-op. */
@@ -81,6 +92,14 @@ export function parseUiPreferencesPatch(body: unknown): Partial<UiPreferences> {
   if ("disableMcpRemember" in record) {
     if (typeof record.disableMcpRemember !== "boolean") throw new Error("disableMcpRemember must be a boolean");
     patch.disableMcpRemember = record.disableMcpRemember;
+  }
+  if ("subagentMode" in record) {
+    if (!isMemoryMode(record.subagentMode)) throw new Error("subagentMode must be full, read-only, or off");
+    patch.subagentMode = record.subagentMode;
+  }
+  if ("automationMode" in record) {
+    if (!isMemoryMode(record.automationMode)) throw new Error("automationMode must be full, read-only, or off");
+    patch.automationMode = record.automationMode;
   }
   if (Object.keys(patch).length === 0) throw new Error("at least one preference is required");
   return patch;

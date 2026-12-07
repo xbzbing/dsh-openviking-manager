@@ -35,3 +35,18 @@ test("confirmed automation and explicit read-only choices cannot capture or subm
     mode: "read-only", reason: "user", canRead: true, canWrite: false,
   });
 });
+
+test("configured restricted defaults change only classified sessions", () => {
+  const defaults = { subagent: "off", automation: "full" };
+  assert.deepEqual(resolveMemoryAdmission({ origin: "subagent" }, defaults), {
+    mode: "off", reason: "subagent", canRead: false, canWrite: false,
+  });
+  assert.deepEqual(resolveMemoryAdmission({ automation: true }, defaults), {
+    mode: "full", reason: "schedule-task", canRead: true, canWrite: true,
+  });
+  // A closed parent and an explicit per-session choice still win.
+  assert.equal(resolveMemoryAdmission({ origin: "subagent", parentMode: "off" }, defaults).reason, "parent-task");
+  assert.equal(resolveMemoryAdmission({ origin: "subagent", requestedMode: "read-only" }, { subagent: "full", automation: "read-only" }).mode, "read-only");
+  // The defaults never change what an ordinary main session gets.
+  assert.equal(resolveMemoryAdmission({}, defaults).mode, "full");
+});

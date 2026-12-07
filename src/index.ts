@@ -145,10 +145,15 @@ function rememberAgentsOf(host: HostContext): RememberToolAgent[] {
 export function apply(ctx: Context): void {
   const host = ctx as unknown as HostContext;
   const preferencesPath = resolveUiPreferencesPath();
+  // Read once before the admission registry exists: a malformed or missing
+  // file falls back to the defaults, which keep restricted sessions read-only.
+  const initialPreferences = loadUiPreferencesSync(preferencesPath);
+  const restricted = { subagent: initialPreferences.subagentMode, automation: initialPreferences.automationMode };
   const configuredModes = new Map<string, MemoryMode>();
   let preferenceError = false;
   const failedPreferencePolicy: MemoryAdmission = { mode: "read-only", reason: "preferences-unavailable", canRead: true, canWrite: false };
-  const admission = new SessionAdmissionRegistry(isSessionOpenVikingEnabled, id => configuredModes.get(id), () => preferenceError ? failedPreferencePolicy : undefined);
+  const admission = new SessionAdmissionRegistry(isSessionOpenVikingEnabled, id => configuredModes.get(id),
+    () => preferenceError ? failedPreferencePolicy : undefined, () => restricted);
   try {
     for (const [id, mode] of Object.entries(loadSessionModesSync(preferencesPath))) configuredModes.set(id, mode);
   } catch { preferenceError = true; }
@@ -264,7 +269,7 @@ export function apply(ctx: Context): void {
   // The tool guard is synchronous, so the MCP remember policy is loaded once
   // here and kept current by the preferences route after a save. A malformed or
   // missing file keeps the default: explicit writes stay blocked.
-  const rememberPolicy = { blocked: loadUiPreferencesSync(preferencesPath).disableMcpRemember };
+  const rememberPolicy = { blocked: initialPreferences.disableMcpRemember };
   const rememberRestriction = new RememberToolRestriction({
     isBlocked: () => rememberPolicy.blocked,
     listAgents: () => rememberAgentsOf(host),
@@ -327,6 +332,8 @@ export function apply(ctx: Context): void {
       },
       onPreferencesSaved: (preferences) => {
         rememberPolicy.blocked = preferences.disableMcpRemember;
+        restricted.subagent = preferences.subagentMode;
+        restricted.automation = preferences.automationMode;
         // Apply/lift on the current sessions before the response returns, so a
         // save is visible in the next step's tool list.
         rememberRestriction.sync();

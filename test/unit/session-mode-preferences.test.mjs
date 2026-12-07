@@ -77,7 +77,7 @@ test("valid IDs are opaque; unknown or invalid stored entries are ignored but pr
   await saveSessionMode(path, "opaque/非UUID:id?x#y", "read-only");
   const saved = JSON.parse(await readFile(path, "utf8"));
   assert.deepEqual(saved, { ...stored, sessionModes: { ...stored.sessionModes, "opaque/非UUID:id?x#y": "read-only" } });
-  assert.deepEqual(loadUiPreferencesSync(path), { showInputToggle: true, disableMcpRemember: false });
+  assert.deepEqual(loadUiPreferencesSync(path), { showInputToggle: true, disableMcpRemember: false, subagentMode: "read-only", automationMode: "read-only" });
 });
 
 test("prototype-shaped JSON keys remain own data without prototype pollution", async (t) => {
@@ -240,7 +240,7 @@ test("mode saves wait for the existing config mutation boundary and preserve UI 
     await Promise.all([uiWrite, modeWrite]);
   }
   assert.deepEqual(loadSessionModesSync(path), { main: "read-only" });
-  assert.deepEqual(loadUiPreferencesSync(path), { showInputToggle: true, disableMcpRemember: false });
+  assert.deepEqual(loadUiPreferencesSync(path), { showInputToggle: true, disableMcpRemember: false, subagentMode: "read-only", automationMode: "read-only" });
 });
 
 test("rejected saves do not poison the mutation queue", async (t) => {

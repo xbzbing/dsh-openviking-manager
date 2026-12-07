@@ -586,6 +586,32 @@ test("hides the composer pill by default and shows it once the setting turns it 
 });
 
 
+test("restricted session defaults are editable, saved, and kept across a reload", async ({ page }) => {
+  const fixture = await startManagerFixture();
+  try {
+    await page.goto(fixture.url);
+    const card = page.getByRole("region", { name: "Restricted sessions" });
+    const subagent = card.getByRole("combobox", { name: "Subagent sessions" });
+    const automation = card.getByRole("combobox", { name: "Automation tasks" });
+    // Both default to read-only; loading the page writes nothing.
+    await expect(subagent).toHaveAttribute("data-value", "read-only");
+    await expect(automation).toHaveAttribute("data-value", "read-only");
+
+    await subagent.click();
+    await page.getByRole("menuitem", { name: "Off", exact: true }).click();
+    await expect(card.getByRole("status")).toHaveText("Restricted session setting saved.");
+    await expect(subagent).toHaveAttribute("data-value", "off");
+    expect(JSON.parse(await readFile(fixture.preferencesPath, "utf8"))).toEqual({ subagentMode: "off", automationMode: "read-only" });
+
+    await page.reload();
+    const reloaded = page.getByRole("region", { name: "Restricted sessions" });
+    await expect(reloaded.getByRole("combobox", { name: "Subagent sessions" })).toHaveAttribute("data-value", "off");
+    await expect(reloaded.getByRole("combobox", { name: "Automation tasks" })).toHaveAttribute("data-value", "read-only");
+  } finally {
+    await fixture.close();
+  }
+});
+
 test("blocks MCP remember by default and can allow it from the configuration page", async ({ page }) => {
   const fixture = await startManagerFixture();
   try {

@@ -135,3 +135,12 @@ test("read-only inspection allocates no session state and released malformed cyc
   policy.forget("b");
   assert.equal(policy.retainedSessionCount, 0);
 });
+
+test("the registry applies the configured restricted defaults to new sessions", () => {
+  const policy = new SessionAdmissionRegistry(undefined, undefined, undefined, () => ({ subagent: "off", automation: "full" }));
+  policy.observeSession({ id: "child", header: { origin: "subagent", parentSession: "parent" } });
+  assert.equal(policy.forEvent("child", "agent/created", true).mode, "off");
+  policy.observeSplice("project", "next-turn", [schedule("s")]);
+  assert.equal(policy.beginStep("project", [schedule("s")]).mode, "full");
+  assert.equal(policy.live("parent").mode, "full");
+});

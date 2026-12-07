@@ -7,6 +7,7 @@ import { WorkspaceCard, type WorkspacesView } from "./workspace-card.js";
 import { PeerIdCard, type PeerIdView } from "./peer-id-card.js";
 import { IsolationCard, type RecallScopeView } from "./isolation-card.js";
 import { CommitTuningCard } from "./commit-tuning-card.js";
+import { MenuSelect } from "./menu-select.js";
 import { setShowInputToggle } from "./ui-preferences.js";
 
 export interface ConfigView { url: string; account: string; user: string; apiKeySet: boolean; apiKeyMasked: string; }
@@ -14,6 +15,21 @@ interface ConfigResult { kind: "missing" | "invalid-json" | "invalid-shape" | "r
 interface DiscoveryResult { ovcli: ConfigResult; suggestedEndpoint: string; localServer: { found: boolean; authMode?: string; rootKeyAvailable: boolean; configError?: string }; }
 interface ApiEnvelope { ok: boolean; value?: unknown; error?: string; code?: string; saved?: boolean; }
 type SavedSetting = "scope" | "tuning" | "peer" | "source";
+
+/** The three admission modes a session can have. Subagents and automation
+ * tasks are sessions the host classified, so their default is a preference
+ * here rather than an explicit per-session choice. */
+type RestrictedMode = "full" | "read-only" | "off";
+
+function restrictedModeOf(value: unknown): RestrictedMode | undefined {
+  return value === "full" || value === "read-only" || value === "off" ? value : undefined;
+}
+
+const RESTRICTED_MODE_OPTIONS = (t: Translation) => [
+  { value: "read-only", label: t("restrictedReadOnly") },
+  { value: "off", label: t("restrictedOff") },
+  { value: "full", label: t("restrictedFull") },
+] as const;
 
 /** A persisted file can outlive the host instance that supplied its read view. */
 function savedConfigurationView<T>(envelope: ApiEnvelope): T | undefined {
@@ -174,6 +190,11 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
   const [rememberBlocked, setRememberBlocked] = useState<boolean>();
   const [rememberBusy, setRememberBusy] = useState(false);
   const [rememberStatus, setRememberStatus] = useState("");
+  /** Defaults for sessions the host classified (subagents, schedule tasks).
+   * undefined hides the card on hosts that do not serve the preference yet. */
+  const [restricted, setRestricted] = useState<{ subagentMode: RestrictedMode; automationMode: RestrictedMode }>();
+  const [restrictedBusy, setRestrictedBusy] = useState(false);
+  const [restrictedStatus, setRestrictedStatus] = useState("");
   // The first-load pass pins product defaults and may reload the official
   // plugin. It runs on its own state: a slow or stuck reload must not leave the
   // connection form disabled, which is what a single shared `busy` did.
@@ -247,12 +268,18 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
       const value = (await responseJson(await fetchFn(`${apiPrefix}/ui-preferences`))).value as {
         showInputToggle?: boolean;
         disableMcpRemember?: boolean;
+        subagentMode?: unknown;
+        automationMode?: unknown;
       };
       setInputPill(typeof value.showInputToggle === "boolean" ? value.showInputToggle : undefined);
       setRememberBlocked(typeof value.disableMcpRemember === "boolean" ? value.disableMcpRemember : undefined);
+      const subagentMode = restrictedModeOf(value.subagentMode);
+      const automationMode = restrictedModeOf(value.automationMode);
+      setRestricted(subagentMode && automationMode ? { subagentMode, automationMode } : undefined);
     } catch {
       setInputPill(undefined);
       setRememberBlocked(undefined);
+      setRestricted(undefined);
     }
   };
   const saveInputPill = async (show: boolean) => {
@@ -291,6 +318,26 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
       setRememberBlocked(previous);
       setRememberStatus(t("rememberSaveFailed"));
     } finally { setRememberBusy(false); }
+  };
+  const saveRestricted = async (next: { subagentMode: RestrictedMode; automationMode: RestrictedMode }) => {
+    const previous = restricted;
+    setRestricted(next);
+    setRestrictedBusy(true);
+    try {
+      const value = (await responseJson(await fetchFn(`${apiPrefix}/ui-preferences`, {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(next),
+      }))).value as { subagentMode?: unknown; automationMode?: unknown };
+      const subagentMode = restrictedModeOf(value.subagentMode);
+      const automationMode = restrictedModeOf(value.automationMode);
+      if (!subagentMode || !automationMode) throw new Error("invalid preferences response");
+      setRestricted({ subagentMode, automationMode });
+      setRestrictedStatus(t("restrictedSaved"));
+    } catch {
+      setRestricted(previous);
+      setRestrictedStatus(t("restrictedSaveFailed"));
+    } finally { setRestrictedBusy(false); }
   };
 
   useEffect(() => {
@@ -866,6 +913,37 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
         />
         <p className="ovm-hint ovm-isolationHint">{t("rememberHint")}</p>
         {rememberStatus !== "" ? <p className="ovm-status" role="status">{rememberStatus}</p> : null}
+      </section>
+    )}
+    {restricted === undefined ? null : (
+      <section className="ovm-card" aria-label={t("restrictedTitle")}>
+        <h2>{t("restrictedTitle")}</h2>
+        <div className="ovm-restricted">
+          <MenuSelect
+            id="ovm-restricted-subagent"
+            label={t("restrictedSubagentLabel")}
+            value={restricted.subagentMode}
+            disabled={restrictedBusy}
+            options={RESTRICTED_MODE_OPTIONS(t)}
+            onChange={(next) => {
+              const mode = restrictedModeOf(next);
+              if (mode) void saveRestricted({ ...restricted, subagentMode: mode });
+            }}
+          />
+          <MenuSelect
+            id="ovm-restricted-automation"
+            label={t("restrictedAutomationLabel")}
+            value={restricted.automationMode}
+            disabled={restrictedBusy}
+            options={RESTRICTED_MODE_OPTIONS(t)}
+            onChange={(next) => {
+              const mode = restrictedModeOf(next);
+              if (mode) void saveRestricted({ ...restricted, automationMode: mode });
+            }}
+          />
+        </div>
+        <p className="ovm-hint ovm-isolationHint">{t("restrictedHint")}</p>
+        {restrictedStatus !== "" ? <p className="ovm-status" role="status">{restrictedStatus}</p> : null}
       </section>
     )}
     {recallScope === undefined ? null : (
