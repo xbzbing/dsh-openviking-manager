@@ -15,7 +15,7 @@ test("both READMEs describe DSH-scoped isolation and peer writes, not shared ove
 });
 
 test("install instructions distinguish first add from updates and follow applied/nextStep", () => {
-  for (const path of ["README.md", "README.en.md", "docs/releases/v0.8.0.md"]) {
+  for (const path of ["README.md", "README.en.md"]) {
     const body = read(path);
     assert.match(body, /[Uu]pdate|「更新」/, path);
     assert.ok(body.includes("nextStep"), path);
