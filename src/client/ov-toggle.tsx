@@ -13,7 +13,7 @@ interface ToggleEnvelope {
 }
 
 type MemoryMode = "full" | "read-only" | "off";
-type ToggleResult = { kind: "available"; enabled: boolean; mode: MemoryMode } | { kind: "unavailable" } | { kind: "failed" };
+type ToggleResult = { kind: "available"; enabled: boolean; mode: MemoryMode } | { kind: "unavailable" } | { kind: "unconfirmed" } | { kind: "failed" };
 
 /** Least privilege first: the same ordering the platform's permission menu
  * uses, so "off" is the first row rather than a separate switch. */
@@ -56,6 +56,10 @@ async function requestToggle(
   // The server's explicit capability refusal is the only "unavailable" claim;
   // transport failures stay retryable instead of permanently disabling the pill.
   if (json?.code === "session-gate-unavailable") return { kind: "unavailable" };
+  // The mode reached the file but the runtime table could not be re-read. The
+  // write happened; only the effective policy is unconfirmed, so it is neither
+  // a plain failure nor a confirmed mode.
+  if (json?.code === "session-mode-unconfirmed") return { kind: "unconfirmed" };
   if (!response.ok || !json || json.ok !== true) return { kind: "failed" };
   // Unknown or missing availability: a 2xx that cannot prove the gate works.
   if (json.value?.available !== true) return { kind: "unavailable" };
@@ -75,6 +79,8 @@ export function OpenVikingToggle({ sessionId, t, apiPrefix = DEFAULT_TOGGLE_API_
   const [state, setState] = useState({ ...scope, enabled: true, mode: "full" as MemoryMode, available: false, restricted: false });
   const [busy, setBusy] = useState(true);
   const [failed, setFailed] = useState(false);
+  /** A saved mode whose runtime admission could not be confirmed yet. */
+  const [unconfirmed, setUnconfirmed] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const generation = useRef(0);
   const loadAbort = useRef<AbortController | undefined>(undefined);
@@ -85,6 +91,7 @@ export function OpenVikingToggle({ sessionId, t, apiPrefix = DEFAULT_TOGGLE_API_
 
   useEffect(() => {
     mutationGeneration.current = undefined;
+    setUnconfirmed(false);
     setState({ ...scope, enabled: true, mode: "full", available: false, restricted: false });
     const load = () => {
       // A focus change must not race a write already in flight.
@@ -96,6 +103,7 @@ export function OpenVikingToggle({ sessionId, t, apiPrefix = DEFAULT_TOGGLE_API_
       setState((previous) => ({ ...previous, available: false }));
       setBusy(true);
       setFailed(false);
+      setUnconfirmed(false);
       void (async () => {
         try {
           const value = await requestToggle(fetchFn, `${apiPrefix}/session-toggle?sessionId=${encodeURIComponent(sessionId)}`, sessionId, {
@@ -139,6 +147,7 @@ export function OpenVikingToggle({ sessionId, t, apiPrefix = DEFAULT_TOGGLE_API_
     loadAbort.current = controller;
     setBusy(true);
     setFailed(false);
+    setUnconfirmed(false);
     try {
       const value = await requestToggle(fetchFn, `${apiPrefix}/session-toggle`, sessionId, {
         method: "PUT",
@@ -149,6 +158,13 @@ export function OpenVikingToggle({ sessionId, t, apiPrefix = DEFAULT_TOGGLE_API_
       if (generation.current !== current) return;
       if (value.kind === "unavailable") {
         setState((previous) => ({ ...previous, available: false }));
+        return;
+      }
+      if (value.kind === "unconfirmed") {
+        // The file already holds the new mode; the pill keeps the last
+        // confirmed runtime state and says the change is not effective yet.
+        setUnconfirmed(true);
+        setFailed(false);
         return;
       }
       if (value.kind === "failed") throw new Error("toggle rejected");
@@ -174,7 +190,11 @@ export function OpenVikingToggle({ sessionId, t, apiPrefix = DEFAULT_TOGGLE_API_
       : !available ? t("toggleUnavailable")
         : state.mode === "read-only" ? t("toggleStateReadOnly")
           : t(state.mode === "full" ? "toggleModeFullHint" : "toggleModeOffHint");
-  const stateHint = !pending && !failed && available && state.restricted ? `${modeHint} ${t("togglePolicyRestricted")}` : modeHint;
+  const reasons = [
+    unconfirmed ? t("toggleUnconfirmed") : "",
+    state.restricted ? t("togglePolicyRestricted") : "",
+  ].filter(Boolean);
+  const stateHint = !pending && !failed && available && reasons.length > 0 ? `${modeHint} ${reasons.join(" ")}` : modeHint;
   // aria-disabled keeps the pill focusable so keyboard and screen-reader users
   // reach the reason; changeMode() itself refuses the write. The reason travels via
   // aria-describedby on a visually hidden node, not `title`, which would stack a

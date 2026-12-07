@@ -169,6 +169,7 @@ export const en: Record<TranslationKey, string> = {
   toggleModeOffHint: "OpenViking memory is off for this session: reading off, new writing off; in-flight requests are not cancelled.",
   toggleAction: "Toggle OpenViking memory for this session",
   toggleFailed: "Unable to update the OpenViking toggle.",
+  toggleUnconfirmed: "The mode is saved, but the runtime state could not be confirmed; admission stays read-only until the preferences file can be read again, and the change applies after a restart.",
   toggleReadFailed: "Could not read the OpenViking toggle for this session right now; try again.",
   toggleLoading: "Checking the OpenViking memory toggle for this session…",
   toggleUnavailable: "The OpenViking memory toggle is unavailable for this session; it cannot confirm that memory is off. Return to this page to recheck after availability is restored.",

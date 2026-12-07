@@ -277,6 +277,30 @@ test("409 capability refusal after a choice is not a successful mode write", asy
   } finally { await f.close(); }
 });
 
+test("a saved mode with an unconfirmed runtime keeps the confirmed mode and says so", async ({ page }) => {
+  const f = await harnessFixture(), writes = [];
+  await page.route("**/session-toggle**", (route) => {
+    if (route.request().method() !== "PUT") return route.fulfill({ json: { ok: true, value: value("A", "read-only") } });
+    writes.push(route.request().postDataJSON());
+    return route.fulfill({ status: 409, json: { ok: false, code: "session-mode-unconfirmed", error: "internal diagnostic must not appear",
+      value: { sessionId: "A", mode: "read-only", enabled: true, available: true, canRead: true, canWrite: false } } });
+  });
+  try {
+    await page.goto(f.url);
+    const toggle = pill(page);
+    await expect(toggle).toHaveAttribute("data-mode", "read-only");
+    await expect(toggle).toHaveAttribute("aria-disabled", "false");
+    await chooseMode(page, "off");
+    // The write is durable but the runtime is not confirmed: the pill keeps the
+    // last confirmed mode and the reason says the change is not effective yet.
+    await expect(toggle).toHaveAttribute("data-mode", "read-only");
+    await expect(toggle).toHaveAttribute("data-ovm-tip", /saved.*could not be confirmed/);
+    await expect(toggle).toHaveAttribute("aria-disabled", "false");
+    await expect(page.locator("body")).not.toContainText("internal diagnostic must not appear");
+    expect(writes).toEqual([{ sessionId: "A", mode: "off" }]);
+  } finally { await f.close(); }
+});
+
 test("failed read retries on focus without writing and failed choices retain confirmed mode", async ({ page }) => {
   const f = await harnessFixture(), writes = [];
   let reads = 0;

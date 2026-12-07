@@ -167,6 +167,7 @@ export const zh = {
   toggleModeOffHint: "本会话 OpenViking 记忆已关闭：读取关闭，新增写入关闭；已在途的请求不撤回。",
   toggleAction: "切换本会话的 OpenViking 记忆开关",
   toggleFailed: "无法更新 OpenViking 开关。",
+  toggleUnconfirmed: "模式已保存，但运行态未能确认；在偏好文件恢复可读前仍按只读准入，重启后生效。",
   toggleReadFailed: "暂时读不到本会话的 OpenViking 开关状态，请稍后重试。",
   toggleLoading: "正在确认本会话的 OpenViking 记忆开关状态…",
   toggleUnavailable: "本会话的 OpenViking 记忆开关不可用，无法确认记忆已关闭。恢复可用后，返回此页面会重新检查。",

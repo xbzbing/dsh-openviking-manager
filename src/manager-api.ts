@@ -42,6 +42,7 @@ import { RevisionConflictError } from "./commit-tuning-persistence.js";
 import { ManagerReloadState, type ReloadPlan } from "./manager-reload-state.js";
 import { readOfficialSettings, type OfficialSettingsOptions } from "./official-settings.js";
 import type { MemoryAdmission, MemoryMode } from "./session-admission.js";
+import { SessionModeRuntimeUnconfirmedError } from "./session-admission-state.js";
 import {
   loadUiPreferences,
   parseUiPreferencesPatch,
@@ -542,7 +543,21 @@ export function makeManagerRoutes(options: ManagerApiOptions = {}): WebRoute[] {
             writeJson(res, 409, { ok: false, code: "session-gate-unavailable", error: "Read-only admission is unavailable", value: sessionValue(sessionId) });
             return;
           }
-          if (options.sessionAdmission) await options.sessionAdmission.setMode(sessionId, nextMode);
+          if (options.sessionAdmission) {
+            try {
+              await options.sessionAdmission.setMode(sessionId, nextMode);
+            } catch (error) {
+              // The mode is already on disk; only the runtime table could not be
+              // re-read. Reporting a plain save failure would hide the write and
+              // contradict the file, so answer with the state the runtime keeps
+              // (fail-closed read-only) plus a code the composer can explain.
+              if (error instanceof SessionModeRuntimeUnconfirmedError) {
+                writeJson(res, 409, { ok: false, code: "session-mode-unconfirmed", error: error.message, value: sessionValue(sessionId) });
+                return;
+              }
+              throw error;
+            }
+          }
           setOpenVikingEnabled(sessionId, nextMode !== "off");
           writeJson(res, 200, { ok: true, value: sessionValue(sessionId) });
         } catch (error) {

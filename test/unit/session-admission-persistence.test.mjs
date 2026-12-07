@@ -58,8 +58,10 @@ test("an unconfirmed post-save reload rejects the update without flipping the ru
   const res = { setHeader() {}, writeHead(code) { status = code; }, end(value) { text += value; } };
   await route.handler(req, res);
   const body = JSON.parse(text);
-  assert.equal(status, 400);
+  // 409 with its own code: the write is durable, only the runtime is unknown.
+  assert.equal(status, 409);
   assert.equal(body.ok, false);
+  assert.equal(body.code, "session-mode-unconfirmed");
   assert.match(body.error, /saved, but the runtime admission state could not be confirmed/i);
   assert.equal(isSessionOpenVikingEnabled(sessionId), true, "a failed confirmation must not be acknowledged as a new runtime mode");
 });
