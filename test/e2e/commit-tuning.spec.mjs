@@ -29,6 +29,9 @@ async function startFixture(componentOnly = false) {
     peerSource: ["{git_remote}", "{git_root}", "{cwd}"],
   } }), { mode: 0o600 });
   const script = componentOnly ? (await build({ absWorkingDir: root, bundle: true, write: false, platform: "browser", format: "iife", jsx: "automatic",
+    // The card renders platform primitives; without a shell the harness uses
+    // the same shim the shipped standalone bundle uses.
+    alias: { "@deepseek-ai/dsh-client-ui-primitives": join(root, "src/client/primitives.shim.tsx") },
     stdin: { resolveDir: root, loader: "tsx", contents: [
       'import { useState } from "react";',
       'import { createRoot } from "react-dom/client";',
@@ -97,7 +100,7 @@ test("commit card loads effective defaults without writing and recommendations o
     await card(page).getByRole("button", { name: "Use suggested values" }).click();
     await expect(card(page).getByLabel("Commit token threshold", { exact: true })).toHaveValue("250000");
     await expect(card(page).getByLabel("Idle commit delay (seconds)", { exact: true })).toHaveValue("0");
-    await expect(card(page).getByLabel("Commit on compaction", { exact: true })).toHaveValue("false");
+    await expect(card(page).getByLabel("Commit on compaction", { exact: true })).toHaveAttribute("data-value", "false");
     await expect(card(page).getByText("commitTokenThreshold: inherit → 250000", { exact: true })).toBeVisible();
     await expect(card(page).getByText(/old instance may commit open sessions one last time/)).toBeVisible();
     await expect(save(page)).toBeDisabled();
@@ -184,10 +187,10 @@ test("restoring inheritance sends three nulls and distinguishes confirmed reload
     await route.fulfill({ json: { ok: true, value: initial } });
   });
   try {
-    await expect(card(page).getByLabel("Commit on compaction", { exact: true })).toHaveValue("false");
+    await expect(card(page).getByLabel("Commit on compaction", { exact: true })).toHaveAttribute("data-value", "false");
     await card(page).getByRole("button", { name: "Restore DSH inheritance" }).click();
     await expect(card(page).getByText(/this may not restore official defaults/)).toBeVisible();
-    await expect(card(page).getByLabel("Commit on compaction", { exact: true })).toHaveValue("");
+    await expect(card(page).getByLabel("Commit on compaction", { exact: true })).toHaveAttribute("data-value", "");
     await confirm(page).check();
     await save(page).click();
     await expect(card(page).getByRole("status")).toContainText("the official plugin confirmed a reload");

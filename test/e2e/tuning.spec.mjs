@@ -84,7 +84,7 @@ test("recall tuning writes the official keys and reloads the plugin", async ({ p
     await expect(page.getByLabel("Recall score threshold")).toHaveValue("0.5");
     await expect(page.getByLabel("Recall score threshold")).toHaveAttribute("placeholder", "default: 0.5");
     await expect(page.getByLabel("Maximum injected items")).toHaveAttribute("placeholder", "default: 10");
-    await expect(page.getByLabel("Query expansion")).toHaveValue("off");
+    await expect(page.getByLabel("Query expansion")).toHaveAttribute("data-value", "off");
     await expect(page.getByLabel("Excluded URIs")).toHaveValue("");
     // The request timeout is a pinned knob that loads its product default.
     await expect(page.getByLabel("Request timeout (ms)")).toHaveValue("15000");
@@ -94,7 +94,8 @@ test("recall tuning writes the official keys and reloads the plugin", async ({ p
 
     await page.getByLabel("Recall score threshold").fill("0.62");
     await page.getByLabel("Maximum injected items").fill("6");
-    await page.getByLabel("Query expansion").selectOption("off");
+    await page.getByLabel("Query expansion").click();
+    await page.getByRole("menuitem", { name: "Off", exact: true }).click();
     await page.getByLabel("Excluded URIs").fill("viking://user/xubingzhen/skills\nviking://resources\n");
     await page.getByLabel("Request timeout (ms)").fill("12000");
     await page.getByLabel("Recall search timeout (ms)").fill("2000");
@@ -137,7 +138,7 @@ test("a fresh config is initialised to the plugin defaults on one reload", async
     await page.goto(fixture.url);
     await expandTuning(page);
     await expect(page.getByLabel("Recall score threshold")).toHaveValue("0.5");
-    await expect(page.getByLabel("Query expansion")).toHaveValue("off");
+    await expect(page.getByLabel("Query expansion")).toHaveAttribute("data-value", "off");
     await expect(page.getByLabel("Request timeout (ms)")).toHaveValue("15000");
     await expect.poll(() => restarts).toBe(1);
     await expect(page.getByRole("status")).toContainText("The official memory plugin reloaded. The new setting is active.");
@@ -156,7 +157,7 @@ test("a fresh config is initialised to the plugin defaults on one reload", async
     // and no further reload to ask for.
     await page.reload();
     await expect(page.getByLabel("Recall score threshold")).toHaveValue("0.5");
-    await expect(page.getByLabel("Query expansion")).toHaveValue("off");
+    await expect(page.getByLabel("Query expansion")).toHaveAttribute("data-value", "off");
     await expect(page.getByLabel("Request timeout (ms)")).toHaveValue("15000");
     await expect.poll(() => restarts).toBe(1);
     await expect(page.getByRole("alert")).toHaveCount(0);
@@ -214,14 +215,15 @@ test("clearing a field restores that knob's default: the product one, or the off
     // A configured key loads into its field instead of the placeholder.
     await expect(page.getByLabel("Recall score threshold")).toHaveValue("0.62");
     await expect(page.getByLabel("Maximum injected items")).toHaveValue("6");
-    await expect(page.getByLabel("Query expansion")).toHaveValue("off");
+    await expect(page.getByLabel("Query expansion")).toHaveAttribute("data-value", "off");
     await expect(page.getByLabel("Excluded URIs")).toHaveValue("viking://user/xubingzhen/skills");
     await expect(page.getByLabel("Request timeout (ms)")).toHaveValue("12000");
     await expect(page.getByLabel("Recall search timeout (ms)")).toHaveValue("2000");
 
     await page.getByLabel("Recall score threshold").fill("");
     await page.getByLabel("Maximum injected items").fill("");
-    await page.getByLabel("Query expansion").selectOption("auto");
+    await page.getByLabel("Query expansion").click();
+    await page.getByRole("menuitem", { name: "Automatic", exact: true }).click();
     await page.getByLabel("Excluded URIs").fill("");
     await page.getByLabel("Request timeout (ms)").fill("");
     await page.getByLabel("Recall search timeout (ms)").fill("");
@@ -266,7 +268,7 @@ test("an env-configured knob is read-only and warns about the override", async (
     // Only the overridden field locks; the rest of the form stays editable,
     // and the pinned expansion is initialised as usual.
     await expect(page.getByLabel("Maximum injected items")).toBeEnabled();
-    await expect(page.getByLabel("Query expansion")).toHaveValue("off");
+    await expect(page.getByLabel("Query expansion")).toHaveAttribute("data-value", "off");
   } finally {
     await fixture.close();
   }

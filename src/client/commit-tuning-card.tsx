@@ -1,6 +1,7 @@
 import { useId } from "react";
 import type { Translation } from "./i18n.js";
 import { COMMIT_KEYS, COMMIT_ENV, invalidDraftKeys } from "./commit-tuning-model.js";
+import { MenuSelect } from "./menu-select.js";
 import { useCommitTuning } from "./use-commit-tuning.js";
 
 export function CommitTuningCard({ apiPrefix, fetchFn, t, disabled = false, cwd }: {
@@ -31,9 +32,9 @@ export function CommitTuningCard({ apiPrefix, fetchFn, t, disabled = false, cwd 
             const describedBy = `${instance}-${key}-hint ${instance}-${key}-effective${fieldInvalid ? ` ${instance}-${key}-error` : ""}`;
             return <div className="ovm-tuningField" key={key}>
               <label htmlFor={`${instance}-${key}-input`}>{t(labels[key])}</label>
-              {key === "autoCommitOnCompact" ? <select id={`${instance}-${key}-input`} value={draft[key]} disabled={blocked} aria-invalid={fieldInvalid} aria-describedby={describedBy} onChange={(event) => state.change(key, event.target.value)}>
-                <option value="">{t("commitTuningInherit")}</option><option value="true">{t("commitTuningEnabled")}</option><option value="false">{t("commitTuningDisabled")}</option>
-              </select> : <input id={`${instance}-${key}-input`} type="number" step={1} min={key === "commitTokenThreshold" ? 1000 : 0} max={key === "commitTokenThreshold" ? 1000000 : 604800}
+              {key === "autoCommitOnCompact" ? <MenuSelect id={`${instance}-${key}-input`} label={t(labels[key])} value={draft[key]} disabled={blocked} invalid={fieldInvalid} describedBy={describedBy}
+                options={[{ value: "", label: t("commitTuningInherit") }, { value: "true", label: t("commitTuningEnabled") }, { value: "false", label: t("commitTuningDisabled") }]}
+                onChange={(next) => state.change(key, next)} /> : <input id={`${instance}-${key}-input`} type="number" step={1} min={key === "commitTokenThreshold" ? 1000 : 0} max={key === "commitTokenThreshold" ? 1000000 : 604800}
                 value={draft[key]} placeholder={t("commitTuningInherit")} disabled={blocked} aria-invalid={fieldInvalid} aria-describedby={describedBy} onChange={(event) => state.change(key, event.target.value)} />}
               <p className="ovm-hint" id={`${instance}-${key}-hint`}>{t(hints[key])}</p>
               <p className="ovm-hint" id={`${instance}-${key}-effective`}>{t("commitTuningEffective", { value: String(knob.value), source: t(sources[knob.source]) })}</p>

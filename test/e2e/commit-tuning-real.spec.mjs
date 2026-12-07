@@ -50,7 +50,7 @@ test("editing idle alone preserves official-coercible DSH strings and shows ever
   try {
     await page.goto(fixture.url);
     await expect(card(page).getByLabel("Commit token threshold", { exact: true })).toHaveValue("250000");
-    await expect(card(page).getByLabel("Commit on compaction", { exact: true })).toHaveValue("true");
+    await expect(card(page).getByLabel("Commit on compaction", { exact: true })).toHaveAttribute("data-value", "true");
     await expect(card(page).getByText("Effective: 250000 · Source: plugin.dsh", { exact: true })).toBeVisible();
     await card(page).getByLabel("Idle commit delay (seconds)", { exact: true }).fill("0");
     await expect(card(page).getByText("commitIdleSeconds: 600 → 0", { exact: true })).toBeVisible();
@@ -65,7 +65,7 @@ test("editing idle alone preserves official-coercible DSH strings and shows ever
     expect(saved).toEqual({ ...fixture.original, plugin: { ...fixture.original.plugin, dsh: { ...fixture.original.plugin.dsh, commitIdleSeconds: 0 } } });
     expect(fixture.restarts()).toBe(1);
     await expect(card(page).getByText("Effective: 250000 · Source: plugin.dsh", { exact: true })).toBeVisible();
-    await expect(card(page).getByLabel("Commit on compaction", { exact: true })).toHaveValue("true");
+    await expect(card(page).getByLabel("Commit on compaction", { exact: true })).toHaveAttribute("data-value", "true");
   } finally { await fixture.close(); }
 });
 

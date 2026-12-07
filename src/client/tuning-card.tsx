@@ -1,4 +1,6 @@
+import { useId } from "react";
 import type { Translation } from "./i18n.js";
+import { MenuSelect } from "./menu-select.js";
 import { SOURCE_KEYS, isConfigSource, isConfigRuntimeState, type ConfigSource, type ConfigRuntimeState } from "./view-keys.js";
 
 export interface RecallTuningKnobView<T> {
@@ -54,6 +56,7 @@ export function TuningCard(props: {
   t: Translation;
 }) {
   const { view, draft, dirtyCount, busy, initializing, envVars, workspaceLayers, onChange, onSave, t } = props;
+  const instance = useId();
   const knobs = [
     ["scoreThreshold", view.scoreThreshold], ["recallLimit", view.recallLimit], ["recallQueryExpansion", view.recallQueryExpansion],
     ["recallExcludeUris", view.recallExcludeUris], ["recallEventsDecayProtection", view.recallEventsDecayProtection],
@@ -104,16 +107,15 @@ export function TuningCard(props: {
                   <p className="ovm-hint">{t("recallLimitHint")}</p>
                 </div>
                 <div className="ovm-tuningField">
-                  <label>{t("queryExpansionLabel")}
-                    <select
-                      value={draft.recallQueryExpansion}
-                      disabled={busy || initializing || view.recallQueryExpansion.source === "env" || view.recallQueryExpansion.source === "workspace"}
-                      onChange={(event) => onChange("recallQueryExpansion", event.target.value === "off" ? "off" : "auto")}
-                    >
-                      <option value="auto">{t("queryExpansionAuto")}</option>
-                      <option value="off">{t("queryExpansionOff")}</option>
-                    </select>
-                  </label>
+                  <label htmlFor={`${instance}-query-expansion`}>{t("queryExpansionLabel")}</label>
+                  <MenuSelect
+                    id={`${instance}-query-expansion`}
+                    label={t("queryExpansionLabel")}
+                    value={draft.recallQueryExpansion}
+                    disabled={busy || initializing || view.recallQueryExpansion.source === "env" || view.recallQueryExpansion.source === "workspace"}
+                    options={[{ value: "auto", label: t("queryExpansionAuto") }, { value: "off", label: t("queryExpansionOff") }]}
+                    onChange={(next) => onChange("recallQueryExpansion", next === "off" ? "off" : "auto")}
+                  />
                   <p className="ovm-hint">{t("queryExpansionHint")}</p>
                 </div>
                 <div className="ovm-tuningField">
