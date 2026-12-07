@@ -593,6 +593,11 @@ test("restricted session defaults are editable, saved, and kept across a reload"
     const card = page.getByRole("region", { name: "Restricted sessions" });
     const subagent = card.getByRole("combobox", { name: "Subagent sessions" });
     const automation = card.getByRole("combobox", { name: "Automation tasks" });
+    // Each control keeps a visible label and its own explanation; the choice
+    // alone does not say which session kind it governs.
+    await expect(card.getByText("Subagent sessions", { exact: true })).toBeVisible();
+    await expect(card.getByText("Automation tasks", { exact: true })).toBeVisible();
+    await expect(card.getByText(/Read-only by default/)).toHaveCount(2);
     // Both default to read-only; loading the page writes nothing.
     await expect(subagent).toHaveAttribute("data-value", "read-only");
     await expect(automation).toHaveAttribute("data-value", "read-only");

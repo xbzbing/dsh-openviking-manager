@@ -919,28 +919,38 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
       <section className="ovm-card" aria-label={t("restrictedTitle")}>
         <h2>{t("restrictedTitle")}</h2>
         <div className="ovm-restricted">
-          <MenuSelect
-            id="ovm-restricted-subagent"
-            label={t("restrictedSubagentLabel")}
-            value={restricted.subagentMode}
-            disabled={restrictedBusy}
-            options={RESTRICTED_MODE_OPTIONS(t)}
-            onChange={(next) => {
-              const mode = restrictedModeOf(next);
-              if (mode) void saveRestricted({ ...restricted, subagentMode: mode });
-            }}
-          />
-          <MenuSelect
-            id="ovm-restricted-automation"
-            label={t("restrictedAutomationLabel")}
-            value={restricted.automationMode}
-            disabled={restrictedBusy}
-            options={RESTRICTED_MODE_OPTIONS(t)}
-            onChange={(next) => {
-              const mode = restrictedModeOf(next);
-              if (mode) void saveRestricted({ ...restricted, automationMode: mode });
-            }}
-          />
+          <div className="ovm-tuningField">
+            <label htmlFor="ovm-restricted-subagent">{t("restrictedSubagentLabel")}</label>
+            <MenuSelect
+              id="ovm-restricted-subagent"
+              label={t("restrictedSubagentLabel")}
+              describedBy="ovm-restricted-subagent-hint"
+              value={restricted.subagentMode}
+              disabled={restrictedBusy}
+              options={RESTRICTED_MODE_OPTIONS(t)}
+              onChange={(next) => {
+                const mode = restrictedModeOf(next);
+                if (mode) void saveRestricted({ ...restricted, subagentMode: mode });
+              }}
+            />
+            <p className="ovm-hint" id="ovm-restricted-subagent-hint">{t("restrictedSubagentHint")}</p>
+          </div>
+          <div className="ovm-tuningField">
+            <label htmlFor="ovm-restricted-automation">{t("restrictedAutomationLabel")}</label>
+            <MenuSelect
+              id="ovm-restricted-automation"
+              label={t("restrictedAutomationLabel")}
+              describedBy="ovm-restricted-automation-hint"
+              value={restricted.automationMode}
+              disabled={restrictedBusy}
+              options={RESTRICTED_MODE_OPTIONS(t)}
+              onChange={(next) => {
+                const mode = restrictedModeOf(next);
+                if (mode) void saveRestricted({ ...restricted, automationMode: mode });
+              }}
+            />
+            <p className="ovm-hint" id="ovm-restricted-automation-hint">{t("restrictedAutomationHint")}</p>
+          </div>
         </div>
         <p className="ovm-hint ovm-isolationHint">{t("restrictedHint")}</p>
         {restrictedStatus !== "" ? <p className="ovm-status" role="status">{restrictedStatus}</p> : null}
