@@ -290,10 +290,18 @@ export function apply(ctx: Context): void {
       preferencesPath,
       commitContext: () => {
         const fiber = !readerReloading && activeOfficialFiber();
-        const input = fiber && fiber.config;
-        return officialConfigBinding && input && typeof input === "object" && !Array.isArray(input)
-          ? { input: input as Record<string, unknown>, officialPackageDir: officialConfigBinding.officialPackageDir, cwd: process.cwd() }
-          : undefined;
+        if (!officialConfigBinding || !fiber) return undefined;
+        // Cordis keeps the raw entry config, so an official plugin mounted from
+        // its bundle patch without a `config:` block has `config === undefined`.
+        // Emptiness is not absence: that host layer simply overrides nothing,
+        // and native read already binds `fiber.config ?? {}` the same way.
+        const input = fiber.config ?? {};
+        if (typeof input !== "object" || input === null || Array.isArray(input)) return undefined;
+        return {
+          input: input as Record<string, unknown>,
+          officialPackageDir: officialConfigBinding.officialPackageDir,
+          cwd: process.cwd(),
+        };
       },
       sessionAdmission: {
         get: id => policyFor(id, "agent/created"),

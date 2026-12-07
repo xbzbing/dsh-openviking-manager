@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { apply } from "../../lib/index.js";
@@ -20,9 +21,15 @@ function openVikingMessage() {
 function createHost() {
   const cleanups = [];
   const handlers = new Map();
+  const routes = [];
   let guard;
   const host = {
-    webServer: { register: () => () => {} },
+    webServer: {
+      register(route) {
+        routes.push(route);
+        return () => routes.splice(routes.indexOf(route), 1);
+      },
+    },
     effect(setup) {
       const cleanup = setup();
       if (typeof cleanup === "function") cleanups.push(cleanup);
@@ -40,12 +47,57 @@ function createHost() {
       },
     },
   };
-  return { host, handlers, guard: () => guard, dispose: () => cleanups.reverse().forEach((cleanup) => cleanup()) };
+  return { host, handlers, routes, guard: () => guard, dispose: () => cleanups.reverse().forEach((cleanup) => cleanup()) };
 }
 
 test("the installed official 1.0.0 adapter is resolvable; missing peers must fail", () => {
   assert.equal(resolvedOpenVikingAdapter.kind, "flow");
   assert.equal(typeof resolvedOpenVikingAdapter.host.read, "function");
+});
+
+test("commit tuning stays readable when the official entry mounts without a config block", async () => {
+  const root = mkdtempSync(join(tmpdir(), "dsh-ovm-apply-commit-"));
+  const configPath = join(root, "ovcli.conf");
+  writeFileSync(configPath, JSON.stringify({ plugin: { dsh: {} } }), { mode: 0o600 });
+  const previous = {
+    OPENVIKING_CLI_CONFIG_FILE: process.env.OPENVIKING_CLI_CONFIG_FILE,
+    OPENVIKING_CONFIG_FILE: process.env.OPENVIKING_CONFIG_FILE,
+  };
+  process.env.OPENVIKING_CLI_CONFIG_FILE = configPath;
+  process.env.OPENVIKING_CONFIG_FILE = join(root, "ov.conf");
+  // The real profile mounts the official plugin from its bundle patch, which
+  // declares no `config:` block, so Cordis keeps the raw entry config as
+  // undefined. That must read as an empty host layer, not as "not mounted".
+  const runtime = { name: "openviking-memory", fibers: [{ state: 2, config: undefined }] };
+  const fixture = createHost();
+  fixture.host.registry = {
+    get: key => (key === resolvedOpenVikingAdapter.plugin ? runtime : undefined),
+    forEach: visit => visit(runtime),
+  };
+  let server;
+  try {
+    apply(fixture.host);
+    const route = fixture.routes.find(candidate => candidate.path === "/plugins/dsh-openviking-manager/api/commit-tuning");
+    assert.ok(route, "the commit tuning route is registered");
+    server = createServer((req, res) => route.handler(req, res));
+    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+    const response = await fetch(`http://127.0.0.1:${server.address().port}${route.path}`);
+    assert.equal(response.status, 200);
+    const body = await response.json();
+    assert.equal(body.value.kind, "ready", "an absent config block is an empty host layer");
+    assert.equal(body.value.knobs.commitTokenThreshold.value, 100000);
+  } finally {
+    if (server) {
+      server.closeAllConnections();
+      await new Promise(resolve => server.close(resolve));
+    }
+    fixture.dispose();
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("an unavailable session gate logs one bounded reason with the official version", () => {
