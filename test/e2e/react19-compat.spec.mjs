@@ -128,7 +128,7 @@ async function startFixture(productionLoader = false) {
       child.send({ type: "close" });
       const code = await exited;
       if ((await realpath(directory)) !== directory || !directory.startsWith(join(await realpath(tmpdir()), "ovm-react19-compat-"))) throw new Error("Unexpected React19 fixture cleanup target");
-      await rm(directory, { recursive: true, force: true });
+      await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
       expect(code).toBe(0);
     },
   };

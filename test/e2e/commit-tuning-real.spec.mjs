@@ -38,7 +38,7 @@ async function startFixture(commitValues) {
     close: async () => {
       server.closeAllConnections(); await new Promise(resolve => server.close(resolve));
       if ((await realpath(directory)) !== directory || !directory.startsWith(join(await realpath(tmpdir()), "ovm-commit-real-ui-"))) throw new Error("Unexpected fixture cleanup target");
-      await rm(directory, { recursive: true, force: true });
+      await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     },
   };
 }

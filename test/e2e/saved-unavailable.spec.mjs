@@ -61,7 +61,7 @@ async function fixture(kind = "manual") {
       available = true; release.resolve(); if (manual) await manual;
       server.closeAllConnections(); await new Promise(resolve => server.close(resolve));
       if ((await realpath(directory)) !== directory || !directory.startsWith(join(await realpath(tmpdir()), "ovm-saved-unavailable-"))) throw new Error("Unexpected saved fixture cleanup target");
-      await rm(directory, { recursive: true, force: true });
+      await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     },
   };
 }

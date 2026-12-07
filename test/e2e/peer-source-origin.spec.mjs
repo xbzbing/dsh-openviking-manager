@@ -41,7 +41,7 @@ async function fixture(source) {
   return { url, directory, ovcliPath, ovconfPath, original, text, legacy, requests, close: async () => {
     server.closeAllConnections(); await new Promise(resolve => server.close(resolve));
     if ((await realpath(directory)) !== directory || !directory.startsWith(join(await realpath(tmpdir()), "ovm-peer-source-origin-"))) throw new Error("Unexpected source fixture cleanup target");
-    await rm(directory, { recursive: true, force: true });
+    await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   } };
 }
 

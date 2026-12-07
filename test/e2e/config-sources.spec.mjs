@@ -39,7 +39,7 @@ async function fixture(page, sources) {
   return { url: `http://127.0.0.1:${server.address().port}`, writes, close: async () => {
     server.closeAllConnections(); await new Promise(resolve => server.close(resolve));
     if ((await realpath(directory)) !== directory || !directory.startsWith(join(await realpath(tmpdir()), "ovm-source-ui-"))) throw new Error("Unexpected source fixture cleanup target");
-    await rm(directory, { recursive: true, force: true });
+    await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   } };
 }
 
