@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test, expect } from "@playwright/test";
+import { bindFixtureCwd, managerFixtureOptions } from "../fixtures/manager-env.mjs";
 
 const root = fileURLToPath(new URL("../..", import.meta.url));
 
@@ -14,11 +15,13 @@ async function startIsolationFixture({ restartMemoryPlugin, initialConfig } = {}
   await writeFile(configPath, JSON.stringify({ ...base, ...initialConfig }), { encoding: "utf8", mode: 0o600 });
   const script = await readFile(join(root, "lib", "standalone.js"));
   const api = await import(join(root, "lib", "manager-api.js"));
-  const options = { ovcliPath: configPath, env: {}, preferencesPath: join(directory, "preferences.json") };
+  const options = { ovcliPath: configPath, preferencesPath: join(directory, "preferences.json") };
   if (restartMemoryPlugin) options.restartMemoryPlugin = restartMemoryPlugin;
-  const routes = new Map(api.makeManagerRoutes(options).map((route) => [route.path, route.handler]));
+  const routes = new Map(api.makeManagerRoutes(managerFixtureOptions(directory, options)).map((route) => [route.path, route.handler]));
+  let restartRequests = 0;
   const server = createServer((req, res) => {
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    if (url.pathname.endsWith("/recall-scope/restart") && req.method === "POST") restartRequests++;
     if (url.pathname === "/") {
       res.writeHead(200, { "content-type": "text/html" });
       res.end('<!doctype html><html><body><div id="root"></div><script src="/app.js"></script></body></html>');
@@ -29,6 +32,7 @@ async function startIsolationFixture({ restartMemoryPlugin, initialConfig } = {}
       res.end(script);
       return;
     }
+    bindFixtureCwd(req, url, directory);
     const handler = routes.get(url.pathname);
     if (handler) return handler(req, res);
     res.writeHead(404).end();
@@ -37,6 +41,7 @@ async function startIsolationFixture({ restartMemoryPlugin, initialConfig } = {}
   return {
     url: `http://127.0.0.1:${server.address().port}`,
     configPath,
+    restartRequests: () => restartRequests,
     // Destroy idle keep-alive sockets before awaiting close so teardown never
     // waits out the browser connection's idle timeout.
     close: () => new Promise((resolve, reject) => {
@@ -96,7 +101,7 @@ test("isolation is on by default, written on first load, and reloaded automatica
   }
 });
 
-test("a failed automatic reload is reported on the status line; disabling then needs no reload", async ({ page }) => {
+test("a failed reload leaves loading unconfirmed, so another save still requests application", async ({ page }) => {
   const fixture = await startIsolationFixture();
   try {
     await page.goto(fixture.url);
@@ -107,19 +112,28 @@ test("a failed automatic reload is reported on the status line; disabling then n
     // the outcome is a status line — no banner, no manual reload button.
     await expect(isolated).toHaveAttribute("aria-selected", "true");
     await expect(page.getByRole("status")).toContainText("Restart the DSH instance manually");
+    await expect.poll(() => fixture.restartRequests()).toBe(1);
     await expect(page.getByRole("alert")).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Restart official memory plugin" })).toHaveCount(0);
     const storedAfterInit = JSON.parse(await readFile(fixture.configPath, "utf8"));
     expect(storedAfterInit.plugin.dsh.recallPeerScope).toBe("actor");
     expect(storedAfterInit.api_key).toBe("keep-this-secret");
 
-    // The running snapshot is still the official `all`, so writing `all` back
-    // matches it: saved with no reload and the status line settles.
+    // There is no mounted instance or successful acknowledgement. Writing the
+    // official default does not prove it is loaded, so application is requested
+    // again rather than inventing an initial `all` runtime snapshot.
+    const restartResponse = page.waitForResponse(response => response.request().method() === "POST" && new URL(response.url()).pathname.endsWith("/recall-scope/restart"));
     await shared.click();
-    await expect(page.getByRole("status")).toContainText("Memory isolation setting saved.");
+    const reload = await restartResponse;
+    expect((await reload.json()).value).toMatchObject({ restarted: false, reason: "plugin-unavailable" });
+    await expect.poll(() => fixture.restartRequests()).toBe(2);
+    await expect(page.getByRole("status")).toContainText("Restart the DSH instance manually");
     await expect(page.getByRole("alert")).toHaveCount(0);
     const storedAfterDisable = JSON.parse(await readFile(fixture.configPath, "utf8"));
     expect(storedAfterDisable.plugin.dsh.recallPeerScope).toBe("all");
+    const reread = await fetch(`${fixture.url}/plugins/dsh-openviking-manager/api/recall-scope`);
+    expect(reread.status).toBe(200);
+    expect((await reread.json()).value).toMatchObject({ scope: "all", runtimeState: "unknown", restartPending: true });
   } finally {
     await fixture.close();
   }

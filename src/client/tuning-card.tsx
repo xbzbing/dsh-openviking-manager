@@ -1,8 +1,12 @@
+import type { ReactNode } from "react";
 import type { Translation } from "./i18n.js";
+import { KnobCard, KnobField, type KnobDiff } from "./knob-card.js";
+import { MenuSelect } from "./menu-select.js";
+import { SOURCE_KEYS, isConfigSource, isConfigRuntimeState, type ConfigSource, type ConfigRuntimeState } from "./view-keys.js";
 
 export interface RecallTuningKnobView<T> {
   value: T;
-  source: "env" | "workspace" | "plugin.dsh" | "plugin" | "default";
+  source: Exclude<ConfigSource, "ovcli">;
   configured: boolean;
   envOverride: string;
   workspaceLayer: string;
@@ -20,6 +24,7 @@ export interface RecallTuningView {
   timeoutMs: RecallTuningKnobView<number>;
   recallContextTimeoutMs: RecallTuningKnobView<number>;
   restartPending: boolean;
+  runtimeState?: ConfigRuntimeState;
   /** Pinned knobs no layer supplies yet — written once on first load. */
   initPatch: { scoreThreshold?: number; recallLimit?: number; recallQueryExpansion?: "auto" | "off"; recallExcludeUris?: string[]; timeoutMs?: number; recallContextTimeoutMs?: number };
 }
@@ -36,140 +41,149 @@ export interface RecallTuningDraft {
   recallContextTimeoutMs: string;
 }
 
-/** The tuning knobs, folded by default. It owns no fetch: the page keeps the
- * draft and the save handler, and this card renders the seven fields and their
- * override warnings. */
+const RECALL_KEYS = [
+  "scoreThreshold", "recallLimit", "recallQueryExpansion", "recallExcludeUris",
+  "recallEventsDecayProtection", "timeoutMs", "recallContextTimeoutMs",
+] as const;
+
+const LABELS = {
+  scoreThreshold: "scoreThresholdLabel",
+  recallLimit: "recallLimitLabel",
+  recallQueryExpansion: "queryExpansionLabel",
+  recallExcludeUris: "excludeUrisLabel",
+  recallEventsDecayProtection: "decayLabel",
+  timeoutMs: "timeoutMsLabel",
+  recallContextTimeoutMs: "recallContextTimeoutMsLabel",
+} as const;
+
+const HINTS = {
+  scoreThreshold: "scoreThresholdHint",
+  recallLimit: "recallLimitHint",
+  recallQueryExpansion: "queryExpansionHint",
+  recallExcludeUris: "excludeUrisHint",
+  recallEventsDecayProtection: "decayHint",
+  timeoutMs: "timeoutMsHint",
+  recallContextTimeoutMs: "recallContextTimeoutMsHint",
+} as const;
+
+/** The draft holds the file value, so a diff against the loaded snapshot is the
+ * same "what will be written" view the commit card shows. */
+function draftDiffs(draft: RecallTuningDraft, baseline: RecallTuningDraft, t: Translation): KnobDiff[] {
+  const inherited = t("commitTuningInheritShort");
+  const shown = (key: keyof RecallTuningDraft, value: string): string => {
+    if (key === "recallQueryExpansion") return t(value === "off" ? "queryExpansionOff" : "queryExpansionAuto");
+    return value === "" ? inherited : value;
+  };
+  return RECALL_KEYS
+    .filter((key) => draft[key] !== baseline[key])
+    .map((key) => ({ key, before: shown(key, baseline[key]), after: shown(key, draft[key]) }));
+}
+
 export function TuningCard(props: {
   view: RecallTuningView;
   draft: RecallTuningDraft;
-  dirtyCount: number;
+  /** The draft as loaded from disk; the diff derives from it. */
+  baseline: RecallTuningDraft;
   busy: boolean;
   initializing: boolean;
   envVars: string[];
   workspaceLayers: string[];
   onChange: (key: keyof RecallTuningDraft, value: string) => void;
-  onSave: (event: React.FormEvent) => void;
+  onSuggest: () => void;
+  onSave: () => void;
   t: Translation;
 }) {
-  const { view, draft, dirtyCount, busy, initializing, envVars, workspaceLayers, onChange, onSave, t } = props;
-  return (
-
-      <section className="ovm-card" aria-label={t("tuningTitle")}>
-        {/* Collapsed by default, exactly like the recovery panel: this is
-            occasional configuration, not something to scan on every visit. */}
-        <details className="ovm-tuning ovm-collapse">
-          <summary><h2>{t("tuningTitle")}</h2></summary>
-          <div className="ovm-collapseContent">
-            <p className="ovm-hint ovm-tuningIntro">{t("tuningIntro")}</p>
-            <form onSubmit={(event) => void onSave(event)}>
-              <div className="ovm-tuningGrid">
-                <div className="ovm-tuningField">
-                  <label>{t("scoreThresholdLabel")}
-                    <input
-                      type="number"
-                      min={0}
-                      max={1}
-                      step="any"
-                      value={draft.scoreThreshold}
-                      placeholder={t("defaultPlaceholder", { value: String(view.scoreThreshold.default) })}
-                      disabled={busy || initializing || view.scoreThreshold.source === "env" || view.scoreThreshold.source === "workspace"}
-                      onChange={(event) => onChange("scoreThreshold", event.target.value)}
-                    />
-                  </label>
-                  <p className="ovm-hint">{t("scoreThresholdHint")}</p>
-                </div>
-                <div className="ovm-tuningField">
-                  <label>{t("recallLimitLabel")}
-                    <input
-                      type="number"
-                      min={1}
-                      max={50}
-                      step={1}
-                      value={draft.recallLimit}
-                      placeholder={t("defaultPlaceholder", { value: String(view.recallLimit.default) })}
-                      disabled={busy || initializing || view.recallLimit.source === "env" || view.recallLimit.source === "workspace"}
-                      onChange={(event) => onChange("recallLimit", event.target.value)}
-                    />
-                  </label>
-                  <p className="ovm-hint">{t("recallLimitHint")}</p>
-                </div>
-                <div className="ovm-tuningField">
-                  <label>{t("queryExpansionLabel")}
-                    <select
-                      value={draft.recallQueryExpansion}
-                      disabled={busy || initializing || view.recallQueryExpansion.source === "env" || view.recallQueryExpansion.source === "workspace"}
-                      onChange={(event) => onChange("recallQueryExpansion", event.target.value === "off" ? "off" : "auto")}
-                    >
-                      <option value="auto">{t("queryExpansionAuto")}</option>
-                      <option value="off">{t("queryExpansionOff")}</option>
-                    </select>
-                  </label>
-                  <p className="ovm-hint">{t("queryExpansionHint")}</p>
-                </div>
-                <div className="ovm-tuningField">
-                  <label>{t("excludeUrisLabel")}
-                    <textarea
-                      rows={4}
-                      value={draft.recallExcludeUris}
-                      placeholder="viking://"
-                      disabled={busy || initializing || view.recallExcludeUris.source === "env" || view.recallExcludeUris.source === "workspace"}
-                      onChange={(event) => onChange("recallExcludeUris", event.target.value)}
-                    />
-                  </label>
-                  <p className="ovm-hint">{t("excludeUrisHint")}</p>
-                </div>
-                <div className="ovm-tuningField">
-                  <label>{t("decayLabel")}
-                    <input
-                      value={draft.recallEventsDecayProtection}
-                      placeholder="7d"
-                      disabled={busy || initializing || view.recallEventsDecayProtection.source === "env" || view.recallEventsDecayProtection.source === "workspace"}
-                      onChange={(event) => onChange("recallEventsDecayProtection", event.target.value)}
-                    />
-                  </label>
-                  <p className="ovm-hint">{t("decayHint")}</p>
-                </div>
-                <div className="ovm-tuningField">
-                  <label>{t("timeoutMsLabel")}
-                    <input
-                      type="number"
-                      min={1000}
-                      max={300000}
-                      step={500}
-                      value={draft.timeoutMs}
-                      placeholder={t("defaultPlaceholder", { value: String(view.timeoutMs.default) })}
-                      disabled={busy || initializing || view.timeoutMs.source === "env" || view.timeoutMs.source === "workspace"}
-                      onChange={(event) => onChange("timeoutMs", event.target.value)}
-                    />
-                  </label>
-                  <p className="ovm-hint">{t("timeoutMsHint")}</p>
-                </div>
-                <div className="ovm-tuningField">
-                  <label>{t("recallContextTimeoutMsLabel")}
-                    <input
-                      type="number"
-                      min={0}
-                      max={600000}
-                      step={500}
-                      value={draft.recallContextTimeoutMs}
-                      placeholder={t("defaultPlaceholder", { value: String(view.recallContextTimeoutMs.default) })}
-                      disabled={busy || initializing || view.recallContextTimeoutMs.source === "env" || view.recallContextTimeoutMs.source === "workspace"}
-                      onChange={(event) => onChange("recallContextTimeoutMs", event.target.value)}
-                    />
-                  </label>
-                  <p className="ovm-hint">{t("recallContextTimeoutMsHint")}</p>
-                </div>
-              </div>
-              <p className="ovm-hint">{t("tuningReloadNotice")}</p>
-              <p className="ovm-hint">{t("tuningSharedRestoreNote")}</p>
-              <div className="ovm-actions"><button type="submit" disabled={busy || initializing || dirtyCount === 0}>{t("saveTuning")}</button></div>
-            </form>
-          </div>
-        </details>
-        {/* The env-override warning sits outside the fold: a closed panel must
-            not hide that the file value is not the effective one. */}
-        {envVars.length > 0 ? <p className="ovm-warning" role="alert">{t("tuningEnvWarning", { vars: envVars.join(", ") })}</p> : null}
-        {workspaceLayers.length > 0 ? <p className="ovm-warning" role="alert">{t("tuningWorkspaceWarning", { keys: workspaceLayers.join(", ") })}</p> : null}
-      </section>
+  const { view, draft, baseline, busy, initializing, envVars, workspaceLayers, onChange, onSuggest, onSave, t } = props;
+  const diffs = draftDiffs(draft, baseline, t);
+  const knobs = RECALL_KEYS.map((key) => [key, view[key]] as const);
+  if (!knobs.every(([, knob]) => isConfigSource(knob?.source)) || !isConfigRuntimeState(view.runtimeState)) {
+    return <section className="ovm-card" aria-label={t("tuningTitle")}><h2>{t("tuningTitle")}</h2><p className="ovm-warning" role="alert">{t("configSourceUnavailable")}</p></section>;
+  }
+  const locked = (source: ConfigSource): boolean => busy || initializing || source === "env" || source === "workspace";
+  const field = (key: typeof RECALL_KEYS[number], control: (describedBy: string, id: string) => ReactNode): ReactNode => {
+    const knob = view[key];
+    const warnings: string[] = [];
+    if (knob.source === "env") warnings.push(t("tuningEnvWarning", { vars: knob.envVar }));
+    if (knob.source === "workspace") warnings.push(t("tuningWorkspaceWarning", { keys: key }));
+    if (knob.source === "ov.conf" || knob.source === "host") warnings.push(t("configExternalDraftNotice"));
+    return <KnobField
+      key={key}
+      id={`ovm-recall-${key}`}
+      name={key}
+      label={t(LABELS[key])}
+      hint={t(HINTS[key])}
+      control={control}
+      effective={String(knob.value)}
+      source={t(SOURCE_KEYS[knob.source])}
+      defaultText={String(knob.default)}
+      warnings={warnings}
+      t={t}
+    />;
+  };
+  const numberInput = (key: typeof RECALL_KEYS[number], attributes: { min: number; max: number; step: number | "any" }) => (describedBy: string, id: string): ReactNode => (
+    <input
+      id={id}
+      type="number"
+      min={attributes.min}
+      max={attributes.max}
+      step={attributes.step}
+      value={draft[key]}
+      placeholder={t("commitTuningInherit")}
+      disabled={locked(view[key].source)}
+      aria-describedby={describedBy}
+      onChange={(event) => onChange(key, event.target.value)}
+    />
   );
+  const notices = <>
+    {/* These sit outside the fold: a closed panel must not hide that the file
+        value is not the effective one. */}
+    {envVars.length > 0 ? <p className="ovm-warning" role="alert">{t("tuningEnvWarning", { vars: envVars.join(", ") })}</p> : null}
+    {workspaceLayers.length > 0 ? <p className="ovm-warning" role="alert">{t("tuningWorkspaceWarning", { keys: workspaceLayers.join(", ") })}</p> : null}
+  </>;
+  return <KnobCard
+    t={t}
+    title={t("tuningTitle")}
+    intro={t("tuningIntro")}
+    runtimeState={view.runtimeState}
+    busy={busy || initializing}
+    dirtyCount={diffs.length}
+    diffs={diffs}
+    footnote={t("tuningSharedRestoreNote")}
+    actions={<button type="button" className="ovm-secondary" disabled={busy || initializing} onClick={onSuggest}>{t("knobSuggest")}</button>}
+    saveLabel={t("saveTuning")}
+    canSave={diffs.length > 0}
+    onSubmit={onSave}
+    notices={notices}
+  >
+    {field("scoreThreshold", numberInput("scoreThreshold", { min: 0, max: 1, step: "any" }))}
+    {field("recallLimit", numberInput("recallLimit", { min: 1, max: 50, step: 1 }))}
+    {field("recallQueryExpansion", (describedBy, id) => <MenuSelect
+      id={id}
+      label={t("queryExpansionLabel")}
+      value={draft.recallQueryExpansion}
+      disabled={locked(view.recallQueryExpansion.source)}
+      describedBy={describedBy}
+      options={[{ value: "auto", label: t("queryExpansionAuto") }, { value: "off", label: t("queryExpansionOff") }]}
+      onChange={(next) => onChange("recallQueryExpansion", next === "off" ? "off" : "auto")}
+    />)}
+    {field("recallExcludeUris", (describedBy, id) => <textarea
+      id={id}
+      rows={4}
+      value={draft.recallExcludeUris}
+      placeholder="viking://"
+      disabled={locked(view.recallExcludeUris.source)}
+      aria-describedby={describedBy}
+      onChange={(event) => onChange("recallExcludeUris", event.target.value)}
+    />)}
+    {field("recallEventsDecayProtection", (describedBy, id) => <input
+      id={id}
+      value={draft.recallEventsDecayProtection}
+      placeholder="30d"
+      disabled={locked(view.recallEventsDecayProtection.source)}
+      aria-describedby={describedBy}
+      onChange={(event) => onChange("recallEventsDecayProtection", event.target.value)}
+    />)}
+    {field("timeoutMs", numberInput("timeoutMs", { min: 1000, max: 300000, step: 500 }))}
+    {field("recallContextTimeoutMs", numberInput("recallContextTimeoutMs", { min: 0, max: 600000, step: 500 }))}
+  </KnobCard>;
 }

@@ -31,6 +31,9 @@
  * "unavailable" answer rather than throwing. */
 
 import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { readOfficialSettings } from "./official-settings.js";
 
 export type ProjectRiskCode =
   | "no-peer"
@@ -78,6 +81,9 @@ export interface MemoryProject {
   pinnedPeerSource: string;
   /** Workspace-layer declarations that outrank ovcli.conf. */
   declarations: WorkspaceDeclaration[];
+  /** Official canonical workspace values, after its validation/normalization.
+   * Raw declarations remain diagnostic; omitted keys are not effective overrides. */
+  resolvedWorkspace?: Record<string, { value: unknown; layer: string }>;
   /** Official loader warnings (unreadable file, clamped value, …). */
   warnings: string[];
   /** Problems with the isolation model itself, most severe first. */
@@ -93,6 +99,16 @@ export interface MemoryProjectInput {
   ovconfDsh: Record<string, unknown> | undefined;
   /** Version this client reports, for a workspace file's `min_client_version`. */
   clientVersion?: string;
+  /** Host-only binding to the mounted official package. A provided directory
+   * never falls back to the manager's optional development dependency. */
+  officialPackageDir?: string;
+  /** A mounted-instance getter exists, so absence of its binding is unavailable. */
+  requireOfficialBinding?: boolean;
+  /** Actual Cordis input: official knob precedence and connection pin ranking
+   * are resolved by the official settings facade, never guessed from diagnostics. */
+  hostInput?: Record<string, unknown>;
+  /** Injected ovcli path identifier for official credential precedence. */
+  cliPath?: string;
   /** True when the user key saved in ovcli.conf is the local root key, which
    * the server refuses on `/mcp` from v0.5.2 on. */
   rootKeyCredential?: boolean;
@@ -100,17 +116,18 @@ export interface MemoryProjectInput {
   pinnedPeer?: { peerId: string; source: string };
 }
 
-/** Workspace keys worth reporting: the ones that change isolation, and the
- * tuning knobs this manager also exposes in ovcli.conf. */
-const REPORTED_WORKSPACE_KEYS = [
-  "peer.id",
-  "peer.source",
-  "recall.enabled",
-  "recall.peer_scope",
-  "recall.max_items",
-  "recall.score_threshold",
-  "capture.enabled",
-] as const;
+/** Official workspace-to-canonical mappings worth reporting: isolation and
+ * tuning knobs exposed by this manager. Never infer mappings for other keys. */
+const REPORTED_WORKSPACE_KNOBS = {
+  "peer.id": "peerId",
+  "peer.source": "peerSource",
+  "recall.enabled": "autoRecall",
+  "recall.peer_scope": "recallPeerScope",
+  "recall.max_items": "recallLimit",
+  "recall.score_threshold": "scoreThreshold",
+  "capture.enabled": "autoCapture",
+  "capture.commit_token_threshold": "commitTokenThreshold",
+} as const;
 
 interface SettingsModule {
   resolveSettings?: (
@@ -156,10 +173,12 @@ function stringOf(value: unknown): string {
   return typeof value === "string" ? value.trim() : "";
 }
 
-async function loadOfficial(): Promise<OfficialModules | undefined> {
+async function loadOfficial(officialPackageDir?: string): Promise<OfficialModules | undefined> {
   let entry: string;
   try {
-    entry = import.meta.resolve("@openviking/dsh-memory-plugin");
+    entry = officialPackageDir === undefined
+      ? import.meta.resolve("@openviking/dsh-memory-plugin")
+      : pathToFileURL(join(officialPackageDir, "package.json")).href;
   } catch {
     return undefined;
   }
@@ -171,7 +190,9 @@ async function loadOfficial(): Promise<OfficialModules | undefined> {
     }
   };
   const [settings, peer] = await Promise.all([load<SettingsModule>("plugin-config.mjs"), load<PeerModule>("workspace-peer.mjs")]);
-  return { settings, peer, version: readOfficialVersion(entry) };
+  const version = readOfficialVersion(entry);
+  if (officialPackageDir !== undefined && (!settings || !peer || !version)) return undefined;
+  return { settings, peer, version };
 }
 
 /** The official package version, used for `min_client_version` checks and for
@@ -229,14 +250,15 @@ const RISK_ORDER: ProjectRiskCode[] = [
  * under, and every workspace declaration that outranks ovcli.conf. */
 export async function readMemoryProject(input: MemoryProjectInput): Promise<MemoryProject> {
   const cwd = input.cwd;
-  const modules = await officialModules();
+  if (input.requireOfficialBinding && input.officialPackageDir === undefined) return emptyProject(cwd);
+  const modules = await (input.officialPackageDir === undefined ? officialModules() : loadOfficial(input.officialPackageDir));
   if (modules?.settings?.resolveSettings === undefined || modules.settings.resolveWorkspaceSettings === undefined) {
     return emptyProject(cwd);
   }
   // A workspace file's `min_client_version` is compared against the installed
   // official client; asking the caller to pass it would only invite drift.
   const clientVersion = input.clientVersion ?? modules.version;
-  const { resolveSettings, resolveWorkspaceSettings } = modules.settings;
+  const { resolveWorkspaceSettings } = modules.settings;
 
   const workspace = (() => {
     try {
@@ -246,34 +268,38 @@ export async function readMemoryProject(input: MemoryProjectInput): Promise<Memo
     }
   })();
 
-  const settings = (() => {
-    try {
-      return resolveSettings("dsh", {
-        env: input.env,
-        cwd,
-        legacy: input.ovconfDsh ?? {},
-        clientVersion,
-        cliFile: input.ovcli,
-      }).settings ?? {};
-    } catch {
-      return {};
-    }
-  })();
-
   const declarations: WorkspaceDeclaration[] = [];
   const provenance = workspace?.provenance ?? {};
-  for (const key of REPORTED_WORKSPACE_KEYS) {
+  const workspaceSettings = workspace?.settings ?? {};
+  const resolvedWorkspace: NonNullable<MemoryProject["resolvedWorkspace"]> = {};
+  for (const [key, knob] of Object.entries(REPORTED_WORKSPACE_KNOBS)) {
     const entry = provenance[key];
     if (entry === undefined) continue;
-    declarations.push({ key, value: entry.value, layer: stringOf(entry.source) || "workspace" });
+    const layer = stringOf(entry.source) || "workspace";
+    declarations.push({ key, value: entry.value, layer });
+    // Provenance keeps the raw input even when the official workspace loader
+    // clamps or rejects it. Only its canonical settings may override ovcli.conf.
+    if (Object.hasOwn(workspaceSettings, knob) && workspaceSettings[knob] !== undefined) {
+      resolvedWorkspace[key] = { value: workspaceSettings[knob], layer };
+    }
   }
 
+  const effective = await readOfficialSettings(input.ovcli, input.env, {
+    legacy: input.ovconfDsh,
+    hostInput: input.hostInput,
+    workspace: resolvedWorkspace,
+    officialPackageDir: input.officialPackageDir,
+    cliPath: input.cliPath,
+  }).catch(() => undefined);
+  if (effective === undefined) return emptyProject(cwd);
   const pinned = input.pinnedPeer ?? { peerId: "", source: "" };
   let peer = "";
   let peerOrigin = "";
   if (modules.peer?.resolveEffectivePeerId !== undefined) {
     try {
-      const resolved = modules.peer.resolveEffectivePeerId({ cfg: settings, cwd, env: input.env });
+      const resolved = modules.peer.resolveEffectivePeerId({
+        cfg: { ...effective.settings, peerId: effective.peerId, harness: "dsh" }, cwd, env: input.env,
+      });
       peer = stringOf(resolved?.peerId);
       peerOrigin = stringOf(resolved?.origin) || stringOf(resolved?.source);
     } catch {
@@ -331,6 +357,7 @@ export async function readMemoryProject(input: MemoryProjectInput): Promise<Memo
     pinnedPeer: pinned.peerId,
     pinnedPeerSource: pinned.source,
     declarations,
+    ...(Object.keys(resolvedWorkspace).length > 0 ? { resolvedWorkspace } : {}),
     warnings: (workspace?.warnings ?? []).map((item) => String(item)),
     risks,
   };

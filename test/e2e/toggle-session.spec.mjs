@@ -1,5 +1,6 @@
 import { createServer } from "node:http";
 import { build } from "esbuild";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test, expect } from "@playwright/test";
 
@@ -20,6 +21,9 @@ test.beforeAll(async () => {
       '</>; }',
       'createRoot(document.getElementById("root")).render(<Harness />);',
     ].join("\n") },
+    // The shell provides the platform primitives; this harness has no shell,
+    // so the same shim the shipped standalone bundle uses stands in.
+    alias: { "@deepseek-ai/dsh-client-ui-primitives": join(root, "src/client/primitives.shim.tsx") },
     bundle: true, write: false, jsx: "automatic", platform: "browser", format: "iife",
   });
   script = result.outputFiles[0].text;
@@ -43,7 +47,7 @@ async function describedReason(toggle) {
 async function fixture({ holdGet = false, holdPut = false, wrongSession = false, secondEnabled = true } = {}) {
   const getArrived = latch(), putArrived = latch(), releaseGet = latch(), releasePut = latch();
   const getFinished = latch(), putFinished = latch();
-  const states = new Map([["A", true], ["B", secondEnabled]]);
+  const states = new Map([["A", "full"], ["B", secondEnabled ? "full" : "off"]]);
   const writes = [];
   const server = createServer(async (req, res) => {
     const url = new URL(req.url, "http://127.0.0.1");
@@ -56,13 +60,14 @@ async function fixture({ holdGet = false, holdPut = false, wrongSession = false,
       const body = JSON.parse(Buffer.concat(chunks).toString());
       id = body.sessionId; writes.push(body); putArrived.resolve();
       if (holdPut) await releasePut.promise;
-      states.set(id, body.enabled);
+      states.set(id, body.mode ?? (body.enabled ? "full" : "off"));
     } else {
       id = url.searchParams.get("sessionId");
       if (id === "A") { getArrived.resolve(); if (holdGet) await releaseGet.promise; }
     }
     res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify({ ok: true, value: { sessionId: wrongSession ? "foreign" : id, enabled: states.get(id), available: true } }));
+    const mode = states.get(id);
+    res.end(JSON.stringify({ ok: true, value: { sessionId: wrongSession ? "foreign" : id, enabled: mode !== "off", mode, available: true } }));
     if (req.method === "PUT") putFinished.resolve(); else if (id === "A") getFinished.resolve();
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -83,9 +88,9 @@ test("a delayed GET from the previous session cannot overwrite the current sessi
     await page.goto(f.url); await f.getArrived.promise;
     await page.getByRole("button", { name: "Switch session" }).click();
     const toggle = page.getByRole("button", { name: "Toggle OpenViking memory for this session" });
-    await expect(toggle).toHaveAttribute("aria-disabled", "false"); await expect(toggle).toHaveAttribute("aria-pressed", "false");
+    await expect(toggle).toHaveAttribute("aria-disabled", "false"); await expect(toggle).toHaveAttribute("data-mode", "off");
     f.releaseGet.resolve(); await f.getFinished.promise;
-    await expect(toggle).toHaveAttribute("aria-pressed", "false");
+    await expect(toggle).toHaveAttribute("data-mode", "off");
     await expect(toggle).toHaveAttribute("data-ovm-tip", /is off/);
     await expect(toggle).not.toHaveAttribute("title");
   } finally { await f.close(); }
@@ -96,12 +101,15 @@ test("a previous session's delayed PUT never changes the new session's UI or pol
   try {
     await page.goto(f.url);
     const toggle = page.getByRole("button", { name: "Toggle OpenViking memory for this session" });
-    await expect(toggle).toHaveAttribute("aria-disabled", "false"); await toggle.click(); await f.putArrived.promise;
+    await expect(toggle).toHaveAttribute("aria-disabled", "false");
+    await toggle.click();
+    await page.getByRole("menuitem", { name: "Off", exact: true }).click();
+    await f.putArrived.promise;
     await page.getByRole("button", { name: "Switch session" }).click();
-    await expect(toggle).toHaveAttribute("aria-disabled", "false"); await expect(toggle).toHaveAttribute("aria-pressed", "true");
+    await expect(toggle).toHaveAttribute("aria-disabled", "false"); await expect(toggle).toHaveAttribute("data-mode", "full");
     f.releasePut.resolve(); await f.putFinished.promise;
-    await expect(toggle).toHaveAttribute("aria-pressed", "true");
-    expect(f.states.get("B")).toBe(true); expect(f.writes).toEqual([{ sessionId: "A", enabled: false }]);
+    await expect(toggle).toHaveAttribute("data-mode", "full");
+    expect(f.states.get("B")).toBe("full"); expect(f.writes).toEqual([{ sessionId: "A", mode: "off" }]);
   } finally { await f.close(); }
 });
 
@@ -110,7 +118,7 @@ test("a response for a different session cannot establish toggle availability", 
   try {
     await page.goto(f.url);
     const toggle = page.getByRole("button", { name: "Toggle OpenViking memory for this session" });
-    await expect(toggle).toHaveAttribute("aria-disabled", "true"); await expect(toggle).not.toHaveAttribute("aria-pressed");
+    await expect(toggle).toHaveAttribute("aria-disabled", "true"); await expect(toggle).toHaveAttribute("data-mode", "unknown");
     // A response for another session is a read we could not complete, not a
     // server claim that the gate is gone.
     expect(await describedReason(toggle)).toMatch(/Could not read/);

@@ -1,11 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { makeManagerRoutes } from "../../lib/manager-api.js";
-import { resolveUiPreferencesPath } from "../../lib/ui-preferences.js";
+import { parseUiPreferencesPatch, resolveUiPreferencesPath } from "../../lib/ui-preferences.js";
 
 const PREFERENCES_PATH = "/plugins/dsh-openviking-manager/api/ui-preferences";
 
@@ -13,10 +13,16 @@ async function withRoutes(t, options = {}) {
   const directory = await mkdtemp(join(tmpdir(), "dsh-ovm-ui-preferences-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const ovcliPath = join(directory, "ovcli.conf");
+  const ovconfPath = options.ovconfPath ?? join(directory, "ov.conf");
   const preferencesPath = join(directory, "plugin-data", "preferences.json");
-  const routes = new Map(makeManagerRoutes({ ovcliPath, env: {}, preferencesPath, ...options }).map((route) => [route.path, route.handler]));
+  const env = { DSH_HOME: join(directory, "dsh"), OPENVIKING_HOME: join(directory, "home"), OPENVIKING_STATE_DIR: join(directory, "state"),
+    OPENVIKING_CLI_CONFIG_FILE: ovcliPath, OPENVIKING_CONFIG_FILE: ovconfPath, ...options.env };
+  const routes = new Map(makeManagerRoutes({ ovcliPath, ovconfPath, preferencesPath, ...options, env }).map((route) => [route.path, route.handler]));
   const server = createServer((req, res) => {
-    const handler = routes.get(new URL(req.url ?? "/", "http://127.0.0.1").pathname);
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    if (!url.searchParams.has("cwd")) url.searchParams.set("cwd", directory);
+    req.url = url.pathname + url.search;
+    const handler = routes.get(url.pathname);
     if (!handler) return void res.writeHead(404).end();
     handler(req, res);
   });
@@ -39,7 +45,7 @@ test("defaults hide the composer pill and block MCP remember", async (t) => {
   const response = await fetch(`${base}${PREFERENCES_PATH}`);
   assert.equal(response.status, 200);
   assert.equal(response.headers.get("cache-control"), "no-store");
-  assert.deepEqual(await response.json(), { ok: true, value: { showInputToggle: false, disableMcpRemember: true } });
+  assert.deepEqual(await response.json(), { ok: true, value: { showInputToggle: false, mcpTools: "no-remember", subagentMode: "read-only", automationMode: "read-only" } });
 });
 
 test("saving the pill preference writes the plugin's own file and leaves ovcli.conf alone", async (t) => {
@@ -50,7 +56,7 @@ test("saving the pill preference writes the plugin's own file and leaves ovcli.c
   const saved = await put(base, { showInputToggle: true });
   assert.equal(saved.status, 200);
   assert.equal(saved.cache, "no-store");
-  assert.deepEqual(saved.json, { ok: true, value: { showInputToggle: true, disableMcpRemember: true } });
+  assert.deepEqual(saved.json, { ok: true, value: { showInputToggle: true, mcpTools: "no-remember", subagentMode: "read-only", automationMode: "read-only" } });
   assert.deepEqual(JSON.parse(await readFile(preferencesPath, "utf8")), { showInputToggle: true });
   assert.equal(await readFile(ovcliPath, "utf8"), before);
 
@@ -60,21 +66,21 @@ test("saving the pill preference writes the plugin's own file and leaves ovcli.c
 
 test("a partial patch can allow explicit MCP remember again", async (t) => {
   const { base, preferencesPath } = await withRoutes(t);
-  const saved = await put(base, { disableMcpRemember: false });
+  const saved = await put(base, { mcpTools: "all" });
   assert.equal(saved.status, 200);
-  assert.deepEqual(saved.json, { ok: true, value: { showInputToggle: false, disableMcpRemember: false } });
-  assert.deepEqual(JSON.parse(await readFile(preferencesPath, "utf8")), { disableMcpRemember: false });
+  assert.deepEqual(saved.json, { ok: true, value: { showInputToggle: false, mcpTools: "all", subagentMode: "read-only", automationMode: "read-only" } });
+  assert.deepEqual(JSON.parse(await readFile(preferencesPath, "utf8")), { mcpTools: "all" });
 
   const read = await (await fetch(`${base}${PREFERENCES_PATH}`)).json();
-  assert.equal(read.value.disableMcpRemember, false);
+  assert.equal(read.value.mcpTools, "all");
   assert.equal(read.value.showInputToggle, false);
 });
 
 test("notifies the host after a save so the tool guard follows at once", async (t) => {
   const saved = [];
   const { base } = await withRoutes(t, { onPreferencesSaved: (preferences) => saved.push(preferences) });
-  await put(base, { disableMcpRemember: false });
-  assert.deepEqual(saved, [{ showInputToggle: false, disableMcpRemember: false }]);
+  await put(base, { mcpTools: "all" });
+  assert.deepEqual(saved, [{ showInputToggle: false, mcpTools: "all", subagentMode: "read-only", automationMode: "read-only" }]);
 });
 
 test("a save keeps keys the file already carries", async (t) => {
@@ -89,12 +95,38 @@ test("a save keeps keys the file already carries", async (t) => {
 
 test("invalid preference bodies are rejected without touching the file", async (t) => {
   const { base, preferencesPath } = await withRoutes(t);
-  for (const body of [{ showInputToggle: "yes" }, { disableMcpRemember: "yes" }, {}, { showInputToggle: true, other: 1 }, [true]]) {
+  for (const body of [{ showInputToggle: "yes" }, { disableMcpRemember: "yes" }, { mcpTools: "auto" }, { mcpTools: "all", disableMcpRemember: false }, { subagentMode: "auto" }, { automationMode: true }, {}, { showInputToggle: true, other: 1 }, [true]]) {
     const { status, json } = await put(base, body);
     assert.equal(status, 400, JSON.stringify(body));
     assert.equal(json.ok, false);
   }
   await assert.rejects(readFile(preferencesPath, "utf8"), { code: "ENOENT" });
+});
+
+test("the restricted-session defaults are saved and validated like the other preferences", async (t) => {
+  const { base, preferencesPath } = await withRoutes(t);
+  const saved = await put(base, { subagentMode: "off", automationMode: "full" });
+  assert.equal(saved.status, 200);
+  assert.deepEqual(saved.json, { ok: true, value: {
+    showInputToggle: false, mcpTools: "no-remember", subagentMode: "off", automationMode: "full",
+  } });
+  assert.deepEqual(JSON.parse(await readFile(preferencesPath, "utf8")), { subagentMode: "off", automationMode: "full" });
+
+  const read = await (await fetch(`${base}${PREFERENCES_PATH}`)).json();
+  assert.equal(read.value.subagentMode, "off");
+  assert.equal(read.value.automationMode, "full");
+});
+
+test("the boolean this replaced migrates to the level and is retired on the next save", async (t) => {
+  const { base, preferencesPath } = await withRoutes(t);
+  await mkdir(dirname(preferencesPath), { recursive: true });
+  await writeFile(preferencesPath, JSON.stringify({ disableMcpRemember: false }), "utf8");
+  const read = await (await fetch(`${base}${PREFERENCES_PATH}`)).json();
+  assert.equal(read.value.mcpTools, "all");
+
+  const saved = await put(base, { mcpTools: "no-remember" });
+  assert.equal(saved.status, 200);
+  assert.deepEqual(JSON.parse(await readFile(preferencesPath, "utf8")), { mcpTools: "no-remember" });
 });
 
 test("cross-origin writes are refused", async (t) => {
@@ -103,12 +135,98 @@ test("cross-origin writes are refused", async (t) => {
   assert.equal(status, 403);
 });
 
-test("an unreadable preference file falls back to the safe defaults", async (t) => {
+test("a damaged preference file is reported instead of read as defaults", async (t) => {
   const { base, preferencesPath } = await withRoutes(t);
-  await put(base, { showInputToggle: true });
-  await writeFile(preferencesPath, "{not json", "utf8");
+  await mkdir(dirname(preferencesPath), { recursive: true });
+  const damaged = '{"showInputToggle":true,"sessionModes":{"main":"off"}';
+  await writeFile(preferencesPath, damaged, "utf8");
+
+  const read = await fetch(`${base}${PREFERENCES_PATH}`);
+  assert.equal(read.status, 500);
+  assert.equal(read.headers.get("cache-control"), "no-store");
+  const readJson = await read.json();
+  assert.equal(readJson.ok, false);
+  assert.match(readJson.error, /unreadable/i);
+
+  const saved = await put(base, { showInputToggle: false });
+  assert.equal(saved.status, 500);
+  assert.equal(saved.json.ok, false);
+  assert.match(saved.json.error, /unreadable/i);
+
+  // The damaged bytes, including the stored off choice, are untouched.
+  assert.equal(await readFile(preferencesPath, "utf8"), damaged);
+  assert.deepEqual(await readdir(dirname(preferencesPath)), ["preferences.json"]);
+});
+
+test("non-object preference roots are unreadable too", async (t) => {
+  const { base, preferencesPath } = await withRoutes(t);
+  await mkdir(dirname(preferencesPath), { recursive: true });
+  for (const text of ["[]", "null", '"secret-value"']) {
+    await writeFile(preferencesPath, text, "utf8");
+    const read = await fetch(`${base}${PREFERENCES_PATH}`);
+    assert.equal(read.status, 500, text);
+    const json = await read.json();
+    assert.equal(json.ok, false);
+    assert.match(json.error, /preferences/i);
+    assert.ok(!json.error.includes("secret-value"));
+    const saved = await put(base, { showInputToggle: true });
+    assert.equal(saved.status, 500, text);
+    assert.equal(await readFile(preferencesPath, "utf8"), text);
+  }
+});
+
+test("a save keeps stored session modes and unknown root keys", async (t) => {
+  const { base, preferencesPath } = await withRoutes(t);
+  await mkdir(dirname(preferencesPath), { recursive: true });
+  const stored = {
+    showInputToggle: true,
+    sessionModes: { "session-a": "off", "session-b": "read-only" },
+    futureRoot: { keep: 1 },
+    disableMcpRemember: false,
+  };
+  await writeFile(preferencesPath, JSON.stringify(stored), "utf8");
+
+  const saved = await put(base, { showInputToggle: false });
+  assert.equal(saved.status, 200);
+  assert.deepEqual(JSON.parse(await readFile(preferencesPath, "utf8")), {
+    showInputToggle: false,
+    sessionModes: stored.sessionModes,
+    futureRoot: stored.futureRoot,
+    // Not touched by this patch: only writing mcpTools retires the boolean.
+    disableMcpRemember: false,
+  });
+});
+
+test("the retired boolean is an unknown preference on write but still migrates on read", async (t) => {
+  const { base, preferencesPath } = await withRoutes(t);
+  for (const body of [{ disableMcpRemember: true }, { disableMcpRemember: false }, { mcpTools: "all", disableMcpRemember: false }]) {
+    const { status, json } = await put(base, body);
+    assert.equal(status, 400, JSON.stringify(body));
+    assert.match(json.error, /unknown preference: disableMcpRemember/);
+  }
+  await assert.rejects(readFile(preferencesPath, "utf8"), { code: "ENOENT" });
+  assert.throws(() => parseUiPreferencesPatch({ disableMcpRemember: true }), /unknown preference: disableMcpRemember/);
+
+  await mkdir(dirname(preferencesPath), { recursive: true });
+  await writeFile(preferencesPath, JSON.stringify({ disableMcpRemember: true }), "utf8");
   const read = await (await fetch(`${base}${PREFERENCES_PATH}`)).json();
-  assert.deepEqual(read, { ok: true, value: { showInputToggle: false, disableMcpRemember: true } });
+  assert.equal(read.value.mcpTools, "no-remember");
+});
+
+test("the preferences file and its directory are private", { skip: process.platform === "win32" }, async (t) => {
+  const { base, preferencesPath } = await withRoutes(t);
+  const saved = await put(base, { showInputToggle: true });
+  assert.equal(saved.status, 200);
+  assert.equal((await stat(preferencesPath)).mode & 0o777, 0o600);
+  assert.equal((await stat(dirname(preferencesPath))).mode & 0o777, 0o700);
+
+  // A loosened file is replaced, not rewritten in place.
+  await chmod(preferencesPath, 0o644);
+  const before = await stat(preferencesPath);
+  await put(base, { showInputToggle: false });
+  const after = await stat(preferencesPath);
+  assert.equal(after.mode & 0o777, 0o600);
+  assert.notEqual(after.ino, before.ino);
 });
 
 test("the default file lives under the DSH home", () => {

@@ -4,18 +4,25 @@ import { execFileSync } from "node:child_process";
 import { createServer } from "node:http";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { makeManagerRoutes } from "../../lib/manager-api.js";
 
 const SOURCE_PATH = "/plugins/dsh-openviking-manager/api/peer-source";
 const WORKSPACES_PATH = "/plugins/dsh-openviking-manager/api/workspaces";
 
 async function withRoutes(t, ovcliPath, options = {}) {
+  const root = dirname(ovcliPath);
+  const ovconfPath = options.ovconfPath ?? join(root, "ov.conf");
+  const env = { DSH_HOME: join(root, "dsh"), OPENVIKING_HOME: join(root, "home"), OPENVIKING_STATE_DIR: join(root, "state"),
+    OPENVIKING_CLI_CONFIG_FILE: ovcliPath, OPENVIKING_CONFIG_FILE: ovconfPath, ...options.env };
   const routes = new Map(
-    makeManagerRoutes({ ovcliPath, env: options.env ?? {}, ...options }).map((route) => [route.path, route.handler]),
+    makeManagerRoutes({ ovcliPath, ovconfPath, ...options, env }).map((route) => [route.path, route.handler]),
   );
   const server = createServer((req, res) => {
-    const path = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    if (!url.searchParams.has("cwd")) url.searchParams.set("cwd", root);
+    req.url = url.pathname + url.search;
+    const path = url.pathname;
     const handler = routes.get(path);
     if (!handler) {
       res.writeHead(404).end();
@@ -82,7 +89,7 @@ test("saving the rule writes the DSH section and leaves the shared one alone", a
 
 test("a custom template list is stored as a list, and a bad one is refused", async (t) => {
   const { configPath, env } = await tempMachine(t);
-  await writeFile(configPath, JSON.stringify({ url: "http://127.0.0.1:8008", api_key: "k" }), "utf8");
+  await writeFile(configPath, JSON.stringify({ url: "http://127.0.0.1:8008", api_key: "dummy-private-key" }), "utf8");
   const base = await withRoutes(t, configPath, { env });
 
   const saved = await call(base, SOURCE_PATH, { method: "PUT", body: { peerSource: ["{git_remote}", "team-{dir}"] } });
@@ -93,7 +100,11 @@ test("a custom template list is stored as a list, and a bad one is refused", asy
   const before = await readFile(configPath, "utf8");
   const refused = await call(base, SOURCE_PATH, { method: "PUT", body: { peerSource: ["team-{nope}"] } });
   assert.equal(refused.status, 400);
-  assert.match(refused.json.error, /unknown peer\.source placeholder/);
+  assert.equal(refused.json.ok, false);
+  assert.equal(refused.json.error, "Unable to save the peer source rule");
+  assert.equal(Object.hasOwn(refused.json, "value"), false);
+  assert.equal(JSON.stringify(refused.json).includes("dummy-private-key"), false);
+  assert.equal(JSON.stringify(refused.json).includes("{nope}"), false);
   assert.equal(await readFile(configPath, "utf8"), before, "a rejected rule never reaches the file");
 });
 

@@ -10,6 +10,8 @@ node_modules/
 .DS_Store
 graphify-out/
 docs/local/
+# Implementation specs belong under docs/local/specs/, never in version control.
+docs/specs/
 
 # Playwright browser cache (never commit downloaded browsers)
 ms-playwright/

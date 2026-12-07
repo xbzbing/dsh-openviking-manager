@@ -1,5 +1,6 @@
 import { readOvcliObject, writeOvcliObject } from "./ovcli-config.js";
-import { harnessSection, pluginSection } from "./recall-scope.js";
+import { pluginSection } from "./recall-scope.js";
+import { readOfficialPeerSource, resolveOfficialPeerSource, type OfficialSettingsOptions, type OfficialSource } from "./official-settings.js";
 
 /** Config-face editing for `peer.source`, the knob that decides *which*
  * directories share one memory namespace.
@@ -28,7 +29,7 @@ import { harnessSection, pluginSection } from "./recall-scope.js";
  * above this file and are reported by `readMemoryProject`, not merged here. */
 
 export type PeerSourceKey = "git" | "git-directory" | "cwd" | "none";
-export type PeerSourceOrigin = "env" | "workspace" | "plugin.dsh" | "plugin" | "default";
+export type PeerSourceOrigin = OfficialSource;
 
 export const PEER_SOURCE_ENV = "OPENVIKING_PEER_SOURCE";
 export const DEFAULT_PEER_SOURCE_KEY: PeerSourceKey = "git";
@@ -70,6 +71,8 @@ export interface PeerSourceView {
   /** The effective templates, in the order the official loader tries them. */
   templates: string[];
   origin: PeerSourceOrigin;
+  /** The actual official resolver accepted a configured value, not a default. */
+  configured: boolean;
   /** Raw env value when the environment is the effective layer. */
   envOverride: string;
   /** Raw value another harness left in the shared `plugin` section, if any. */
@@ -131,29 +134,12 @@ export function effectivePeerSource(
   config: Record<string, unknown>,
   env: Record<string, string | undefined> = {},
   workspace?: { value: unknown; layer: string },
-): { templates: string[]; origin: PeerSourceOrigin; envOverride: string; sharedValue: string } {
+  options: Omit<OfficialSettingsOptions, "workspace"> = {},
+): { templates: string[]; origin: PeerSourceOrigin; configured: boolean; envOverride: string; sharedValue: string } {
   const sharedValue = describePeerSource(peerSourceIn(pluginSection(config)));
-  const rawEnv = env[PEER_SOURCE_ENV]?.trim() ?? "";
-  if (rawEnv !== "") {
-    return { templates: peerSourceTemplates(rawEnv), origin: "env", envOverride: rawEnv, sharedValue };
-  }
-  if (workspace !== undefined) {
-    return { templates: peerSourceTemplates(workspace.value), origin: "workspace", envOverride: "", sharedValue };
-  }
-  const fromHarness = peerSourceIn(harnessSection(config));
-  if (fromHarness !== undefined) {
-    return { templates: peerSourceTemplates(fromHarness), origin: "plugin.dsh", envOverride: "", sharedValue };
-  }
-  const fromShared = peerSourceIn(pluginSection(config));
-  if (fromShared !== undefined) {
-    return { templates: peerSourceTemplates(fromShared), origin: "plugin", envOverride: "", sharedValue };
-  }
-  return {
-    templates: PEER_SOURCE_TEMPLATES[DEFAULT_PEER_SOURCE_KEY],
-    origin: "default",
-    envOverride: "",
-    sharedValue,
-  };
+  const resolved = resolveOfficialPeerSource(config, env, { ...options, workspace: workspace === undefined ? {} : { "peer.source": workspace } });
+  return { templates: resolved.templates, origin: resolved.source, configured: resolved.configured,
+    envOverride: resolved.source === "env" ? env[PEER_SOURCE_ENV]?.trim() ?? "" : "", sharedValue };
 }
 
 /** Validate a submitted choice or template list. Returns the JSON value to
@@ -200,16 +186,19 @@ export function normalizePeerSource(value: unknown): string | string[] {
 
 export async function peerSourceView(
   path: string,
-  options: { env?: Record<string, string | undefined>; workspace?: { value: unknown; layer: string } } = {},
+  options: Omit<OfficialSettingsOptions, "workspace"> & { env?: Record<string, string | undefined>; workspace?: { value: unknown; layer: string } } = {},
 ): Promise<PeerSourceView> {
   const env = options.env ?? process.env;
   const config = await readOvcliObject(path);
-  const effective = effectivePeerSource(config, env, options.workspace);
+  const resolved = await readOfficialPeerSource(config, env, { ...options, workspace: options.workspace === undefined ? {} : { "peer.source": options.workspace } });
+  const effective = { templates: resolved.templates, origin: resolved.source, configured: resolved.configured,
+    envOverride: resolved.source === "env" ? env[PEER_SOURCE_ENV]?.trim() ?? "" : "", sharedValue: describePeerSource(peerSourceIn(pluginSection(config))) };
   const choice = choiceOf(effective.templates);
   const draft: PeerSourceView = {
     choice,
     templates: effective.templates,
     origin: effective.origin,
+    configured: effective.configured,
     envOverride: effective.envOverride,
     sharedValue: effective.sharedValue,
     recommended: PRODUCT_PEER_SOURCE,

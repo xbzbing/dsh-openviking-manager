@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test, expect } from "@playwright/test";
+import { bindFixtureCwd, managerFixtureOptions } from "../fixtures/manager-env.mjs";
 
 const root = fileURLToPath(new URL("../..", import.meta.url));
 
@@ -16,9 +17,19 @@ async function describedReason(toggle) {
   });
 }
 
+const pill = (page) => page.getByRole("button", { name: "Toggle OpenViking memory for this session" });
+
+/** One control: the pill opens the platform mode menu and a row is the only
+ * thing that writes. Picking the mode already in effect sends nothing. */
+async function chooseMode(page, label) {
+  await pill(page).click();
+  await page.getByRole("menuitem", { name: label, exact: true }).click();
+}
+
 async function startManagerFixture({
   openVikingUrl = "http://127.0.0.1:8008",
   sessionToggleGetDelayMs = 0,
+  beforeSessionToggleGet,
   showInputToggle,
   sessionGateStatus = () => ({ available: true, kind: "flow" }),
 } = {}) {
@@ -36,7 +47,7 @@ async function startManagerFixture({
   if (showInputToggle !== undefined) await writeFile(preferencesPath, JSON.stringify({ showInputToggle }), "utf8");
   const script = await readFile(join(root, "lib", "standalone.js"));
   const api = await import(join(root, "lib", "manager-api.js"));
-  const routes = new Map(api.makeManagerRoutes({ ovcliPath: configPath, preferencesPath, sessionGateStatus }).map((route) => [route.path, route.handler]));
+  const routes = new Map(api.makeManagerRoutes(managerFixtureOptions(directory, { ovcliPath: configPath, preferencesPath, sessionGateStatus })).map((route) => [route.path, route.handler]));
   const server = createServer(async (req, res) => {
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
     if (url.pathname === "/") {
@@ -49,8 +60,12 @@ async function startManagerFixture({
       res.end(script);
       return;
     }
+    bindFixtureCwd(req, url, directory);
     const handler = routes.get(url.pathname);
     if (handler) {
+      if (url.pathname.endsWith("/session-toggle") && req.method === "GET" && beforeSessionToggleGet) {
+        await beforeSessionToggleGet();
+      }
       if (url.pathname.endsWith("/session-toggle") && req.method === "GET" && sessionToggleGetDelayMs > 0) {
         await new Promise((resolve) => setTimeout(resolve, sessionToggleGetDelayMs));
       }
@@ -148,20 +163,32 @@ test("shows the plugin version tag and GitHub repository with a manual update ch
 });
 
 test("keeps the toggle unavailable while its initial state read is pending", async ({ page }) => {
-  const fixture = await startManagerFixture({ sessionToggleGetDelayMs: 250, showInputToggle: true });
+  let releaseGet;
+  let observedGet;
+  const pendingGet = new Promise(resolve => { releaseGet = resolve; });
+  const getStarted = new Promise(resolve => { observedGet = resolve; });
+  const fixture = await startManagerFixture({
+    showInputToggle: true,
+    beforeSessionToggleGet: () => { observedGet(); return pendingGet; },
+  });
   try {
     await page.goto(fixture.url);
+    // Keep the actual GET pending until its unconfirmed state is asserted;
+    // a fixed delay can expire before the browser/test gets CPU time.
+    await getStarted;
     const toggle = page.getByRole("button", { name: "Toggle OpenViking memory for this session" });
     await expect(toggle).toHaveAttribute("aria-disabled", "true");
-    await expect(toggle).not.toHaveAttribute("aria-pressed");
+    await expect(toggle).toHaveAttribute("data-mode", "unknown");
     await expect(toggle).not.toHaveClass(/ovm-ovToggleOff/);
+    releaseGet();
     await expect(toggle).toHaveAttribute("aria-disabled", "false");
-    await expect(toggle).toHaveAttribute("aria-pressed", "true");
+    await expect(toggle).toHaveAttribute("data-mode", /^(full|read-only)$/);
 
-    await toggle.click();
+    await chooseMode(page, "Off");
 
-    await expect(toggle).toHaveAttribute("aria-pressed", "false");
+    await expect(toggle).toHaveAttribute("data-mode", "off");
   } finally {
+    releaseGet();
     await fixture.close();
   }
 });
@@ -186,7 +213,7 @@ test("disables an unavailable session gate without claiming the stored off state
     const toggle = page.getByRole("button", { name: "Toggle OpenViking memory for this session" });
     await expect(toggle).toHaveAttribute("aria-busy", "false");
     await expect(toggle).toHaveAttribute("aria-disabled", "true");
-    await expect(toggle).not.toHaveAttribute("aria-pressed");
+    await expect(toggle).toHaveAttribute("data-mode", "unknown");
     await expect(toggle).not.toHaveClass(/ovm-ovToggleOff/);
     expect(await describedReason(toggle)).toMatch(/unavailable/);
     await expect(toggle).toHaveAttribute("data-ovm-tip", /cannot confirm/);
@@ -236,12 +263,12 @@ test("keeps the last confirmed state while a PUT is pending and never shows off 
     await page.goto(fixture.url);
     const toggle = page.getByRole("button", { name: "Toggle OpenViking memory for this session" });
     await expect(toggle).toHaveAttribute("aria-disabled", "false");
-    await expect(toggle).toHaveAttribute("aria-pressed", "true");
+    await expect(toggle).toHaveAttribute("data-mode", /^(full|read-only)$/);
     available = false;
     const rejected = page.waitForResponse((response) => response.url().endsWith("/session-toggle") && response.request().method() === "PUT");
-    await toggle.click();
+    await chooseMode(page, "Off");
     await expect(toggle).toHaveAttribute("aria-busy", "true");
-    await expect(toggle).toHaveAttribute("aria-pressed", "true");
+    await expect(toggle).toHaveAttribute("data-mode", /^(full|read-only)$/);
     await expect(toggle).not.toHaveClass(/ovm-ovToggleOff/);
     // Refocusing during this write must not replace it with a state read.
     let readsDuringPut = 0;
@@ -255,7 +282,7 @@ test("keeps the last confirmed state while a PUT is pending and never shows off 
     expect(await response.json()).toMatchObject({ ok: false, code: "session-gate-unavailable", value: { enabled: true, available: false } });
     await expect(toggle).toHaveAttribute("aria-busy", "false");
     await expect(toggle).toHaveAttribute("aria-disabled", "true");
-    await expect(toggle).not.toHaveAttribute("aria-pressed");
+    await expect(toggle).toHaveAttribute("data-mode", "unknown");
     await expect(toggle).not.toHaveClass(/ovm-ovToggleOff/);
     expect(await describedReason(toggle)).toMatch(/unavailable/);
     expect(readsDuringPut).toBe(0);
@@ -271,23 +298,23 @@ test("a transport failure during a write stays retryable instead of becoming una
     await page.goto(fixture.url);
     const toggle = page.getByRole("button", { name: "Toggle OpenViking memory for this session" });
     await expect(toggle).toHaveAttribute("aria-disabled", "false");
-    await expect(toggle).toHaveAttribute("aria-pressed", "true");
+    await expect(toggle).toHaveAttribute("data-mode", /^(full|read-only)$/);
     await page.route("**/session-toggle", (route) => route.request().method() === "PUT"
       ? route.fulfill({ status: 500, contentType: "text/html", body: "<html>upstream boom</html>" })
       : route.continue());
-    await toggle.click();
+    await chooseMode(page, "Off");
     await expect(toggle).toHaveAttribute("aria-busy", "false");
     // A transient 500 must not disable the pill or claim the gate is gone.
     await expect(toggle).toHaveAttribute("aria-disabled", "false");
-    await expect(toggle).toHaveAttribute("aria-pressed", "true");
+    await expect(toggle).toHaveAttribute("data-mode", /^(full|read-only)$/);
     await expect(toggle).toHaveAttribute("data-ovm-tip", /Unable to update/);
     expect(await describedReason(toggle)).toMatch(/Unable to update/);
     await expect(page.locator("body")).not.toContainText("upstream boom");
     // The same pill retries and confirms the real state again.
     await page.unroute("**/session-toggle");
-    await toggle.click();
+    await chooseMode(page, "Off");
     await expect(toggle).toHaveAttribute("aria-busy", "false");
-    await expect(toggle).toHaveAttribute("aria-pressed", "false");
+    await expect(toggle).toHaveAttribute("data-mode", "off");
     await expect(toggle).toHaveAttribute("data-ovm-tip", /is off/);
   } finally {
     await fixture.close();
@@ -310,7 +337,7 @@ test("a transient read failure says it could not read instead of claiming the ga
     const toggle = page.getByRole("button", { name: "Toggle OpenViking memory for this session" });
     await expect(toggle).toHaveAttribute("aria-busy", "false");
     await expect(toggle).toHaveAttribute("aria-disabled", "true");
-    await expect(toggle).not.toHaveAttribute("aria-pressed");
+    await expect(toggle).toHaveAttribute("data-mode", "unknown");
     expect(await describedReason(toggle)).toMatch(/Could not read/);
     expect(await describedReason(toggle)).not.toMatch(/unavailable/);
     await expect(toggle).toHaveAttribute("data-ovm-tip", /Could not read/);
@@ -321,7 +348,7 @@ test("a transient read failure says it could not read instead of claiming the ga
     await page.evaluate(() => window.dispatchEvent(new Event("focus")));
     await focusRead;
     await expect(toggle).toHaveAttribute("aria-disabled", "false");
-    await expect(toggle).toHaveAttribute("aria-pressed", "true");
+    await expect(toggle).toHaveAttribute("data-mode", /^(full|read-only)$/);
     await expect(toggle).toHaveAttribute("data-ovm-tip", /is on/);
   } finally {
     await fixture.close();
@@ -339,7 +366,7 @@ for (const [label, available] of [["missing", undefined], ["string", "true"], ["
       const toggle = page.getByRole("button", { name: "Toggle OpenViking memory for this session" });
       await expect(toggle).toHaveAttribute("aria-busy", "false");
       await expect(toggle).toHaveAttribute("aria-disabled", "true");
-      await expect(toggle).not.toHaveAttribute("aria-pressed");
+      await expect(toggle).toHaveAttribute("data-mode", "unknown");
       await expect(toggle).not.toHaveClass(/ovm-ovToggleOff/);
       expect(await describedReason(toggle)).toMatch(/unavailable/);
       await expect(toggle).not.toHaveAttribute("data-ovm-tip", /private diagnostic|keep-this-secret/);
@@ -364,7 +391,7 @@ test("explains an unavailable gate in Chinese without claiming memory is off", a
     const toggle = page.getByRole("button", { name: "切换本会话的 OpenViking 记忆开关" });
     await expect(toggle).toHaveAttribute("aria-busy", "false");
     await expect(toggle).toHaveAttribute("aria-disabled", "true");
-    await expect(toggle).not.toHaveAttribute("aria-pressed");
+    await expect(toggle).toHaveAttribute("data-mode", "unknown");
     expect(await describedReason(toggle)).toMatch(/开关不可用，无法确认记忆已关闭/);
     await expect(toggle).toHaveAttribute("data-ovm-tip", /开关不可用/);
   } finally {
@@ -396,18 +423,21 @@ test("rechecks availability on window focus and visibility, then confirms the cu
     await page.evaluate(() => window.dispatchEvent(new Event("focus")));
     await focusRead;
     await expect(toggle).toHaveAttribute("aria-disabled", "false");
-    await expect(toggle).toHaveAttribute("aria-pressed", "true");
-    // Recovered pills remain keyboard-operable.
+    await expect(toggle).toHaveAttribute("data-mode", "full");
+    // Recovered pills remain keyboard-operable: Space opens the mode menu and
+    // a row applies the choice, so the keyboard path never skips the menu.
     await toggle.focus();
     await page.keyboard.press("Space");
-    await expect(toggle).toHaveAttribute("aria-pressed", "false");
+    await expect(page.getByRole("menu")).toBeVisible();
+    await page.getByRole("menuitem", { name: "Off", exact: true }).click();
+    await expect(toggle).toHaveAttribute("data-mode", "off");
     available = false;
     const visibilityRead = page.waitForRequest((request) => request.method() === "GET" && request.url().includes("/session-toggle?"));
     await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
     await visibilityRead;
     await expect(toggle).toHaveAttribute("aria-busy", "false");
     await expect(toggle).toHaveAttribute("aria-disabled", "true");
-    await expect(toggle).not.toHaveAttribute("aria-pressed");
+    await expect(toggle).toHaveAttribute("data-mode", "unknown");
     await expect(toggle).not.toHaveClass(/ovm-ovToggleOff/);
   } finally {
     await fixture.close();
@@ -434,9 +464,11 @@ test("shows the session state as a color marker with the detail on hover", async
       return { content: style.content, opacity: style.opacity };
     });
 
-    // The pill carries only the plugin name; state is a color, not a word.
-    await expect(toggle).toHaveText("OpenViking");
-    await expect(toggle).toHaveAttribute("aria-pressed", "true");
+    // One pill names the plugin; the dot is the only visual signal for the
+    // mode, which the menu and the described hint name in words.
+    await expect(toggle.locator(".ovm-ovToggleLabel")).toHaveText("OpenViking");
+    await expect(toggle.locator(".ovm-ovToggleModeLabel")).toHaveCount(0);
+    await expect(toggle).toHaveAttribute("data-mode", "full");
     expect(await dotColor()).toBe("rgb(31, 138, 112)");
     expect((await tooltip()).opacity).toBe("0");
 
@@ -444,10 +476,16 @@ test("shows the session state as a color marker with the detail on hover", async
     await expect.poll(async () => (await tooltip()).opacity).toBe("1");
     expect((await tooltip()).content).toContain("OpenViking memory is on for this session");
 
-    await toggle.click();
-    await expect(toggle).toHaveAttribute("aria-pressed", "false");
+    await chooseMode(page, "Off");
+    await expect(toggle).toHaveAttribute("data-mode", "off");
     await expect(toggle).toHaveClass(/ovm-ovToggleOff/);
     expect(await dotColor()).toBe("rgb(154, 165, 177)");
+    // Off is a short dash, not a smaller grey circle: shape alone tells the
+    // three modes apart, so the marker is not colour-only.
+    expect(await toggle.locator(".ovm-ovToggleDot").evaluate((element) => {
+      const style = getComputedStyle(element);
+      return { width: style.width, height: style.height, radius: style.borderTopLeftRadius };
+    })).toEqual({ width: "7px", height: "2px", radius: "1px" });
     await toggle.hover();
     await expect.poll(async () => (await tooltip()).content).toContain("OpenViking memory is off for this session");
   } finally {
@@ -492,6 +530,32 @@ test("collapses the toggle to a dot when the screen or the composer row gets nar
   }
 });
 
+test("read-only mode is a hollow dot, not a label, in a compact composer pill", async ({ page }) => {
+  const fixture = await startManagerFixture({ showInputToggle: true });
+  await page.route("**/session-toggle**", route => route.fulfill({ json: { ok: true, value: {
+    sessionId: "standalone-session", enabled: true, available: true, mode: "read-only", canRead: true, canWrite: false,
+  } } }));
+  try {
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await page.goto(fixture.url);
+    const toggle = page.getByRole("button", { name: "Toggle OpenViking memory for this session" });
+    const dot = toggle.locator(".ovm-ovToggleDot");
+    // The mode is styling only: a hollow ring, never "Read-only" text.
+    await expect(toggle).toHaveAttribute("data-mode", "read-only");
+    await expect(toggle).not.toContainText("Read-only");
+    expect(await dot.evaluate(element => {
+      const style = getComputedStyle(element);
+      return { background: style.backgroundColor, border: style.borderTopStyle };
+    })).toEqual({ background: "rgba(0, 0, 0, 0)", border: "solid" });
+    await expect(toggle).toHaveAccessibleDescription(/read-only.*reading on.*writing off/i);
+    await page.addStyleTag({ content: "#root{container-type:inline-size;width:380px}" });
+    await expect(toggle.locator(".ovm-ovToggleLabel")).toBeHidden();
+    expect(Math.round((await toggle.boundingBox()).width)).toBe(28);
+    await page.locator("#root").evaluate(element => { element.style.width = "900px"; });
+    await expect(toggle.locator(".ovm-ovToggleLabel")).toBeVisible();
+  } finally { await fixture.close(); }
+});
+
 test("hides the composer pill by default and shows it once the setting turns it on", async ({ page }) => {
   const fixture = await startManagerFixture();
   try {
@@ -528,22 +592,68 @@ test("hides the composer pill by default and shows it once the setting turns it 
 });
 
 
-test("blocks MCP remember by default and can allow it from the configuration page", async ({ page }) => {
+test("restricted session defaults are editable, saved, and kept across a reload", async ({ page }) => {
   const fixture = await startManagerFixture();
   try {
     await page.goto(fixture.url);
-    const card = page.getByRole("region", { name: "MCP remember" });
-    const allow = card.getByRole("tab", { name: "Allow" });
-    const block = card.getByRole("tab", { name: "Block" });
-    await expect(block).toHaveAttribute("aria-selected", "true");
+    const card = page.getByRole("region", { name: "Restricted sessions" });
+    const subagent = card.getByRole("button", { name: "Subagent sessions" });
+    const automation = card.getByRole("button", { name: "Automation tasks" });
+    // Each control keeps a visible label and its own explanation; the choice
+    // alone does not say which session kind it governs.
+    await expect(card.getByText("Subagent sessions", { exact: true })).toBeVisible();
+    await expect(card.getByText("Automation tasks", { exact: true })).toBeVisible();
+    await expect(card.getByText(/Read-only by default/)).toHaveCount(2);
+    // Both default to read-only; loading the page writes nothing.
+    await expect(subagent).toHaveAttribute("data-value", "read-only");
+    await expect(automation).toHaveAttribute("data-value", "read-only");
 
-    await allow.click();
-    await expect(card.getByRole("status")).toHaveText("MCP remember setting saved.");
-    expect(JSON.parse(await readFile(fixture.preferencesPath, "utf8"))).toEqual({ disableMcpRemember: false });
+    await subagent.click();
+    await page.getByRole("menuitem", { name: "Off", exact: true }).click();
+    await expect(card.getByRole("status")).toHaveText("Restricted session setting saved.");
+    await expect(subagent).toHaveAttribute("data-value", "off");
+    expect(JSON.parse(await readFile(fixture.preferencesPath, "utf8"))).toEqual({ subagentMode: "off", automationMode: "read-only" });
 
-    // The stored policy survives a reload.
     await page.reload();
-    await expect(page.getByRole("region", { name: "MCP remember" }).getByRole("tab", { name: "Allow" })).toHaveAttribute("aria-selected", "true");
+    const reloaded = page.getByRole("region", { name: "Restricted sessions" });
+    await expect(reloaded.getByRole("button", { name: "Subagent sessions" })).toHaveAttribute("data-value", "off");
+    await expect(reloaded.getByRole("button", { name: "Automation tasks" })).toHaveAttribute("data-value", "read-only");
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("limits the MCP tools from the configuration page, defaulting to no remember", async ({ page }) => {
+  const fixture = await startManagerFixture();
+  try {
+    await page.goto(fixture.url);
+    const card = page.getByRole("region", { name: "MCP tools" });
+    const level = card.getByRole("button", { name: "OpenViking MCP tools the model may call" });
+    await expect(level).toHaveAttribute("data-value", "no-remember");
+    await expect(level).toContainText("No remember");
+    // The trigger is a menu button, and the current value is part of its name
+    // instead of being visible text only.
+    await expect(level).toHaveAccessibleName("OpenViking MCP tools the model may call: No remember");
+    // A collapsed menu button opens from the keyboard.
+    await level.focus();
+    await page.keyboard.press("ArrowDown");
+    await expect(page.getByRole("menu")).toBeVisible();
+    await page.keyboard.press("Enter");
+    await expect(page.getByRole("menu")).toHaveCount(0);
+    // Closing the list must not silently pick a row.
+    await expect(level).toHaveAttribute("data-value", "no-remember");
+    // The card says the automatic pipeline is HTTP, not MCP.
+    await expect(card.getByText(/long-term memory does not depend on MCP/)).toBeVisible();
+
+    await level.click();
+    await page.getByRole("menuitem", { name: "Read-only", exact: true }).click();
+    await expect(card.getByRole("status")).toHaveText("MCP tools setting saved.");
+    await expect(level).toHaveAttribute("data-value", "read-only");
+    expect(JSON.parse(await readFile(fixture.preferencesPath, "utf8"))).toEqual({ mcpTools: "read-only" });
+
+    // The stored level survives a reload.
+    await page.reload();
+    await expect(page.getByRole("region", { name: "MCP tools" }).getByRole("button", { name: "OpenViking MCP tools the model may call" })).toHaveAttribute("data-value", "read-only");
   } finally {
     await fixture.close();
   }

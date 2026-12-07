@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test, expect } from "@playwright/test";
+import { bindFixtureCwd, managerFixtureOptions } from "../fixtures/manager-env.mjs";
 
 const root = fileURLToPath(new URL("../..", import.meta.url));
 
@@ -16,7 +17,7 @@ async function startTuningFixture({ restartMemoryPlugin, initialConfig, env } = 
   const api = await import(join(root, "lib", "manager-api.js"));
   const options = { ovcliPath: configPath, env: env ?? {}, preferencesPath: join(directory, "preferences.json") };
   if (restartMemoryPlugin) options.restartMemoryPlugin = restartMemoryPlugin;
-  const routes = new Map(api.makeManagerRoutes(options).map((route) => [route.path, route.handler]));
+  const routes = new Map(api.makeManagerRoutes(managerFixtureOptions(directory, options)).map((route) => [route.path, route.handler]));
   const server = createServer((req, res) => {
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
     if (url.pathname === "/") {
@@ -29,6 +30,7 @@ async function startTuningFixture({ restartMemoryPlugin, initialConfig, env } = 
       res.end(script);
       return;
     }
+    bindFixtureCwd(req, url, directory);
     const handler = routes.get(url.pathname);
     if (handler) return handler(req, res);
     res.writeHead(404).end();
@@ -50,7 +52,7 @@ async function startTuningFixture({ restartMemoryPlugin, initialConfig, env } = 
   };
 }
 
-const tuningPanel = (page) => page.locator("details.ovm-tuning");
+const tuningPanel = (page) => page.getByRole("region", { name: "Recall tuning" }).locator("details");
 
 /** The panel starts collapsed like the recovery one; open it before touching the fields. */
 async function expandTuning(page) {
@@ -77,22 +79,21 @@ test("recall tuning writes the official keys and reloads the plugin", async ({ p
     // The panel is collapsed by default, like "Recover or initialize access".
     await expect(tuningPanel(page)).not.toHaveAttribute("open", "");
     await expandTuning(page);
-    // A pinned key loads into its field; an untouched one keeps the empty box
-    // with the default it would be initialised to as the placeholder.
+    // A pinned key loads into its field; an untouched one keeps an empty box.
+    // Every field spells out the effective value and the official default the
+    // same way the commit card does.
     await expect(page.getByLabel("Recall score threshold")).toHaveValue("0.5");
-    await expect(page.getByLabel("Recall score threshold")).toHaveAttribute("placeholder", "default: 0.5");
-    await expect(page.getByLabel("Maximum injected items")).toHaveAttribute("placeholder", "default: 10");
-    await expect(page.getByLabel("Query expansion")).toHaveValue("off");
+    await expect(page.getByText("Official default: 0.5", { exact: true })).toBeVisible();
+    await expect(page.getByText("Official default: 10", { exact: true })).toBeVisible();
+    await expect(page.getByLabel("Query expansion")).toHaveAttribute("data-value", "off");
     await expect(page.getByLabel("Excluded URIs")).toHaveValue("");
     // The request timeout is a pinned knob that loads its product default.
     await expect(page.getByLabel("Request timeout (ms)")).toHaveValue("15000");
-    await expect(page.getByLabel("Recall search timeout (ms)")).toHaveAttribute("placeholder", "default: 0");
-    // The card warns up front that saving triggers an automatic reload.
-    await expect(page.getByText("Saving these keys reloads the official memory plugin")).toBeVisible();
-
+    await expect(page.getByText("Official default: 0", { exact: true })).toBeVisible();
     await page.getByLabel("Recall score threshold").fill("0.62");
     await page.getByLabel("Maximum injected items").fill("6");
-    await page.getByLabel("Query expansion").selectOption("off");
+    await page.getByLabel("Query expansion").click();
+    await page.getByRole("menuitem", { name: "Off", exact: true }).click();
     await page.getByLabel("Excluded URIs").fill("viking://user/xubingzhen/skills\nviking://resources\n");
     await page.getByLabel("Request timeout (ms)").fill("12000");
     await page.getByLabel("Recall search timeout (ms)").fill("2000");
@@ -135,7 +136,7 @@ test("a fresh config is initialised to the plugin defaults on one reload", async
     await page.goto(fixture.url);
     await expandTuning(page);
     await expect(page.getByLabel("Recall score threshold")).toHaveValue("0.5");
-    await expect(page.getByLabel("Query expansion")).toHaveValue("off");
+    await expect(page.getByLabel("Query expansion")).toHaveAttribute("data-value", "off");
     await expect(page.getByLabel("Request timeout (ms)")).toHaveValue("15000");
     await expect.poll(() => restarts).toBe(1);
     await expect(page.getByRole("status")).toContainText("The official memory plugin reloaded. The new setting is active.");
@@ -154,7 +155,7 @@ test("a fresh config is initialised to the plugin defaults on one reload", async
     // and no further reload to ask for.
     await page.reload();
     await expect(page.getByLabel("Recall score threshold")).toHaveValue("0.5");
-    await expect(page.getByLabel("Query expansion")).toHaveValue("off");
+    await expect(page.getByLabel("Query expansion")).toHaveAttribute("data-value", "off");
     await expect(page.getByLabel("Request timeout (ms)")).toHaveValue("15000");
     await expect.poll(() => restarts).toBe(1);
     await expect(page.getByRole("alert")).toHaveCount(0);
@@ -212,14 +213,15 @@ test("clearing a field restores that knob's default: the product one, or the off
     // A configured key loads into its field instead of the placeholder.
     await expect(page.getByLabel("Recall score threshold")).toHaveValue("0.62");
     await expect(page.getByLabel("Maximum injected items")).toHaveValue("6");
-    await expect(page.getByLabel("Query expansion")).toHaveValue("off");
+    await expect(page.getByLabel("Query expansion")).toHaveAttribute("data-value", "off");
     await expect(page.getByLabel("Excluded URIs")).toHaveValue("viking://user/xubingzhen/skills");
     await expect(page.getByLabel("Request timeout (ms)")).toHaveValue("12000");
     await expect(page.getByLabel("Recall search timeout (ms)")).toHaveValue("2000");
 
     await page.getByLabel("Recall score threshold").fill("");
     await page.getByLabel("Maximum injected items").fill("");
-    await page.getByLabel("Query expansion").selectOption("auto");
+    await page.getByLabel("Query expansion").click();
+    await page.getByRole("menuitem", { name: "Automatic", exact: true }).click();
     await page.getByLabel("Excluded URIs").fill("");
     await page.getByLabel("Request timeout (ms)").fill("");
     await page.getByLabel("Recall search timeout (ms)").fill("");
@@ -264,7 +266,7 @@ test("an env-configured knob is read-only and warns about the override", async (
     // Only the overridden field locks; the rest of the form stays editable,
     // and the pinned expansion is initialised as usual.
     await expect(page.getByLabel("Maximum injected items")).toBeEnabled();
-    await expect(page.getByLabel("Query expansion")).toHaveValue("off");
+    await expect(page.getByLabel("Query expansion")).toHaveAttribute("data-value", "off");
   } finally {
     await fixture.close();
   }
@@ -282,14 +284,14 @@ test("renders the recall tuning section in Simplified Chinese", async ({ page })
   try {
     await page.goto(fixture.url);
     await expect(page.getByRole("heading", { name: "召回调优" })).toBeVisible();
-    await expect(tuningPanel(page)).not.toHaveAttribute("open", "");
-    await expandTuning(page);
-    await expect(page.getByLabel("召回分数阈值")).toHaveAttribute("placeholder", "默认：0.5");
-    await expect(page.getByLabel("单次注入条数上限")).toHaveAttribute("placeholder", "默认：10");
+    const chinesePanel = page.locator("details.ovm-tuning", { has: page.getByRole("heading", { name: "召回调优" }) });
+    await expect(chinesePanel).not.toHaveAttribute("open", "");
+    await chinesePanel.locator("summary").click();
+    await expect(page.getByLabel("召回分数阈值")).toHaveAttribute("placeholder", "继承其他层（留空）");
+    await expect(page.getByLabel("单次注入条数上限")).toHaveAttribute("placeholder", "继承其他层（留空）");
     await expect(page.getByLabel("召回分数阈值")).toHaveValue("0.5");
     await expect(page.getByLabel("排除的 URI")).toBeVisible();
     await expect(page.getByRole("button", { name: "保存召回调优" })).toBeVisible();
-    await expect(page.getByText("保存这些键同样会自动重新加载官方记忆插件")).toBeVisible();
   } finally {
     await fixture.close();
   }
@@ -325,6 +327,37 @@ test("an unrelated save never copies an env-overridden value into plugin.dsh", a
     const stored = JSON.parse(await readFile(fixture.configPath, "utf8"));
     expect(stored.plugin.dsh.recallLimit).toBe(6);
     expect(stored.plugin.dsh.scoreThreshold).toBe(undefined);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("warns that saving these keys reloads the plugin until the draft is saved", async ({ page }) => {
+  const fixture = await startTuningFixture({
+    restartMemoryPlugin: async () => ({ restarted: true, count: 1 }),
+    // Every product default is already pinned, so a clean draft writes nothing
+    // and the only reload in this test comes from the save under test.
+    initialConfig: {
+      plugin: {
+        recallPeerScope: "actor", scoreThreshold: 0.5, recallQueryExpansion: "off", timeoutMs: 15000,
+        peerSource: ["{git_remote}", "{git_root}", "{cwd}"],
+      },
+    },
+  });
+  try {
+    await page.goto(fixture.url);
+    await expandTuning(page);
+    const notice = page.getByText(/Saving these keys reloads the official memory plugin/);
+    // Nothing to save: the card does not warn about a reload it will not do.
+    await expect(notice).toHaveCount(0);
+
+    await page.getByLabel("Maximum injected items").fill("6");
+    await expect(notice).toBeVisible();
+
+    await page.getByRole("button", { name: "Save recall tuning" }).click();
+    await expect(page.getByRole("status")).toContainText("The official memory plugin reloaded. The new setting is active.");
+    // The saved view clears the draft, so the reminder disappears with it.
+    await expect(notice).toHaveCount(0);
   } finally {
     await fixture.close();
   }

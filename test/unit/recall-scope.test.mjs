@@ -164,6 +164,7 @@ test("a workspace declaration outranks the file and is named in the view", async
   const project = {
     ...PROJECT,
     declarations: [{ key: "recall.peer_scope", value: "all", layer: "config.json (workspace)" }],
+    resolvedWorkspace: { "recall.peer_scope": { value: "all", layer: "config.json (workspace)" } },
   };
 
   const view = await recallScopeView(path, { env: {}, loadedScope: "actor", project });

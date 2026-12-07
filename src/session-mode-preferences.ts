@@ -1,0 +1,66 @@
+import { resolve } from "node:path";
+import { withConfigMutation } from "./config-mutation.js";
+import {
+  ownProperties,
+  PreferencesError,
+  preferencesObject,
+  readPreferences,
+  readPreferencesSync,
+  writePreferences,
+} from "./preferences-file.js";
+import type { MemoryMode } from "./session-admission.js";
+
+export type SessionMemoryMode = MemoryMode;
+
+const MAX_MODE_ENTRIES = 2048;
+
+function validId(id: unknown): id is string {
+  return typeof id === "string" && id.length > 0 && id.length <= 512 && id.trim() === id;
+}
+
+function validMode(mode: unknown): mode is SessionMemoryMode {
+  return mode === "full" || mode === "read-only" || mode === "off";
+}
+
+function modesFrom(root: Record<string, unknown>): Record<string, unknown> {
+  const modes = Object.hasOwn(root, "sessionModes")
+    ? preferencesObject(root.sessionModes, "sessionModes in manager preferences")
+    : {};
+  if (Object.keys(modes).length > MAX_MODE_ENTRIES) {
+    throw new PreferencesError("Manager preferences exceed the 2048 session mode entry limit");
+  }
+  return modes;
+}
+
+/** Pure startup read. Missing files have no explicit choices; damaged storage
+ * throws so the caller can report unavailable preferences and apply its safe
+ * runtime policy, rather than silently treating a lost off choice as full. */
+export function loadSessionModesSync(path: string): Record<string, SessionMemoryMode> {
+  const modes = modesFrom(readPreferencesSync(path));
+  return Object.fromEntries(Object.entries(modes).filter(
+    (entry): entry is [string, SessionMemoryMode] => validId(entry[0]) && validMode(entry[1]),
+  ));
+}
+
+/** Persist only a user's explicit override in the manager-owned file. Full
+ * removes that override; runtime subagent rules still independently apply.
+ * Serializes cooperating writers, not a cross-process compare-and-swap. */
+export async function saveSessionMode(path: string, id: string, mode: SessionMemoryMode): Promise<void> {
+  if (!validId(id)) throw new PreferencesError("Session id must be a nonempty trimmed string of at most 512 characters");
+  if (!validMode(mode)) throw new PreferencesError("Session mode must be full, read-only, or off");
+  const target = resolve(path);
+  await withConfigMutation(target, async () => {
+    const root = await readPreferences(target);
+    const stored = modesFrom(root);
+    if (mode === "full" ? !Object.hasOwn(stored, id) : Object.hasOwn(stored, id) && stored[id] === mode) return;
+    // Own data properties, including __proto__, instead of prototype setters.
+    // Unknown root/mode fields survive intact.
+    const modes = ownProperties(mode === "full"
+      ? Object.entries(stored).filter(([key]) => key !== id)
+      : [...Object.entries(stored), [id, mode] as [string, unknown]]);
+    const next = ownProperties(Object.entries(root));
+    next.sessionModes = modes;
+    modesFrom(next);
+    await writePreferences(target, next);
+  });
+}

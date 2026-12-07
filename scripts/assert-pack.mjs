@@ -41,6 +41,8 @@ const REQUIRED = [
   "docs/details/DETAIL.en.md",
   "icon.svg",
   "LICENSE",
+  "THIRD_PARTY_NOTICES.md",
+  "licenses/openviking-apache-2.0.txt",
 ];
 
 /** Playwright-only fixture: it must never reach a user's install. */

@@ -8,13 +8,16 @@
 
 - `ovcli.conf` 是官方配置真源：读写必须与 `@openviking/dsh-memory-plugin` 的 config-schema 兼容。只写官方声明的 `plugin.dsh` 键，保留未知键与共享 `plugin` 段，不发明自有键。
 - 本插件不实现记忆同步/召回，不修改 `ov.conf`，不编排 OpenViking 服务，也不修改官方插件代码；重载官方插件只通过宿主 Cordis 公开机制。
-- 会话开关对官方插件的适配是**内部缝隙**而非公开 API：支持范围为完整 runtime 接口的 `0.5.29–0.5.44` 与源码指纹已核验的 `1.0.0`；版本、消费方指纹、Cordis registry callback 身份、包装健康度任一不符即报告不可用并拒绝 PUT（409），不落开关状态；卸载只还原自己仍持有的包装，不触碰 hook-state。进程内包装官方 `host.read` 属于已批准的 adapter 边界（新增支持版本的指纹复核清单见 `docs/specs/memory-plugin-1.0.0-session-gate.md`），与上一条「重载只走公开机制」不冲突。
+- 会话适配是**内部缝隙**而非公开 API：shared-flow 通过 acorn 非执行架构契约、Cordis registry callback 身份及包装健康核验接纳，不维护补丁版本白名单；`0.5.29–0.5.44` 保留完整 runtime 接口的旧布尔门。契约、实例或包装任一失配即报告不可用并拒绝 PUT（409），不落虚假状态；卸载只还原自己仍持有的包装。已批准的只读路径绑定同一官方模块和实际 fiber.config，调用官方纯 profile/原生 recall，保留消息来源、不重放共享队列、不修改官方文件或缓存；原生读取自身仍可能更新 hook-state。见 [ADR-0001](docs/decisions/0001-openviking-memory-cost-controls.md)，隔离测试通过不等于真实 profile 已升级。
 - 密钥：`root_api_key` 只用于一次性 Admin API 操作，不得写入 `ovcli.conf`、日志、错误文本、浏览器存储或测试快照；`user_key` 不得从服务端回传给浏览器，已有 key 只掩码展示，新 key 只在当前表单内等待保存。
 - 路由：新增 HTTP 路由必须同源检查、`no-store`、输入验证。Host 白名单只接受回环地址、宿主 `webServer.getOrigin()` 的绑定源和 `DSH_OPENVIKING_MANAGER_ALLOWED_HOSTS` 追加项；端点源变化时不得把旧 `api_key` 转发给新源。
 - 隔离以项目（peer）为单位，默认 `actor`，peer 由官方按 workspace 的 git 身份推导；不得用机器级 pin 实现隔离，目录不在 git 仓库时必须提示 peer 为空。
 - 工作区层（`.openviking/config.json`、`config.local.json`、`~/.openviking/workspaces/<slot>.json`）只读展示，不写入，也不自行重写合并规则。env 层优先级最高，UI 必须标注真实来源。
-- 本插件偏好写 `$DSH_HOME/plugin-data/dsh-openviking-manager/preferences.json`，不进 `ovcli.conf`。`disableMcpRemember` 默认禁止：通过 agent scope 的 `tools.restrict({ deny: ["mcp__openviking__remember"] })` 把工具从模型可见列表摘除（不是只拒绝调用）；自动捕获不受影响。会话开关是进程内存、默认开启、重启复位，关闭只影响之后的 step。
+- 本插件偏好写 `$DSH_HOME/plugin-data/dsh-openviking-manager/preferences.json`，不进 `ovcli.conf`。偏好文件存在但不可解析时拒绝写入，不得用空根覆盖（会丢 `sessionModes`）。`mcpTools` 四档（`all` / `no-remember` / `read-only` / `off`，默认 `no-remember`）：摘除经 agent scope 的 `tools.restrict({ deny })` 生效，把工具从模型可见列表移除而不是只拒绝调用；`no-remember` 只摘 remember 本身，`read-only` 摘本版已知写工具 remember/write/edit/forget/add_resource/add_skill/set_acl/privacy_upsert/cancel_watch/invoke_mcp_tool（服务端新增写工具需发版补齐），`off` 摘全部 `mcp__openviking__*`；`invoke_mcp_tool` 是上游 MCP 通用代理，`no-remember` 不摘它。**长期记忆不依赖 MCP**：捕获、提交、召回都是官方插件的 HTTP 调用，四档都不影响自动记忆。显式 read-only/off 会话选择持久化，full 清除覆盖并恢复自动准入；主会话默认 full，正式子代理与确认自动化批次默认 read-only，父会话 off 不放开子代理。来源与 step 快照是派生内存状态，切换只影响之后的 step，不回撤旧在途/排队工作；损坏模式文件不静默恢复 full。
+- 只读保证的边界是禁止管理器放行的新客户端 capture/commit、会话创建配置、显式 WM 生成和 MCP 写入；保留官方纯 profile 与原生 recall。不得把它扩大宣称为零费用、零本地状态或控制服务端读取实现的全部内部副作用。模式切换须先预测实际准入再核验能力，不用 reason 文案猜测身份。
 - 隔离开关写 `plugin.dsh.recallPeerScope`（显式值，不靠删键回落）和可选的 `plugin.dsh.peerId`；召回调优只暴露官方声明的七个键。`scoreThreshold` 0.5、`recallQueryExpansion` off、`timeoutMs` 15000 是产品默认，只在没有任何层定义该键时写入，不改变官方默认；恢复默认时清理共享段同名残留键是唯一例外。
+- 提交调优只写 `commitTokenThreshold`、`commitIdleSeconds`、`autoCommitOnCompact` 三个官方 `plugin.dsh` 键；GET 不初始化默认或重载，建议值必须显式保存，null 只删除对应 DSH 覆盖以恢复继承，保留共享段/workspace/env。manager 内部配置写入串行化并检查修订；不把它宣称为跨进程 CAS，保存与重载结果分开报告。
+- 配置计划遵循官方先合并原值再解析的语义，工作区规范值与 raw 诊断分开，纳入实际宿主 input 与低优先级 `ov.conf.dsh`。初始加载态未知时必须标 unknown；重载只确认其前置计划，期间发生配置变化继续 pending，不把结束后的磁盘值当已加载。依赖安装使用 `npm ci --ignore-scripts`，固定 manifest 的 npm 版本，完整 `npm audit` 是 CI/发版门禁；根测试 SDK override 不代表消费者 profile 已修补。
 
 ## 技术约定
 
@@ -22,6 +25,7 @@
 - 浏览器入口在 `src/client/index.tsx`（包导出 `./client`）；CSS 在 `src/client/styles.ts`，沿用 DSH 设计 token、原生可访问控件和响应式栅格。
 - UI 文案必须走 `src/client/i18n.ts` 的 `TranslationKey`。字典按语言拆分：`zh.ts` 是 key 唯一真源（`TranslationKey = keyof typeof zh`），`en.ts` 必须覆盖同一组 key；新增 key 先改 `zh.ts` 再补 `en.ts`。在 DSH 中跟随 `ctx.locale`。
 - `npm run build` 先清空再生成 `lib/`；不要提交 `lib/` 或 `.tgz`。
+- 架构决策记录在 `docs/decisions/`；实施规格统一放在 `docs/local/specs/`，不入库，不在仓库根目录另建能力规划文件。
 
 ## 分发与安装
 

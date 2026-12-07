@@ -187,9 +187,8 @@ test("a workspace peer.id is surfaced read-only and outranks plugin.dsh", async 
   });
   assert.equal(view.peerId, "repo-peer");
   assert.equal(view.source, "workspace");
-  // The manager cannot write the workspace layer, and the official plugin
-  // loaded it at apply; a reload prompt would be false.
-  assert.equal(view.restartPending, false);
+  // Read-only does not mean loaded: this differs from the supplied baseline.
+  assert.equal(view.restartPending, true);
   assert.equal(view.sharedPeerId, "");
 
   // The environment outranks the workspace file, so the field must show the

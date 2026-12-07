@@ -1,7 +1,8 @@
 import { readFileSync } from "node:fs";
 import { readOvcliObject, writeOvcliObject } from "./ovcli-config.js";
-import { harnessSection, pluginSection } from "./recall-scope.js";
+import { pluginSection } from "./recall-scope.js";
 import type { MemoryProject } from "./memory-project.js";
+import { readOfficialSettings, resolveOfficialSettings, type OfficialSettingsOptions, type OfficialSource } from "./official-settings.js";
 
 /** Config-face editing for the official peer pin.
  *
@@ -28,7 +29,7 @@ import type { MemoryProject } from "./memory-project.js";
  * `.openviking/config.json` with `peer.id` decides for everyone who clones it;
  * `readMemoryProject` reports that separately instead of merging it here. */
 
-export type PeerIdSource = "env" | "workspace" | "plugin.dsh" | "plugin" | "ovcli" | "default";
+export type PeerIdSource = OfficialSource | "ovcli";
 
 export const PEER_ID_ENV = "OPENVIKING_PEER_ID";
 
@@ -86,10 +87,6 @@ function peerIdIn(section: Record<string, unknown> | undefined): string | undefi
 
 /** The top-level `actor_peer_id`/`peer_id` credential the official chain reads.
  * This plugin surfaces it read-only; it never writes a credential key. */
-function credentialPeerId(config: Record<string, unknown>): string | undefined {
-  return stringValue(config.actor_peer_id) ?? stringValue(config.peer_id);
-}
-
 /** Normalize submitted input into a peer id or `undefined` for "clear it".
  * Throws on invalid input rather than storing a value the server would mangle. */
 export function normalizePeerId(value: unknown): string | undefined {
@@ -118,34 +115,20 @@ export function normalizePeerId(value: unknown): string | undefined {
   return trimmed;
 }
 
-/** Resolve the pin visible below the workspace layers: env → plugin.dsh →
- * plugin → top-level credential → default (""). */
+/** Resolve the pin using the official credential and peer precedence, including
+ * host pins and credential-source rules, not a local env-first approximation. */
 export function effectivePeerId(
   config: Record<string, unknown>,
   env: PeerIdEnv = {},
+  options: OfficialSettingsOptions = {},
 ): { peerId: string; source: PeerIdSource; envOverride: string; ovcliOverride: string } {
-  const rawEnv = env[PEER_ID_ENV]?.trim() ?? "";
-  if (rawEnv !== "") {
-    return { peerId: rawEnv, source: "env", envOverride: rawEnv, ovcliOverride: "" };
-  }
-  const fromHarness = peerIdIn(harnessSection(config));
-  if (fromHarness !== undefined) {
-    return { peerId: fromHarness, source: "plugin.dsh", envOverride: "", ovcliOverride: "" };
-  }
-  const fromShared = peerIdIn(pluginSection(config));
-  if (fromShared !== undefined) {
-    return { peerId: fromShared, source: "plugin", envOverride: "", ovcliOverride: "" };
-  }
-  const fromCredential = credentialPeerId(config);
-  if (fromCredential !== undefined) {
-    return { peerId: fromCredential, source: "ovcli", envOverride: "", ovcliOverride: fromCredential };
-  }
-  return { peerId: "", source: "default", envOverride: "", ovcliOverride: "" };
+  const resolved = resolveOfficialSettings(config, env, options);
+  return { peerId: resolved.peerId, source: resolved.peerSource, envOverride: resolved.peerSource === "env" ? resolved.peerId : "",
+    ovcliOverride: resolved.peerSource === "ovcli" ? resolved.peerId : "" };
 }
 
-/** Synchronous snapshot taken when the routes are constructed — the moment the
- * official plugin applied with this file. A missing or unparsable file means
- * the official default (auto per-session), never a thrown startup error. */
+/** Legacy file-plan snapshot helper, not proof of a loaded peer pin.
+ * Manager routes use the shared reload coordinator instead. */
 export function snapshotLoadedPeerId(path: string, env: PeerIdEnv = {}): string {
   let config: Record<string, unknown> = {};
   try {
@@ -160,7 +143,7 @@ export function snapshotLoadedPeerId(path: string, env: PeerIdEnv = {}): string 
 
 export async function peerIdView(
   path: string,
-  options: {
+  options: Omit<OfficialSettingsOptions, "workspace"> & {
     env?: PeerIdEnv;
     loadedPeerId: string;
     project: MemoryProject;
@@ -172,20 +155,17 @@ export async function peerIdView(
 ): Promise<PeerIdView> {
   const env = options.env ?? process.env;
   const config = await readOvcliObject(path);
-  const below = effectivePeerId(config, env);
-  const workspacePeer = stringValue(options.workspace?.value);
-  // The environment outranks every file, including a repository's own
-  // `peer.id`; below env, the workspace layer outranks plugin.dsh, the shared
-  // section and the top-level credential.
-  const effective = below.source === "env" || workspacePeer === undefined
-    ? below
-    : { peerId: workspacePeer, source: "workspace" as const, envOverride: "", ovcliOverride: "" };
+  const workspace = options.workspace === undefined ? options.project.resolvedWorkspace ?? {}
+    : { "peer.id": options.workspace };
+  const resolved = await readOfficialSettings(config, env, { ...options, workspace });
+  const effective = { peerId: resolved.peerId, source: resolved.peerSource,
+    envOverride: resolved.peerSource === "env" ? resolved.peerId : "", ovcliOverride: resolved.peerSource === "ovcli" ? resolved.peerId : "" };
   return {
     ...effective,
     sharedPeerId: peerIdIn(pluginSection(config)) ?? "",
-    // A workspace layer was already in effect when the official plugin
-    // applied; this manager cannot write it, so it is never "pending" here.
-    restartPending: effective.source === "workspace" ? false : effective.peerId !== options.loadedPeerId,
+    // A read-only workspace layer can change too; it must match the supplied
+    // baseline rather than being presumed loaded merely because it is read-only.
+    restartPending: effective.peerId !== options.loadedPeerId,
     project: options.project,
   };
 }

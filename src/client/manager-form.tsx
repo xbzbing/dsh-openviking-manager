@@ -1,18 +1,35 @@
 import { useEffect, useRef, useState } from "react";
-import { SegmentedControl } from "@deepseek-ai/dsh-client-ui-primitives";
 import { browserLocale, createTranslation, type Translation } from "./i18n.js";
-import { PeerSourceCard, type PeerSourceView } from "./peer-source-card.js";
+import { PeerSourceCard, isPeerSourceView, type PeerSourceView, type PeerSourceState } from "./peer-source-card.js";
 import { TuningCard, type RecallTuningDraft, type RecallTuningView } from "./tuning-card.js";
 import { WorkspaceCard, type WorkspacesView } from "./workspace-card.js";
 import { PeerIdCard, type PeerIdView } from "./peer-id-card.js";
 import { IsolationCard, type RecallScopeView } from "./isolation-card.js";
+import { CommitTuningCard } from "./commit-tuning-card.js";
+import { AdminIdentityForm } from "./admin-identity-form.js";
+import { InputPillCard } from "./input-pill-card.js";
+import { ManagerHeader, type VersionView } from "./manager-header.js";
+import { McpToolsCard, mcpToolsLevelOf, type McpToolsLevel } from "./mcp-tools-card.js";
+import { RestrictedSessionsCard, restrictedModeOf, type RestrictedModes } from "./restricted-sessions-card.js";
 import { setShowInputToggle } from "./ui-preferences.js";
 
 export interface ConfigView { url: string; account: string; user: string; apiKeySet: boolean; apiKeyMasked: string; }
 interface ConfigResult { kind: "missing" | "invalid-json" | "invalid-shape" | "ready"; config: ConfigView; permissionWarning?: boolean; message?: string; keyCleared?: boolean; }
 interface DiscoveryResult { ovcli: ConfigResult; suggestedEndpoint: string; localServer: { found: boolean; authMode?: string; rootKeyAvailable: boolean; configError?: string }; }
-interface ApiEnvelope { ok: boolean; value?: unknown; error?: string; code?: string; }
-interface VersionView { current: string; repositoryUrl?: string; latest?: string; updateAvailable: boolean; releaseUrl?: string; checkedRemote: boolean; error?: string; }
+interface ApiEnvelope { ok: boolean; value?: unknown; error?: string; code?: string; saved?: boolean; }
+type SavedSetting = "scope" | "tuning" | "peer" | "source";
+
+/** A persisted file can outlive the host instance that supplied its read view. */
+function savedConfigurationView<T>(envelope: ApiEnvelope): T | undefined {
+  const value = envelope.value;
+  if (typeof value !== "object" || value === null || Array.isArray(value)) throw new Error("Invalid saved configuration view");
+  const view = value as Record<string, unknown>;
+  if (view.kind === "unavailable") {
+    if (envelope.saved !== true || view.runtimeState !== "unknown" || view.restartPending !== true) throw new Error("Invalid saved configuration view");
+    return undefined;
+  }
+  return value as T;
+}
 interface RestartView { restarted: boolean; count: number; reason?: string; error?: string; }
 /** The `/probe` route always writes every field; keep the shape explicit so a
  * new probe state cannot be silently ignored here. */
@@ -28,8 +45,6 @@ interface ProbeView {
 }
 export interface ManagerFormProps { apiPrefix?: string; fetchFn?: typeof fetch; t?: Translation; }
 
-/** The composer pill control's two choices, in render order: each owns a panel id. */
-const INPUT_PILL_MODES = ["hide", "show"] as const;
 /** Mirrors ENDPOINT_NOT_CONFIGURED_CODE in src/manager-api.ts across the client boundary. */
 const ENDPOINT_NOT_CONFIGURED = "endpoint-not-configured";
 
@@ -73,48 +88,6 @@ async function responseJson(response: Response): Promise<ApiEnvelope> {
   return value;
 }
 
-interface AdminIdentityFormProps {
-  title: string;
-  submit: string;
-  accountLabel: string;
-  userLabel: string;
-  disabled: boolean;
-  defaultAccount?: string;
-  defaultUser?: string;
-  danger?: boolean;
-  hint?: string;
-  accountOptions?: string[];
-  chooseAccountLabel?: string;
-  noAccountsLabel?: string;
-  loadAccountsLabel?: string;
-  onLoadAccounts?: () => void;
-  onSubmit: (accountId: string, userId: string) => void;
-}
-
-function AdminIdentityForm(props: AdminIdentityFormProps) {
-  const [accountId, setAccountId] = useState(props.defaultAccount ?? "");
-  const [userId, setUserId] = useState(props.defaultUser ?? "");
-  useEffect(() => { setAccountId(props.defaultAccount ?? ""); }, [props.defaultAccount]);
-  useEffect(() => { setUserId(props.defaultUser ?? ""); }, [props.defaultUser]);
-  // Picking from existing accounts is only possible once they were listed; the
-  // account must already exist, so there is nothing to create until then.
-  const accountsMissing = props.accountOptions !== undefined && props.accountOptions.length === 0;
-  return <form className="ovm-adminForm" onSubmit={(event) => { event.preventDefault(); props.onSubmit(accountId, userId); }}>
-    <h3>{props.title}</h3>
-    {props.hint === undefined ? null : <p className="ovm-hint">{props.hint}</p>}
-    {props.accountOptions === undefined
-      ? <label>{props.accountLabel}<input required value={accountId} onChange={(event) => setAccountId(event.target.value)} /></label>
-      : accountsMissing
-        ? <>
-          <p className="ovm-hint">{props.noAccountsLabel}</p>
-          <button type="button" className="ovm-secondary" disabled={props.disabled} onClick={() => props.onLoadAccounts?.()}>{props.loadAccountsLabel}</button>
-        </>
-        : <label>{props.accountLabel}<select required value={accountId} onChange={(event) => setAccountId(event.target.value)}><option value="">{props.chooseAccountLabel}</option>{props.accountOptions.map((account) => <option key={account} value={account}>{account}</option>)}</select></label>}
-    <label>{props.userLabel}<input required value={userId} onChange={(event) => setUserId(event.target.value)} /></label>
-    <button type="submit" className={props.danger ? "ovm-danger" : ""} disabled={props.disabled || accountsMissing}>{props.submit}</button>
-  </form>;
-}
-
 export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api", fetchFn = fetch, t = createTranslation(browserLocale()) }: ManagerFormProps) {
   const [config, setConfig] = useState<ConfigView>(fallback);
   const [apiKey, setApiKey] = useState("");
@@ -136,13 +109,19 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
   const [recallScope, setRecallScope] = useState<RecallScopeView>();
   const [recallTuning, setRecallTuning] = useState<RecallTuningView>();
   const [tuningDraft, setTuningDraft] = useState<RecallTuningDraft>({ scoreThreshold: "", recallLimit: "", recallQueryExpansion: "auto", recallExcludeUris: "", recallEventsDecayProtection: "", timeoutMs: "", recallContextTimeoutMs: "" });
+  // The draft as loaded from disk: the card diffs against it instead of
+  // inventing a second notion of "changed".
+  const [tuningBaseline, setTuningBaseline] = useState<RecallTuningDraft>({ scoreThreshold: "", recallLimit: "", recallQueryExpansion: "auto", recallExcludeUris: "", recallEventsDecayProtection: "", timeoutMs: "", recallContextTimeoutMs: "" });
   const [peerId, setPeerId] = useState<PeerIdView>();
   const [peerIdDraft, setPeerIdDraft] = useState("");
+  const [unconfirmedSettings, setUnconfirmedSettings] = useState<Partial<Record<SavedSetting, true>>>({});
+  const keepTuningDraft = useRef(false);
+  const keepPeerDraft = useRef(false);
   // The knobs the user actually edited. Saving only these keeps an env- or
   // workspace-overridden value out of plugin.dsh: those fields are read-only,
   // but a save used to submit every draft and persist the override anyway.
   const [tuningDirty, setTuningDirty] = useState<Partial<Record<keyof RecallTuningDraft, true>>>({});
-  const [peerSource, setPeerSource] = useState<PeerSourceView>();
+  const [peerSource, setPeerSource] = useState<PeerSourceState>();
   const [workspaces, setWorkspaces] = useState<WorkspacesView>();
   /** Whether the composer shows the OpenViking pill; undefined hides the card
    * on hosts without the preferences route. */
@@ -151,9 +130,14 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
   const [inputPillStatus, setInputPillStatus] = useState("");
   /** Whether the host denies explicit mcp__openviking__remember calls; undefined
    * hides the card on hosts that do not serve the new preference yet. */
-  const [rememberBlocked, setRememberBlocked] = useState<boolean>();
-  const [rememberBusy, setRememberBusy] = useState(false);
-  const [rememberStatus, setRememberStatus] = useState("");
+  const [mcpTools, setMcpTools] = useState<McpToolsLevel>();
+  const [mcpToolsBusy, setMcpToolsBusy] = useState(false);
+  const [mcpToolsStatus, setMcpToolsStatus] = useState("");
+  /** Defaults for sessions the host classified (subagents, schedule tasks).
+   * undefined hides the card on hosts that do not serve the preference yet. */
+  const [restricted, setRestricted] = useState<RestrictedModes>();
+  const [restrictedBusy, setRestrictedBusy] = useState(false);
+  const [restrictedStatus, setRestrictedStatus] = useState("");
   // The first-load pass pins product defaults and may reload the official
   // plugin. It runs on its own state: a slow or stuck reload must not leave the
   // connection form disabled, which is what a single shared `busy` did.
@@ -226,13 +210,19 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
     try {
       const value = (await responseJson(await fetchFn(`${apiPrefix}/ui-preferences`))).value as {
         showInputToggle?: boolean;
-        disableMcpRemember?: boolean;
+        mcpTools?: unknown;
+        subagentMode?: unknown;
+        automationMode?: unknown;
       };
       setInputPill(typeof value.showInputToggle === "boolean" ? value.showInputToggle : undefined);
-      setRememberBlocked(typeof value.disableMcpRemember === "boolean" ? value.disableMcpRemember : undefined);
+      setMcpTools(mcpToolsLevelOf(value.mcpTools));
+      const subagentMode = restrictedModeOf(value.subagentMode);
+      const automationMode = restrictedModeOf(value.automationMode);
+      setRestricted(subagentMode && automationMode ? { subagentMode, automationMode } : undefined);
     } catch {
       setInputPill(undefined);
-      setRememberBlocked(undefined);
+      setMcpTools(undefined);
+      setRestricted(undefined);
     }
   };
   const saveInputPill = async (show: boolean) => {
@@ -254,23 +244,44 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
       setInputPillStatus(t("inputPillSaveFailed"));
     } finally { setInputPillBusy(false); }
   };
-  const saveRememberBlocked = async (blocked: boolean) => {
-    const previous = rememberBlocked;
-    setRememberBlocked(blocked);
-    setRememberBusy(true);
+  const saveMcpTools = async (next: McpToolsLevel) => {
+    const previous = mcpTools;
+    setMcpTools(next);
+    setMcpToolsBusy(true);
     try {
       const value = (await responseJson(await fetchFn(`${apiPrefix}/ui-preferences`, {
         method: "PUT",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ disableMcpRemember: blocked }),
-      }))).value as { disableMcpRemember?: boolean };
-      if (typeof value.disableMcpRemember !== "boolean") throw new Error("invalid preferences response");
-      setRememberBlocked(value.disableMcpRemember);
-      setRememberStatus(t("rememberSaved"));
+        body: JSON.stringify({ mcpTools: next }),
+      }))).value as { mcpTools?: unknown };
+      const level = mcpToolsLevelOf(value.mcpTools);
+      if (!level) throw new Error("invalid preferences response");
+      setMcpTools(level);
+      setMcpToolsStatus(t("mcpToolsSaved"));
     } catch {
-      setRememberBlocked(previous);
-      setRememberStatus(t("rememberSaveFailed"));
-    } finally { setRememberBusy(false); }
+      setMcpTools(previous);
+      setMcpToolsStatus(t("mcpToolsSaveFailed"));
+    } finally { setMcpToolsBusy(false); }
+  };
+  const saveRestricted = async (next: RestrictedModes) => {
+    const previous = restricted;
+    setRestricted(next);
+    setRestrictedBusy(true);
+    try {
+      const value = (await responseJson(await fetchFn(`${apiPrefix}/ui-preferences`, {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(next),
+      }))).value as { subagentMode?: unknown; automationMode?: unknown };
+      const subagentMode = restrictedModeOf(value.subagentMode);
+      const automationMode = restrictedModeOf(value.automationMode);
+      if (!subagentMode || !automationMode) throw new Error("invalid preferences response");
+      setRestricted({ subagentMode, automationMode });
+      setRestrictedStatus(t("restrictedSaved"));
+    } catch {
+      setRestricted(previous);
+      setRestrictedStatus(t("restrictedSaveFailed"));
+    } finally { setRestrictedBusy(false); }
   };
 
   useEffect(() => {
@@ -289,6 +300,7 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
   // plugin.peerId", which restores the automatic per-repository derivation.
   useEffect(() => {
     if (!peerId) return;
+    if (keepPeerDraft.current) { keepPeerDraft.current = false; return; }
     setPeerIdDraft(peerId.source === "plugin" || peerId.source === "plugin.dsh" ? peerId.peerId : "");
   }, [peerId]);
 
@@ -297,8 +309,9 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
   // is pinned, the official one otherwise.
   useEffect(() => {
     if (!recallTuning) return;
+    if (keepTuningDraft.current) { keepTuningDraft.current = false; return; }
     setTuningDirty({});
-    setTuningDraft({
+    const loaded: RecallTuningDraft = {
       scoreThreshold: recallTuning.scoreThreshold.configured ? String(recallTuning.scoreThreshold.value) : "",
       recallLimit: recallTuning.recallLimit.configured ? String(recallTuning.recallLimit.value) : "",
       recallQueryExpansion: recallTuning.recallQueryExpansion.value,
@@ -306,7 +319,9 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
       recallEventsDecayProtection: recallTuning.recallEventsDecayProtection.configured ? recallTuning.recallEventsDecayProtection.value : "",
       timeoutMs: recallTuning.timeoutMs.configured ? String(recallTuning.timeoutMs.value) : "",
       recallContextTimeoutMs: recallTuning.recallContextTimeoutMs.configured ? String(recallTuning.recallContextTimeoutMs.value) : "",
-    });
+    };
+    setTuningDraft(loaded);
+    setTuningBaseline(loaded);
   }, [recallTuning]);
 
   const checkUpdates = async () => {
@@ -338,6 +353,33 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
   const reportForeground = (text: string) => {
     statusGeneration.current += 1;
     setStatus(text);
+  };
+
+  const reportSavedViewUnknown = (setting: SavedSetting) => {
+    if (setting === "scope") setRecallScope(undefined);
+    else if (setting === "tuning") { setRecallTuning(undefined); setTuningDirty({}); }
+    else if (setting === "peer") setPeerId(undefined);
+    else setPeerSource(undefined);
+    setUnconfirmedSettings(previous => ({ ...previous, [setting]: true }));
+    reportForeground(t("configSavedViewUnknown"));
+  };
+
+  const rereadSavedSetting = async (setting: SavedSetting) => {
+    setBusy(true);
+    reportForeground(t("configSavedViewReading"));
+    try {
+      if (setting === "tuning") keepTuningDraft.current = true;
+      if (setting === "peer") keepPeerDraft.current = true;
+      const value = setting === "scope" ? await loadRecallScope() : setting === "tuning" ? await loadRecallTuning() : setting === "peer" ? await loadPeerId() : await loadPeerSource();
+      if (!value) {
+        if (setting === "tuning") keepTuningDraft.current = false;
+        if (setting === "peer") keepPeerDraft.current = false;
+        reportForeground(t("configSavedViewReadFailed"));
+        return;
+      }
+      setUnconfirmedSettings(previous => { const next = { ...previous }; delete next[setting]; return next; });
+      reportForeground(t("configSavedViewRead"));
+    } finally { setBusy(false); }
   };
 
   /** POST the reload and settle the status line. Busy is owned by the caller:
@@ -375,11 +417,12 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
     setBusy(true);
     if (previous) setRecallScope({ ...previous, scope: isolate ? "actor" : "all" });
     try {
-      const value = (await responseJson(await fetchFn(`${apiPrefix}/recall-scope`, {
+      const value = savedConfigurationView<RecallScopeView>(await responseJson(await fetchFn(`${apiPrefix}/recall-scope`, {
         method: "PUT",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ scope: isolate ? "actor" : "all" }),
-      }))).value as RecallScopeView;
+      })));
+      if (!value) { reportSavedViewUnknown("scope"); return; }
       setRecallScope(value);
       // The applied plugin only picks the value up through a reload, so a
       // changed file triggers one right away; a reload that does not complete
@@ -411,39 +454,43 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
     // The peer-source rule decides whether a workspace that is not a git
     // repository gets a namespace at all, so it is pinned like the other
     // product defaults rather than left to the official `git` default.
-    const pinSource = source?.origin === "default";
+    const pinSource = source?.origin === "default" && source.configured === false;
     if (!pinScope && !pinTuning && !pinSource) return;
     setInitializing(true);
     let step: "scope" | "tuning" | "peer-source" = "scope";
     try {
       let pending = false;
       if (pinScope) {
-        const value = (await responseJson(await fetchFn(`${apiPrefix}/recall-scope`, {
+        const value = savedConfigurationView<RecallScopeView>(await responseJson(await fetchFn(`${apiPrefix}/recall-scope`, {
           method: "PUT",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({ scope: "actor" }),
-        }))).value as RecallScopeView;
+        })));
+        if (!value) { reportSavedViewUnknown("scope"); return; }
         setRecallScope(value);
         pending = pending || value.restartPending;
       }
       step = "tuning";
       if (pinTuning) {
-        const value = (await responseJson(await fetchFn(`${apiPrefix}/recall-tuning`, {
+        const value = savedConfigurationView<RecallTuningView>(await responseJson(await fetchFn(`${apiPrefix}/recall-tuning`, {
           method: "PUT",
           headers: { "content-type": "application/json" },
           body: JSON.stringify(tuningPatch),
-        }))).value as RecallTuningView;
+        })));
+        if (!value) { reportSavedViewUnknown("tuning"); return; }
         setRecallTuning(value);
         pending = pending || value.restartPending;
       }
       step = "peer-source";
       if (pinSource) {
         // One write only: the reload below picks every key up at once.
-        const value = (await responseJson(await fetchFn(`${apiPrefix}/peer-source`, {
+        const value = savedConfigurationView<PeerSourceView>(await responseJson(await fetchFn(`${apiPrefix}/peer-source`, {
           method: "PUT",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({ peerSource: source?.recommended }),
-        }))).value as PeerSourceView;
+        })));
+        if (!value) { reportSavedViewUnknown("source"); return; }
+        if (!isPeerSourceView(value)) throw new Error("Invalid peer source view");
         setPeerSource(value);
         pending = true;
       }
@@ -500,8 +547,21 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
     setTuningDraft((current) => ({ ...current, [key]: value }));
   };
 
-  const saveTuning = async (event: React.FormEvent) => {
-    event.preventDefault();
+  /** The product defaults the manager pins (threshold 0.5, expansion off,
+   * 15s timeout). Only those three are touched; other knobs keep their draft. */
+  const suggestTuning = (): void => {
+    const tuning = recallTuning;
+    if (!tuning) return;
+    for (const key of ["scoreThreshold", "recallQueryExpansion", "timeoutMs"] as const) markTuning(key);
+    setTuningDraft((current) => ({
+      ...current,
+      scoreThreshold: String(tuning.scoreThreshold.default),
+      recallQueryExpansion: "off",
+      timeoutMs: String(tuning.timeoutMs.default),
+    }));
+  };
+
+  const saveTuning = async () => {
     const tuning = recallTuning;
     if (!tuning) return;
     const dirty = Object.keys(tuningDirty) as Array<keyof RecallTuningDraft>;
@@ -527,11 +587,12 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
     const submitted = Object.fromEntries(dirty.map((key) => [key, payload[key]]));
     setBusy(true);
     try {
-      const value = (await responseJson(await fetchFn(`${apiPrefix}/recall-tuning`, {
+      const value = savedConfigurationView<RecallTuningView>(await responseJson(await fetchFn(`${apiPrefix}/recall-tuning`, {
         method: "PUT",
         headers: { "content-type": "application/json" },
         body: JSON.stringify(submitted),
-      }))).value as RecallTuningView;
+      })));
+      if (!value) { reportSavedViewUnknown("tuning"); return; }
       setRecallTuning(value);
       // The applied plugin only reads these keys through a reload, so a changed
       // file triggers one right away; a reload that does not complete is
@@ -559,11 +620,12 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
     if (!peerId) return;
     setBusy(true);
     try {
-      const value = (await responseJson(await fetchFn(`${apiPrefix}/recall-peer`, {
+      const value = savedConfigurationView<PeerIdView>(await responseJson(await fetchFn(`${apiPrefix}/recall-peer`, {
         method: "PUT",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ peerId: peerIdDraft.trim() }),
-      }))).value as PeerIdView;
+      })));
+      if (!value) { reportSavedViewUnknown("peer"); return; }
       setPeerId(value);
       // The applied plugin only reads the peer through a reload, so a changed
       // file triggers one right away; an incomplete reload is reported on the
@@ -585,7 +647,8 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
    * plus a read-only inspection, neither of them per-session state. */
   const loadPeerSource = async (hideOnFailure = true): Promise<PeerSourceView | undefined> => {
     try {
-      const value = (await responseJson(await fetchFn(`${apiPrefix}/peer-source`))).value as PeerSourceView;
+      const value = (await responseJson(await fetchFn(`${apiPrefix}/peer-source`))).value;
+      if (!isPeerSourceView(value)) { setPeerSource({ kind: "unavailable" }); return undefined; }
       setPeerSource(value);
       return value;
     } catch { if (hideOnFailure) setPeerSource(undefined); return undefined; }
@@ -600,11 +663,13 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
   const savePeerSource = async (choice: PeerSourceView["recommended"]) => {
     setBusy(true);
     try {
-      const value = (await responseJson(await fetchFn(`${apiPrefix}/peer-source`, {
+      const value = savedConfigurationView<PeerSourceView>(await responseJson(await fetchFn(`${apiPrefix}/peer-source`, {
         method: "PUT",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ peerSource: choice }),
-      }))).value as PeerSourceView;
+      })));
+      if (!value) { reportSavedViewUnknown("source"); return; }
+      if (!isPeerSourceView(value)) throw new Error("Invalid peer source view");
       setPeerSource(value);
       // A rule change only reaches the running plugin through a reload.
       reportForeground(t("reloading"));
@@ -700,21 +765,7 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
 
   const studioUrl = `${config.url.replace(/\/$/, "")}/studio`;
   return <main className="ovm-shell">
-    <header className="ovm-header">
-      <div className="ovm-headerMain">
-        <p className="ovm-eyebrow">{t("eyebrow")}</p>
-        <div className="ovm-titleRow"><h1>{t("title")}</h1>{version?.current !== undefined ? <span className="ovm-versionTag">v{version.current}</span> : null}</div>
-        <p className="ovm-intro">{t("intro")}</p>
-      </div>
-      <aside className="ovm-about" aria-label={t("aboutTitle")}>
-        <div className="ovm-aboutActions">
-          {version?.repositoryUrl !== undefined ? <a href={version.repositoryUrl} title={version.repositoryUrl} target="_blank" rel="noreferrer">{t("openRepository")}</a> : null}
-          <button type="button" className="ovm-secondary" onClick={() => void checkUpdates()} disabled={checkingVersion}>{t("checkUpdates")}</button>
-          {version?.updateAvailable && version.releaseUrl !== undefined ? <a href={version.releaseUrl} target="_blank" rel="noreferrer">{t("viewRelease")}</a> : null}
-        </div>
-        {versionStatus !== "" ? <p className={version?.error !== undefined ? "ovm-warning" : "ovm-aboutStatus"} role="status">{versionStatus}</p> : null}
-      </aside>
-    </header>
+    <ManagerHeader version={version} versionStatus={versionStatus} checkingVersion={checkingVersion} onCheckUpdates={() => void checkUpdates()} t={t} />
     <section className="ovm-card" aria-busy={busy}>
       <div className="ovm-status" role="status">{status}</div>
       {localServer?.found ? <p className="ovm-hint">{t("localServerFound")} · {t("authMode")}: {localServer.authMode ?? t("authModeUnknown")} · {localServer.rootKeyAvailable ? t("localManagementAvailable") : t("noLocalRootKey")}</p> : null}
@@ -741,51 +792,39 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
         </div>
       </form>
     </section>
+    {Object.keys(unconfirmedSettings).length > 0 ? <section className="ovm-card" aria-label={t("configSavedViewTitle")} aria-busy={busy}>
+      <h2>{t("configSavedViewTitle")}</h2>
+      <p className="ovm-hint">{t("configSavedViewHint")}</p>
+      <div className="ovm-actions">{(["scope", "tuning", "peer", "source"] as const).filter(setting => unconfirmedSettings[setting]).map(setting => <button
+        key={setting} type="button" className="ovm-secondary" disabled={busy} onClick={() => void rereadSavedSetting(setting)}
+      >{t(setting === "scope" ? "configSavedScopeReread" : setting === "tuning" ? "configSavedTuningReread" : setting === "peer" ? "configSavedPeerReread" : "configSavedSourceReread")}</button>)}</div>
+    </section> : null}
     {inputPill === undefined ? null : (
-      <section className="ovm-card" aria-label={t("inputPillTitle")}>
-        <h2>{t("inputPillTitle")}</h2>
-        <SegmentedControl
-          id="ovm-inputPill"
-          label={t("inputPillLabel")}
-          value={inputPill ? "show" : "hide"}
-          disabled={inputPillBusy}
-          options={[
-            { value: "hide", label: t("inputPillHide") },
-            { value: "show", label: t("inputPillShow") },
-          ]}
-          onChange={(next: string) => void saveInputPill(next === "show")}
-        />
-        {INPUT_PILL_MODES.map((mode) => (
-          <div
-            key={mode}
-            id={`ovm-inputPill-${mode}-panel`}
-            role="tabpanel"
-            aria-labelledby={`ovm-inputPill-${mode}`}
-            hidden={(inputPill ? "show" : "hide") !== mode}
-          >
-            <p className="ovm-hint ovm-isolationHint">{t("inputPillHint")}</p>
-          </div>
-        ))}
-        {inputPillStatus !== "" ? <p className="ovm-status" role="status">{inputPillStatus}</p> : null}
-      </section>
+      <InputPillCard
+        value={inputPill}
+        busy={inputPillBusy}
+        status={inputPillStatus}
+        onChange={(show) => void saveInputPill(show)}
+        t={t}
+      />
     )}
-    {rememberBlocked === undefined ? null : (
-      <section className="ovm-card" aria-label={t("rememberTitle")}>
-        <h2>{t("rememberTitle")}</h2>
-        <SegmentedControl
-          id="ovm-remember"
-          label={t("rememberLabel")}
-          value={rememberBlocked ? "blocked" : "allowed"}
-          disabled={rememberBusy}
-          options={[
-            { value: "allowed", label: t("rememberAllow") },
-            { value: "blocked", label: t("rememberBlock") },
-          ]}
-          onChange={(next: string) => void saveRememberBlocked(next === "blocked")}
-        />
-        <p className="ovm-hint ovm-isolationHint">{t("rememberHint")}</p>
-        {rememberStatus !== "" ? <p className="ovm-status" role="status">{rememberStatus}</p> : null}
-      </section>
+    {mcpTools === undefined ? null : (
+      <McpToolsCard
+        value={mcpTools}
+        busy={mcpToolsBusy}
+        status={mcpToolsStatus}
+        onChange={(level) => void saveMcpTools(level)}
+        t={t}
+      />
+    )}
+    {restricted === undefined ? null : (
+      <RestrictedSessionsCard
+        value={restricted}
+        busy={restrictedBusy}
+        status={restrictedStatus}
+        onChange={(next) => void saveRestricted(next)}
+        t={t}
+      />
     )}
     {recallScope === undefined ? null : (
       <IsolationCard
@@ -820,17 +859,19 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
         t={t}
       />
     )}
+    <CommitTuningCard apiPrefix={apiPrefix} fetchFn={fetchFn} t={t} disabled={busy || initializing} />
     {recallTuning === undefined ? null : (
       <TuningCard
         view={recallTuning}
         draft={tuningDraft}
-        dirtyCount={Object.keys(tuningDirty).length}
+        baseline={tuningBaseline}
         busy={busy}
         initializing={initializing}
         envVars={tuningEnvVars}
         workspaceLayers={tuningWorkspaceLayers}
         onChange={changeTuning}
-        onSave={saveTuning}
+        onSuggest={suggestTuning}
+        onSave={() => void saveTuning()}
         t={t}
       />
     )}

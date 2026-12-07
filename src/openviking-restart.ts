@@ -33,7 +33,7 @@ export interface RegistryLike {
 /** `restart-timeout` comes from the route, not from `restartOfficialOpenViking`:
  * a fiber restart that neither resolves nor rejects would otherwise leave the
  * panel waiting forever, with every control disabled. */
-export type RestartReason = "plugin-unavailable" | "restart-failed" | "restart-timeout";
+export type RestartReason = "plugin-unavailable" | "restart-failed" | "restart-timeout" | "restart-in-progress";
 
 export interface RestartResult {
   restarted: boolean;
@@ -120,8 +120,9 @@ export async function restartOfficialOpenViking(ctx: unknown): Promise<RestartRe
   }
   const results = await Promise.allSettled(fibers.map((fiber) => fiber.restart()));
   const restarted = results.filter((result) => result.status === "fulfilled").length;
-  if (restarted > 0) return { restarted: true, count: restarted };
+  // A partial reload cannot acknowledge a plan for every mounted instance.
+  if (restarted === results.length) return { restarted: true, count: restarted };
   const failure = results.find((result): result is PromiseRejectedResult => result.status === "rejected");
   const error = failure?.reason instanceof Error ? failure.reason.message : String(failure?.reason ?? "unknown");
-  return { restarted: false, count: 0, reason: "restart-failed", error };
+  return { restarted: false, count: restarted, reason: "restart-failed", error };
 }

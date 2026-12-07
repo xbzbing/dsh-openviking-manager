@@ -3,18 +3,26 @@ import assert from "node:assert/strict";
 import { createServer, request as httpRequest } from "node:http";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { makeManagerRoutes } from "../../lib/manager-api.js";
 import { isSessionOpenVikingEnabled } from "../../lib/session-toggle.js";
+import { SessionModeRuntimeUnconfirmedError } from "../../lib/session-admission-state.js";
 
 const ADMIN_PATH = "/plugins/dsh-openviking-manager/api/admin";
 const SESSION_TOGGLE_PATH = "/plugins/dsh-openviking-manager/api/session-toggle";
 const VERSION_PATH = "/plugins/dsh-openviking-manager/api/version";
 
 async function withRoutes(t, ovcliPath, options = {}) {
-  const routes = new Map(makeManagerRoutes({ ovcliPath, sessionGateStatus: () => ({ available: true, kind: "flow" }), ...options }).map((route) => [route.path, route.handler]));
+  const root = dirname(ovcliPath);
+  const ovconfPath = options.ovconfPath ?? join(root, "ov.conf");
+  const env = { DSH_HOME: join(root, "dsh"), OPENVIKING_HOME: join(root, "home"), OPENVIKING_STATE_DIR: join(root, "state"),
+    OPENVIKING_CLI_CONFIG_FILE: ovcliPath, OPENVIKING_CONFIG_FILE: ovconfPath, ...options.env };
+  const routes = new Map(makeManagerRoutes({ ovcliPath, ovconfPath, sessionGateStatus: () => ({ available: true, kind: "flow" }), ...options, env }).map((route) => [route.path, route.handler]));
   const server = createServer((req, res) => {
-    const path = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    if (!url.searchParams.has("cwd")) url.searchParams.set("cwd", root);
+    req.url = url.pathname + url.search;
+    const path = url.pathname;
     const handler = routes.get(path);
     if (!handler) {
       res.writeHead(404).end();
@@ -74,6 +82,35 @@ test("admin still accepts an explicit url fallback when ovcli.conf is missing", 
   assert.equal(status, 400);
   assert.equal(json.ok, false);
   assert.equal(json.code, undefined);
+});
+
+test("a saved session mode with an unreadable runtime table is reported as unconfirmed", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "dsh-ovm-manager-api-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const sessionId = `unit-session-unconfirmed-${process.pid}-${Date.now()}`;
+  const base = await withRoutes(t, join(directory, "ovcli.conf"), {
+    sessionAdmission: {
+      get: () => ({ mode: "read-only", canRead: true, canWrite: false }),
+      preview: () => ({ mode: "off", canRead: false, canWrite: false }),
+      setMode: async () => { throw new SessionModeRuntimeUnconfirmedError(new Error("unreadable preferences")); },
+      readOnlyAvailable: () => true,
+    },
+  });
+
+  const response = await fetch(`${base}${SESSION_TOGGLE_PATH}`, {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ sessionId, mode: "off" }),
+  });
+  assert.equal(response.status, 409);
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  const json = await response.json();
+  assert.equal(json.ok, false);
+  assert.equal(json.code, "session-mode-unconfirmed");
+  assert.match(json.error, /saved, but the runtime admission state could not be confirmed/);
+  // The route must not publish the unconfirmed mode as the live one.
+  assert.equal(json.value.sessionId, sessionId);
+  assert.equal(json.value.enabled, true);
 });
 
 test("session-toggle reads the default and applies validated updates", async (t) => {

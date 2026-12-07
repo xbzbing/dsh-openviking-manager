@@ -1,12 +1,15 @@
 import type { Translation } from "./i18n.js";
+import { RuntimeStateNotice } from "./runtime-state-notice.js";
+import { SOURCE_KEYS, isConfigSource, isConfigRuntimeState, type ConfigSource, type ConfigRuntimeState } from "./view-keys.js";
 
 export interface PeerIdView {
   peerId: string;
-  source: "env" | "workspace" | "plugin.dsh" | "plugin" | "ovcli" | "default";
+  source: ConfigSource;
   envOverride: string;
   ovcliOverride: string;
   sharedPeerId: string;
   restartPending: boolean;
+  runtimeState?: ConfigRuntimeState;
   project: unknown;
 }
 
@@ -23,6 +26,9 @@ export function PeerIdCard(props: {
   t: Translation;
 }) {
   const { view, draft, locked, busy, onDraft, onSave, onFill, t } = props;
+  if (!isConfigSource(view.source) || !isConfigRuntimeState(view.runtimeState)) {
+    return <section className="ovm-card" aria-label={t("peerIdLabel")}><h2>{t("peerIdLabel")}</h2><p className="ovm-warning" role="alert">{t("configSourceUnavailable")}</p></section>;
+  }
   return (
 
       <section className="ovm-card" aria-label={t("peerIdLabel")}>
@@ -56,6 +62,11 @@ export function PeerIdCard(props: {
         {view.source === "env" ? <p className="ovm-warning" role="alert">{t("peerIdEnvWarning")}</p> : null}
         {view.source === "ovcli" ? <p className="ovm-warning" role="alert">{t("peerIdCredentialWarning")}</p> : null}
         {view.source === "workspace" ? <p className="ovm-warning" role="alert">{t("tuningWorkspaceWarning", { keys: "peer.id" })}</p> : null}
+        {view.source === "ov.conf" || view.source === "host" ? <>
+          <p className="ovm-hint">{t("configSourceValue", { value: view.peerId || t("configEmptyEffective"), source: t(SOURCE_KEYS[view.source]) })}</p>
+          <p className="ovm-hint">{t("configExternalDraftNotice")}</p>
+        </> : null}
+        <RuntimeStateNotice runtimeState={view.runtimeState} t={t} />
       </section>
   );
 }

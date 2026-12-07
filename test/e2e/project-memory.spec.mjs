@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test, expect } from "@playwright/test";
+import { bindFixtureCwd, managerFixtureOptions } from "../fixtures/manager-env.mjs";
 
 const root = fileURLToPath(new URL("../..", import.meta.url));
 
@@ -27,7 +28,7 @@ async function startFixture({ workspacePaths, initialConfig, env: extraEnv = {} 
   };
   const options = { ovcliPath: configPath, env, preferencesPath: join(directory, "preferences.json") };
   if (workspacePaths) options.workspacePaths = workspacePaths;
-  const routes = new Map(api.makeManagerRoutes(options).map((route) => [route.path, route.handler]));
+  const routes = new Map(api.makeManagerRoutes(managerFixtureOptions(directory, options)).map((route) => [route.path, route.handler]));
   const server = createServer((req, res) => {
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
     if (url.pathname === "/") {
@@ -40,6 +41,7 @@ async function startFixture({ workspacePaths, initialConfig, env: extraEnv = {} 
       res.end(script);
       return;
     }
+    bindFixtureCwd(req, url, directory);
     const handler = routes.get(url.pathname);
     if (handler) return handler(req, res);
     res.writeHead(404).end();

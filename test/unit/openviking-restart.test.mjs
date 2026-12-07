@@ -62,12 +62,12 @@ test("a rejected restart reports restart-failed with the error message", async (
   assert.equal(result.error, "fiber is inactive");
 });
 
-test("one failing fiber among many still counts as a restart", async () => {
+test("one failing fiber among many reports partial progress without acknowledging a complete reload", async () => {
   const good = { restart: async () => {} };
   const bad = { restart: async () => { throw new Error("nope"); } };
   const ctx = { registry: { forEach: (visit) => visit({ name: OFFICIAL_PLUGIN_NAME, fibers: [bad, good] }, 0) } };
 
   const result = await restartOfficialOpenViking(ctx);
 
-  assert.deepEqual(result, { restarted: true, count: 1 });
+  assert.deepEqual(result, { restarted: false, count: 1, reason: "restart-failed", error: "nope" });
 });
