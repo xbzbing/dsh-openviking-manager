@@ -128,8 +128,10 @@ export function mergePreferences(root: Record<string, unknown>, patch: object): 
   return ownProperties([...Object.entries(root), ...Object.entries(patch)]);
 }
 
-/** Replace the file atomically: a private directory, a private temporary file
- * in the same directory, then rename. Readers never observe a partial file. */
+/** Replace the file atomically: a private temporary file in the same directory,
+ * then rename. A missing directory is created 0o700; an existing one keeps its
+ * mode, so this never claims to repair permissions. Readers never observe a
+ * partial file. */
 export async function writePreferences(path: string, root: Record<string, unknown>): Promise<void> {
   const text = `${JSON.stringify(preferencesObject(root), null, 2)}\n`;
   checkSize(Buffer.byteLength(text, "utf8"));

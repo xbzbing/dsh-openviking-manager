@@ -157,7 +157,12 @@ export function apply(ctx: Context): void {
     () => preferenceError ? failedPreferencePolicy : undefined, () => restricted);
   try {
     for (const [id, mode] of Object.entries(loadSessionModesSync(preferencesPath))) configuredModes.set(id, mode);
-  } catch { preferenceError = true; }
+  } catch (error) {
+    // The latch is the product behaviour; the warning is the only trace a
+    // damaged file leaves, since the request path answers 500 without a log.
+    preferenceError = true;
+    host.logger?.warn?.("openviking-manager: manager preferences are unreadable; session admission stays read-only until the file can be read", error);
+  }
   const policyFor = (id: string, event: string, subagent = false): MemoryAdmission => admission.forEvent(id, event, subagent);
   // Legacy initialize/profile/recall share session creation and pending replay
   // with writes. Without a native read-only seam, only full admits any runtime
