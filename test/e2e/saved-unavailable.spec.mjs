@@ -81,8 +81,6 @@ for (const [setting, title, field, newValue, key, reread] of [
     if (setting === "tuning") {
       await region.locator("summary").click();
       await region.getByLabel(field, { exact: true }).fill(newValue);
-      // Both tuning cards gate the save on acknowledging the reload risk.
-      await region.getByRole("checkbox", { name: "I understand the reload and final-commit risk" }).check();
     } else if (setting === "peer") {
       await region.locator("summary").click();
       await region.getByRole("textbox", { name: field, exact: true }).fill(newValue);
@@ -131,7 +129,6 @@ for (const kind of ["timeout", "partial"]) test(`commit save with a real ${kind}
     await expandCard(page);
     const region = page.getByRole("region", { name: "Capture and commit", exact: true });
     await region.getByRole("button", { name: "Use suggested values" }).click();
-    await region.getByRole("checkbox", { name: "I understand the reload and final-commit risk" }).check();
     const response = page.waitForResponse(value => value.request().method() === "PUT" && new URL(value.url()).pathname.endsWith("/commit-tuning"));
     await region.getByRole("button", { name: "Save commit settings" }).click();
     const saved = await response;
@@ -151,7 +148,6 @@ for (const kind of ["timeout", "partial"]) test(`commit save with a real ${kind}
     await region.getByRole("button", { name: "Reread commit settings" }).click();
     await expect(region.getByLabel("Commit token threshold", { exact: true })).toHaveValue("250000");
     await expect(region.getByLabel("Idle commit delay (seconds)", { exact: true })).toHaveValue("0");
-    await expect(region.getByRole("checkbox", { name: "I understand the reload and final-commit risk" })).not.toBeChecked();
     expect(f.requests.filter(request => request.method === "PUT" && request.path.endsWith("/commit-tuning"))).toHaveLength(1);
   } finally { await f.close(); }
 });

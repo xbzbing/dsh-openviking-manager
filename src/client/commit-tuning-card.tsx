@@ -13,7 +13,7 @@ export function CommitTuningCard({ apiPrefix, fetchFn, t, disabled = false, cwd 
   apiPrefix: string; fetchFn: typeof fetch; t: Translation; disabled?: boolean; cwd?: string;
 }) {
   const state = useCommitTuning(apiPrefix, fetchFn, cwd);
-  const { view, draft, dirty, status, acknowledged } = state;
+  const { view, draft, dirty, status } = state;
   const blocked = disabled || state.blocked;
   const invalidKeys = invalidDraftKeys(draft);
   const invalidDraft = invalidKeys.length > 0;
@@ -33,15 +33,12 @@ export function CommitTuningCard({ apiPrefix, fetchFn, t, disabled = false, cwd 
     status={status === "" ? "" : t(status)}
     diffs={diffs}
     footnote={t("commitTuningInheritHint")}
-    extraRisk={t("commitTuningReloadRiskExtra")}
-    acknowledged={acknowledged}
-    onAcknowledge={state.setAcknowledged}
     actions={<>
       <button type="button" className="ovm-secondary" disabled={blocked} onClick={state.suggest}>{t("knobSuggest")}</button>
       <button type="button" className="ovm-secondary" disabled={blocked} onClick={state.inherit}>{t("commitTuningRestore")}</button>
     </>}
     saveLabel={t("commitTuningSave")}
-    canSave={diffs.length > 0 && acknowledged && !invalidDraft}
+    canSave={diffs.length > 0 && !invalidDraft}
     onSubmit={() => { void state.save(); }}
     ready={view?.kind === "ready"}
     footer={<div className="ovm-actions"><button type="button" className="ovm-secondary" disabled={blocked} onClick={() => void state.reread()}>{t("commitTuningReread")}</button></div>}

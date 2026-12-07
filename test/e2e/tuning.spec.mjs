@@ -59,12 +59,6 @@ async function expandTuning(page) {
   await tuningPanel(page).locator("summary").click();
 }
 
-/** Both tuning cards gate a save on acknowledging the reload's final-commit risk. */
-async function acknowledgeTuning(page) {
-  const box = page.getByRole("checkbox", { name: "I understand the reload and final-commit risk" });
-  if (!(await box.isChecked())) await box.check();
-}
-
 test("recall tuning writes the official keys and reloads the plugin", async ({ page }) => {
   let restarts = 0;
   const fixture = await startTuningFixture({
@@ -96,9 +90,6 @@ test("recall tuning writes the official keys and reloads the plugin", async ({ p
     // The request timeout is a pinned knob that loads its product default.
     await expect(page.getByLabel("Request timeout (ms)")).toHaveValue("15000");
     await expect(page.getByText("Official default: 0", { exact: true })).toBeVisible();
-    // The card warns up front that saving triggers an automatic reload.
-    await expect(page.getByRole("region", { name: "Recall tuning" }).getByText(/Saving reloads the official plugin/)).toBeVisible();
-
     await page.getByLabel("Recall score threshold").fill("0.62");
     await page.getByLabel("Maximum injected items").fill("6");
     await page.getByLabel("Query expansion").click();
@@ -106,7 +97,6 @@ test("recall tuning writes the official keys and reloads the plugin", async ({ p
     await page.getByLabel("Excluded URIs").fill("viking://user/xubingzhen/skills\nviking://resources\n");
     await page.getByLabel("Request timeout (ms)").fill("12000");
     await page.getByLabel("Recall search timeout (ms)").fill("2000");
-    await acknowledgeTuning(page);
     await page.getByRole("button", { name: "Save recall tuning" }).click();
 
     await expect(page.getByRole("status")).toContainText("The official memory plugin reloaded. The new setting is active.");
@@ -235,7 +225,6 @@ test("clearing a field restores that knob's default: the product one, or the off
     await page.getByLabel("Excluded URIs").fill("");
     await page.getByLabel("Request timeout (ms)").fill("");
     await page.getByLabel("Recall search timeout (ms)").fill("");
-    await acknowledgeTuning(page);
     await page.getByRole("button", { name: "Save recall tuning" }).click();
 
     await expect(page.getByRole("status")).toContainText("The official memory plugin reloaded. The new setting is active.");
@@ -303,7 +292,6 @@ test("renders the recall tuning section in Simplified Chinese", async ({ page })
     await expect(page.getByLabel("召回分数阈值")).toHaveValue("0.5");
     await expect(page.getByLabel("排除的 URI")).toBeVisible();
     await expect(page.getByRole("button", { name: "保存召回调优" })).toBeVisible();
-    await expect(chinesePanel.getByText(/保存会重载官方插件/)).toBeVisible();
   } finally {
     await fixture.close();
   }
@@ -333,7 +321,6 @@ test("an unrelated save never copies an env-overridden value into plugin.dsh", a
     // Only the edited knob is submitted. The env value is effective for the
     // process but must not become a file value for the next one.
     await page.getByLabel("Maximum injected items").fill("6");
-    await acknowledgeTuning(page);
     await page.getByRole("button", { name: "Save recall tuning" }).click();
     await expect.poll(() => restarts).toBe(1);
 

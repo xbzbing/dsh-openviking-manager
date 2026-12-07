@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import type { Translation } from "./i18n.js";
-import { KnobCard, KnobField, useKnobAcknowledgement, type KnobDiff } from "./knob-card.js";
+import { KnobCard, KnobField, type KnobDiff } from "./knob-card.js";
 import { MenuSelect } from "./menu-select.js";
 import { SOURCE_KEYS, isConfigSource, isConfigRuntimeState, type ConfigSource, type ConfigRuntimeState } from "./view-keys.js";
 
@@ -95,7 +95,6 @@ export function TuningCard(props: {
 }) {
   const { view, draft, baseline, busy, initializing, envVars, workspaceLayers, onChange, onSuggest, onSave, t } = props;
   const diffs = draftDiffs(draft, baseline, t);
-  const [acknowledged, setAcknowledged] = useKnobAcknowledgement(diffs.length);
   const knobs = RECALL_KEYS.map((key) => [key, view[key]] as const);
   if (!knobs.every(([, knob]) => isConfigSource(knob?.source)) || !isConfigRuntimeState(view.runtimeState)) {
     return <section className="ovm-card" aria-label={t("tuningTitle")}><h2>{t("tuningTitle")}</h2><p className="ovm-warning" role="alert">{t("configSourceUnavailable")}</p></section>;
@@ -150,11 +149,9 @@ export function TuningCard(props: {
     dirtyCount={diffs.length}
     diffs={diffs}
     footnote={t("tuningSharedRestoreNote")}
-    acknowledged={acknowledged}
-    onAcknowledge={setAcknowledged}
     actions={<button type="button" className="ovm-secondary" disabled={busy || initializing} onClick={onSuggest}>{t("knobSuggest")}</button>}
     saveLabel={t("saveTuning")}
-    canSave={diffs.length > 0 && acknowledged}
+    canSave={diffs.length > 0}
     onSubmit={onSave}
     notices={notices}
   >

@@ -65,7 +65,6 @@ test("editing idle alone preserves official-coercible DSH strings and shows ever
     await expect(card(page).getByText("commitIdleSeconds: 600 → 0", { exact: true })).toBeVisible();
     await expect(card(page).getByText(/^commitTokenThreshold:/)).toHaveCount(0);
     await expect(card(page).getByText(/^autoCommitOnCompact:/)).toHaveCount(0);
-    await card(page).getByRole("checkbox", { name: "I understand the reload and final-commit risk" }).check();
     await card(page).getByRole("button", { name: "Save commit settings" }).click();
     await expect(card(page).getByRole("status")).toContainText("the official plugin confirmed a reload");
     expect(puts).toHaveLength(1);

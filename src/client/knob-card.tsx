@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import type { ReactNode } from "react";
 import type { Translation } from "./i18n.js";
 import { RuntimeStateNotice } from "./runtime-state-notice.js";
 import type { ConfigRuntimeState } from "./view-keys.js";
@@ -51,8 +51,9 @@ export interface KnobDiff {
 
 /** The card frame both tuning cards render into. Saving either card writes
  * `plugin.dsh` in the same file and reloads the official plugin, so the frame —
- * fold, field grid, pending diff, reload risk, acknowledgement, save — is the
- * same; only the knobs and the card-specific wording differ. */
+ * fold, field grid, pending diff, save — is the same; only the knobs and the
+ * card-specific wording differ. A save is the manager's action; it asks the
+ * user for no acknowledgement of what the reload does. */
 export function KnobCard(props: {
   t: Translation;
   title: string;
@@ -65,10 +66,6 @@ export function KnobCard(props: {
   diffs: readonly KnobDiff[];
   /** How clearing a field behaves — the same explanation on both cards. */
   footnote?: string;
-  /** Card-specific risk appended under the shared reload risk. */
-  extraRisk?: string | undefined;
-  acknowledged: boolean;
-  onAcknowledge: (value: boolean) => void;
   actions?: ReactNode;
   saveLabel: string;
   canSave: boolean;
@@ -77,7 +74,7 @@ export function KnobCard(props: {
   notices?: ReactNode;
   /** Card-only controls rendered under the form (e.g. a manual reread). */
   footer?: ReactNode;
-  /** False when there is no usable view: no fields, no save, no acknowledgement. */
+  /** False when there is no usable view: no fields and no save. */
   ready?: boolean;
 }) {
   const { t, busy } = props;
@@ -98,12 +95,6 @@ export function KnobCard(props: {
               <ul className="ovm-workspaceRisks">{props.diffs.map((diff) => <li key={diff.key}>{t("knobDiff", { key: diff.key, before: diff.before, after: diff.after })}</li>)}</ul>
             </div> : null}
             {props.footnote === undefined ? null : <p className="ovm-hint">{props.footnote}</p>}
-            <p className="ovm-warning" id="ovm-knob-risk">{t("knobReloadRisk")}{props.extraRisk === undefined ? "" : ` ${props.extraRisk}`}</p>
-            <label className="ovm-commitAck">
-              <input type="checkbox" checked={props.acknowledged} disabled={busy} aria-describedby="ovm-knob-risk"
-                onChange={(event) => props.onAcknowledge(event.target.checked)} />
-              {t("knobAcknowledge")}
-            </label>
             <div className="ovm-actions">
               {props.actions}
               <button type="submit" disabled={busy || !props.canSave}>{props.saveLabel}</button>
@@ -116,12 +107,4 @@ export function KnobCard(props: {
       <RuntimeStateNotice runtimeState={props.runtimeState} t={props.t} />
     </section>
   );
-}
-
-/** Acknowledgement is per draft: a save that lands resets it, so the next change
- * has to be acknowledged again instead of inheriting consent. */
-export function useKnobAcknowledgement(dirtyCount: number): [boolean, (value: boolean) => void] {
-  const [acknowledged, setAcknowledged] = useState(false);
-  useEffect(() => { if (dirtyCount === 0) setAcknowledged(false); }, [dirtyCount]);
-  return [acknowledged, setAcknowledged];
 }

@@ -168,8 +168,7 @@ for (const [width, productionLoader] of [[320, false], [1440, false], [1440, tru
       await card(page).getByLabel("Idle commit delay (seconds)", { exact: true }).fill("0");
       await card(page).getByLabel("Commit on compaction", { exact: true }).click();
       await page.getByRole("menuitem", { name: "Off (false)", exact: true }).click();
-      await expect(save).toBeDisabled();
-      await card(page).getByRole("checkbox", { name: "I understand the reload and final-commit risk" }).check();
+      await expect(save).toBeEnabled();
       await save.click();
       await expect(card(page).getByRole("status")).toContainText("the official plugin confirmed a reload");
       expect((await fixture.inspect()).restarts).toBe(1);

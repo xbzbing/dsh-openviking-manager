@@ -17,7 +17,6 @@ const ready = (extra = {}) => ({ kind: "ready", revision, restartPending: false,
 }, ...extra });
 const card = (page) => page.getByRole("region", { name: "Capture and commit" });
 const save = (page) => card(page).getByRole("button", { name: "Save commit settings" });
-const confirm = (page) => card(page).getByRole("checkbox", { name: "I understand the reload and final-commit risk" });
 
 async function startFixture(componentOnly = false) {
   const directory = await mkdtemp(join(tmpdir(), "dsh-ov-commit-ui-"));
@@ -111,13 +110,12 @@ test("commit card loads effective defaults without writing and recommendations o
     await expect(card(page).getByLabel("Idle commit delay (seconds)", { exact: true })).toHaveValue("0");
     await expect(card(page).getByLabel("Commit on compaction", { exact: true })).toHaveAttribute("data-value", "false");
     await expect(card(page).getByText("commitTokenThreshold: inherit → 250000", { exact: true })).toBeVisible();
-    await expect(card(page).getByText(/the old instance may do one final commit for sessions it already opened/)).toBeVisible();
-    await expect(save(page)).toBeDisabled();
+    await expect(save(page)).toBeEnabled();
     expect(methods).toEqual(["GET"]);
   } finally { await fixture.close(); }
 });
 
-test("saving sends all three file values only after acknowledgement and reports reload separately", async ({ page }) => {
+test("saving sends all three file values and reports reload separately", async ({ page }) => {
   const puts = [];
   const fixture = await openCard(page, async (route) => {
     if (route.request().method() === "PUT") {
@@ -139,7 +137,6 @@ test("saving sends all three file values only after acknowledgement and reports 
     await expect(card(page).getByText(/OPENVIKING_COMMIT_TOKEN_THRESHOLD/)).toBeVisible();
     await card(page).getByLabel("Idle commit delay (seconds)", { exact: true }).fill("120");
     await expect(card(page).getByText(/positive values below 300/)).toBeVisible();
-    await confirm(page).check();
     await save(page).click();
     await expect(card(page).getByRole("status")).toContainText("Saved, but reload was not confirmed");
     expect(puts).toEqual([{ revision, values: { commitTokenThreshold: 200000, commitIdleSeconds: 120, autoCommitOnCompact: null } }]);
@@ -165,14 +162,12 @@ test("stale revision rereads once without retrying the write or discarding the u
   try {
     await expect(card(page)).toBeVisible();
     await card(page).getByLabel("Commit token threshold", { exact: true }).fill("250000");
-    await confirm(page).check();
     await save(page).click();
     await expect(card(page).getByRole("status")).toContainText("Configuration changed elsewhere");
     await expect(card(page).getByLabel("Commit token threshold", { exact: true })).toHaveValue("250000");
     // The new revision must not let an untouched old field overwrite the
     // external edit. Keep only the user's dirty draft, refresh other fields.
     await expect(card(page).getByLabel("Idle commit delay (seconds)", { exact: true })).toHaveValue("600");
-    await expect(confirm(page)).not.toBeChecked();
     expect(gets).toBe(2);
     expect(puts).toHaveLength(1);
     await expect(card(page)).not.toContainText("secret server details");
@@ -200,7 +195,6 @@ test("restoring inheritance sends three nulls and distinguishes confirmed reload
     await card(page).getByRole("button", { name: "Restore DSH inheritance" }).click();
     await expect(card(page).getByText(/this may not restore official defaults/)).toBeVisible();
     await expect(card(page).getByLabel("Commit on compaction", { exact: true })).toHaveAttribute("data-value", "");
-    await confirm(page).check();
     await save(page).click();
     await expect(card(page).getByRole("status")).toContainText("the official plugin confirmed a reload");
     expect(puts).toEqual([{ revision, values: { commitTokenThreshold: null, commitIdleSeconds: null, autoCommitOnCompact: null } }]);
@@ -225,7 +219,6 @@ test("workspace override stays read-only as an effective value and is not copied
     await expect(card(page).getByLabel("Commit token threshold", { exact: true })).toHaveValue("");
     await expect(card(page).getByText(/Workspace configuration outranks file settings/)).toBeVisible();
     await card(page).getByLabel("Idle commit delay (seconds)", { exact: true }).fill("0");
-    await confirm(page).check();
     await save(page).click();
     await expect(card(page).getByRole("status")).toContainText("nothing was written and no reload was requested");
     expect(puts).toEqual([{ revision, values: { commitTokenThreshold: null, commitIdleSeconds: 0, autoCommitOnCompact: null } }]);
@@ -253,7 +246,6 @@ for (const [source, label, warning] of [
     await expect(card(page).getByText(`Effective: 900000 · Source: ${label}`, { exact: true })).toBeVisible();
     await expect(card(page).getByText(warning, { exact: false })).toBeVisible();
     await card(page).getByLabel("Idle commit delay (seconds)", { exact: true }).fill("0");
-    await confirm(page).check();
     await save(page).click();
     await expect(card(page).getByRole("status")).toContainText("nothing was written");
     expect(puts[0].values).toEqual({ commitTokenThreshold: 200000, commitIdleSeconds: 0, autoCommitOnCompact: null });
@@ -300,7 +292,6 @@ test("invalid numeric drafts expose field errors to keyboard and screen-reader u
     await expect(threshold).toHaveAttribute("aria-invalid", "false");
     await expect(idle).toHaveAttribute("aria-invalid", "true");
     await expect(idle).toHaveAccessibleDescription(/Enter an integer from 0 to 604800, or leave empty/);
-    await confirm(page).check();
     await expect(save(page)).toBeDisabled();
     await idle.fill("0");
     await expect(idle).toHaveAttribute("aria-invalid", "false");
@@ -352,8 +343,6 @@ test("Chinese narrow-screen card is keyboard operable and recommendation never s
     await expect(zhCard.getByLabel("提交 Token 阈值", { exact: true })).toHaveValue("250000");
     await expect(zhCard.getByText(/正数小于 300 时实际请求会提升至 300 秒/)).toBeVisible();
     await expect(zhCard.getByText(/不关闭 end\/teardown 提交/)).toBeVisible();
-    await zhCard.getByRole("checkbox", { name: "我已了解重载与末次提交风险" }).focus();
-    await page.keyboard.press("Space");
     await expect(zhCard.getByRole("button", { name: "保存提交设置" })).toBeEnabled();
     expect(methods).toEqual(["GET"]);
     expect(errors).toEqual([]);
@@ -395,7 +384,6 @@ test("delayed PUT cannot publish a save result after API switch or cause cleanup
   }, { componentOnly: true });
   try {
     await card(page).getByRole("button", { name: "Use suggested values" }).click();
-    await confirm(page).check();
     await save(page).click();
     await expect.poll(() => !!delayedPut).toBe(true);
     await page.getByRole("button", { name: "Switch API" }).click();
@@ -438,15 +426,13 @@ for (const [name, response, message, keepsDraft] of [
   });
   try {
     await card(page).getByRole("button", { name: "Use suggested values" }).click();
-    await confirm(page).check();
     await save(page).click();
     await expect(card(page).getByText(message, { exact: false })).toBeVisible();
     await expect(card(page)).not.toContainText("secret-server-value");
     expect(methods).toEqual(["GET", "PUT"]);
     if (keepsDraft) {
       await expect(card(page).getByLabel("Commit token threshold", { exact: true })).toHaveValue("250000");
-      await expect(confirm(page)).not.toBeChecked();
-      await expect(save(page)).toBeDisabled();
+      await expect(save(page)).toBeEnabled();
     } else await expect(save(page)).toHaveCount(0);
   } finally { await fixture.close(); }
 });

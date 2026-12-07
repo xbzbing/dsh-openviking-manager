@@ -10,7 +10,6 @@ export function useCommitTuning(apiPrefix: string, fetchFn: typeof fetch, cwd?: 
   const [draft, setDraft] = useState<CommitDraft>(EMPTY_COMMIT_DRAFT);
   const [busy, setBusy] = useState(true);
   const [status, setStatus] = useState<TranslationKey | "">("commitTuningLoading");
-  const [acknowledged, setAcknowledged] = useState(false);
   const latest = useRef({ apiPrefix, cwd, fetchFn });
   latest.current = { apiPrefix, cwd, fetchFn };
   const lease = useRef<{ url: string; controller: AbortController; inFlight: boolean; apiPrefix: string; cwd?: string; fetchFn: typeof fetch }>(undefined);
@@ -19,7 +18,7 @@ export function useCommitTuning(apiPrefix: string, fetchFn: typeof fetch, cwd?: 
 
   useEffect(() => {
     const controller = new AbortController();
-    setView(undefined); setDraft(EMPTY_COMMIT_DRAFT); setBusy(true); setStatus("commitTuningLoading"); setAcknowledged(false);
+    setView(undefined); setDraft(EMPTY_COMMIT_DRAFT); setBusy(true); setStatus("commitTuningLoading");
     let url: string;
     try { url = commitUrl(apiPrefix, cwd); }
     catch { setBusy(false); setStatus("commitTuningError"); return () => controller.abort(); }
@@ -43,16 +42,16 @@ export function useCommitTuning(apiPrefix: string, fetchFn: typeof fetch, cwd?: 
   const blocked = busy || !readyLease;
   function change(key: CommitKey, value: string) {
     if (blocked) return;
-    setDraft((before) => ({ ...before, [key]: value })); setAcknowledged(false); setStatus("");
+    setDraft((before) => ({ ...before, [key]: value })); setStatus("");
   }
   function replaceDraft(next: CommitDraft) {
     if (blocked) return;
-    setDraft(next); setAcknowledged(false); setStatus("");
+    setDraft(next); setStatus("");
   }
   async function reread() {
     const session = lease.current;
     if (!session || !current(session) || session.inFlight) return;
-    session.inFlight = true; setBusy(true); setAcknowledged(false); setStatus("commitTuningLoading");
+    session.inFlight = true; setBusy(true); setStatus("commitTuningLoading");
     try {
       const next = await requestCommit(fetchFn, session.url, session.controller.signal);
       if (!current(session)) return;
@@ -64,22 +63,21 @@ export function useCommitTuning(apiPrefix: string, fetchFn: typeof fetch, cwd?: 
   async function save() {
     const session = lease.current;
     const values = draftValues(draft);
-    if (!session || !current(session) || session.inFlight || view?.kind !== "ready" || !acknowledged || dirty.length === 0) return;
+    if (!session || !current(session) || session.inFlight || view?.kind !== "ready" || dirty.length === 0) return;
     if (!values) { setStatus("commitTuningInvalid"); return; }
     session.inFlight = true; setBusy(true); setStatus("commitTuningSaving");
     try {
       const next = await requestCommit(fetchFn, session.url, session.controller.signal, { revision: view.revision, values }) as SavedCommitResult;
       if (!current(session)) return;
       if (next.kind === "unavailable") {
-        setView(undefined); setAcknowledged(false);
+        setView(undefined);
         setStatus(!next.save.changed ? "commitTuningNoChangeUnknown" : next.restart.restarted ? "commitTuningSavedViewUnknown" : "commitTuningSavedPending");
         return;
       }
-      setView(next); setDraft(fileDraft(next)); setAcknowledged(false);
+      setView(next); setDraft(fileDraft(next));
       setStatus(!next.save.changed ? "commitTuningNoChange" : next.restart.restarted ? "commitTuningSavedReloaded" : "commitTuningSavedPending");
     } catch (error) {
       if (!current(session)) return;
-      setAcknowledged(false);
       if (error instanceof CommitRequestError && error.code === "conflict") {
         try {
           const next = await requestCommit(fetchFn, session.url, session.controller.signal);
@@ -99,6 +97,6 @@ export function useCommitTuning(apiPrefix: string, fetchFn: typeof fetch, cwd?: 
       }
     } finally { if (current(session)) { session.inFlight = false; setBusy(false); } }
   }
-  return { view: readyLease ? view : undefined, draft, busy, blocked, status, acknowledged, setAcknowledged, dirty, change, save, reread,
+  return { view: readyLease ? view : undefined, draft, busy, blocked, status, dirty, change, save, reread,
     suggest: () => replaceDraft(SUGGESTED_COMMIT_DRAFT), inherit: () => replaceDraft(EMPTY_COMMIT_DRAFT) };
 }
