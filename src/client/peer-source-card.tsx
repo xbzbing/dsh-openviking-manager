@@ -4,6 +4,7 @@ import {
   type MenuItem,
 } from "@deepseek-ai/dsh-client-ui-primitives";
 import type { Translation, TranslationKey } from "./i18n.js";
+import { RuntimeStateNotice } from "./runtime-state-notice.js";
 import { SOURCE_KEYS, isConfigSource, isConfigRuntimeState, type ConfigSource, type ConfigRuntimeState } from "./view-keys.js";
 
 /** The `peer.source` rule: a policy, not a per-session value. */
@@ -110,7 +111,7 @@ export function PeerSourceCard(props: {
       </div>
       <p className="ovm-hint ovm-ruleNote"><code>{view.templates.length === 0 ? "[]" : view.templates.join(" → ")}</code> · {t(SOURCE_KEYS[view.origin])}</p>
       {view.origin === "ov.conf" || view.origin === "host" ? <p className="ovm-hint">{t("configExternalDraftNotice")}</p> : null}
-      {view.runtimeState === "unknown" || view.runtimeState === "pending" ? <p className="ovm-hint">{t(view.runtimeState === "unknown" ? "configRuntimeUnknown" : "configRuntimePending")}</p> : null}
+      <RuntimeStateNotice runtimeState={view.runtimeState} t={t} />
       {view.origin === "env" ? <p className="ovm-warning" role="alert">{t("envOverrideWarning", { variable: "OPENVIKING_PEER_SOURCE" })}</p> : null}
       {view.origin === "workspace" ? <p className="ovm-warning" role="alert">{t("tuningWorkspaceWarning", { keys: "peer.source" })}</p> : null}
       {view.sharedValue !== "" ? <p className="ovm-hint">{t("peerSourceSharedNote", { value: view.sharedValue })}</p> : null}

@@ -1,4 +1,5 @@
 import type { Translation } from "./i18n.js";
+import { RuntimeStateNotice } from "./runtime-state-notice.js";
 import { SOURCE_KEYS, isConfigSource, isConfigRuntimeState, type ConfigSource, type ConfigRuntimeState } from "./view-keys.js";
 
 export interface PeerIdView {
@@ -65,7 +66,7 @@ export function PeerIdCard(props: {
           <p className="ovm-hint">{t("configSourceValue", { value: view.peerId || t("configEmptyEffective"), source: t(SOURCE_KEYS[view.source]) })}</p>
           <p className="ovm-hint">{t("configExternalDraftNotice")}</p>
         </> : null}
-        {view.runtimeState === "unknown" || view.runtimeState === "pending" ? <p className="ovm-hint">{t(view.runtimeState === "unknown" ? "configRuntimeUnknown" : "configRuntimePending")}</p> : null}
+        <RuntimeStateNotice runtimeState={view.runtimeState} t={t} />
       </section>
   );
 }

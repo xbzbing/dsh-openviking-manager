@@ -1,5 +1,6 @@
 import { SegmentedControl } from "@deepseek-ai/dsh-client-ui-primitives";
 import type { Translation } from "./i18n.js";
+import { RuntimeStateNotice } from "./runtime-state-notice.js";
 import { SOURCE_KEYS, isConfigSource, isConfigRuntimeState, type ConfigSource, type ConfigRuntimeState } from "./view-keys.js";
 
 /** The isolation switch and the scope it applies to. The per-directory peer
@@ -63,7 +64,7 @@ export function IsolationCard(props: {
       <p className="ovm-hint ovm-isolationHint">{t("reloadNotice")}</p>
       <p className="ovm-hint">{t("configSourceValue", { value: scope.scope, source: t(SOURCE_KEYS[scope.source]) })}</p>
       {scope.source === "ov.conf" || scope.source === "host" ? <p className="ovm-hint">{t("configExternalDraftNotice")}</p> : null}
-      {scope.runtimeState === "unknown" || scope.runtimeState === "pending" ? <p className="ovm-hint">{t(scope.runtimeState === "unknown" ? "configRuntimeUnknown" : "configRuntimePending")}</p> : null}
+      <RuntimeStateNotice runtimeState={scope.runtimeState} t={t} />
       {scope.source === "env" ? <p className="ovm-warning" role="alert">{t("envOverrideWarning", { variable: "OPENVIKING_RECALL_PEER_SCOPE" })}</p> : null}
       {scope.source === "workspace" ? <p className="ovm-warning" role="alert">{t("tuningWorkspaceWarning", { keys: "recall.peer_scope" })}</p> : null}
       {scope.sharedScope !== "" ? <p className="ovm-hint">{t("projectSharedNote", { scope: scope.sharedScope })}</p> : null}

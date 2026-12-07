@@ -1,6 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react";
 import type { Translation } from "./i18n.js";
-import { isConfigRuntimeState, type ConfigRuntimeState } from "./view-keys.js";
+import { RuntimeStateNotice } from "./runtime-state-notice.js";
+import type { ConfigRuntimeState } from "./view-keys.js";
 
 /** One knob row shared by every tuning card: label, control, what the value
  * actually is right now, where it came from, and what the official default is.
@@ -112,9 +113,7 @@ export function KnobCard(props: {
         </div>
       </details>
       {props.notices}
-      {isConfigRuntimeState(props.runtimeState) && props.runtimeState !== "confirmed-plan"
-        ? <p className="ovm-warning">{t(props.runtimeState === "unknown" ? "configRuntimeUnknown" : "configRuntimePending")}</p>
-        : null}
+      <RuntimeStateNotice runtimeState={props.runtimeState} t={props.t} />
     </section>
   );
 }

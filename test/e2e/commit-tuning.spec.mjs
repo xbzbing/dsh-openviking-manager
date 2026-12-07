@@ -260,13 +260,25 @@ for (const [source, label, warning] of [
   } finally { await fixture.close(); }
 });
 
-test("unknown runtime acknowledgement is not described as a changed file or an active setting", async ({ page }) => {
+test("unknown runtime acknowledgement is a neutral hint, not a warning", async ({ page }) => {
   const fixture = await openCard(page, (route) => route.fulfill({ json: { ok: true, value: ready({ restartPending: true, runtimeState: "unknown" }) } }));
   try {
-    await expect(card(page).getByText(/The loaded configuration plan has not been confirmed/)).toBeVisible();
+    const notice = card(page).getByText(/This process has no reload on record/);
+    await expect(notice).toBeVisible();
+    await expect(notice).toHaveClass(/ovm-hint/);
+    await expect(notice).not.toHaveClass(/ovm-warning/);
     await expect(card(page)).not.toContainText("This file has changes");
     await expect(card(page).getByLabel("Commit token threshold", { exact: true })).toBeEnabled();
     await expect(save(page)).toBeDisabled();
+  } finally { await fixture.close(); }
+});
+
+test("a file changed after the last reload keeps the warning style", async ({ page }) => {
+  const fixture = await openCard(page, (route) => route.fulfill({ json: { ok: true, value: ready({ restartPending: true, runtimeState: "pending" }) } }));
+  try {
+    const notice = card(page).getByText(/The configuration changed after the last reload/);
+    await expect(notice).toBeVisible();
+    await expect(notice).toHaveClass(/ovm-warning/);
   } finally { await fixture.close(); }
 });
 
