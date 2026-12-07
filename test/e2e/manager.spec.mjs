@@ -640,6 +640,8 @@ test("limits the MCP tools from the configuration page, defaulting to no remembe
     await expect(page.getByRole("menu")).toBeVisible();
     await page.keyboard.press("Enter");
     await expect(page.getByRole("menu")).toHaveCount(0);
+    // Closing the list must not silently pick a row.
+    await expect(level).toHaveAttribute("data-value", "no-remember");
     // The card says the automatic pipeline is HTTP, not MCP.
     await expect(card.getByText(/long-term memory does not depend on MCP/)).toBeVisible();
 
