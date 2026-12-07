@@ -275,21 +275,21 @@ test("the persisted remember policy hides the tool in every new session's schema
   }
 });
 
-test("a tool registered after the session still ends up restricted", () => {
-  const id = "apply-remember-late-tool";
+test("the level is effective before the MCP client registers its tools", () => {
+  const id = "apply-remember-before-mcp";
   setOpenVikingEnabled(id, true);
   const preferencesPath = join(dshHome, "plugin-data", "dsh-openviking-manager", "preferences.json");
   mkdirSync(dirname(preferencesPath), { recursive: true });
   writeFileSync(preferencesPath, JSON.stringify({ disableMcpRemember: true }), "utf8");
   const fixture = createHost();
-  let known = false;
   const filters = [];
   const agent = {
     id,
     ctx: {
       tools: {
+        // `tools/list` has not come back yet: the deny still names `remember`.
+        getAll: () => [],
         restrict(filter) {
-          if (!known) throw new Error("tools.restrict() names unknown global tool");
           filters.push(filter);
           return () => {};
         },
@@ -299,11 +299,89 @@ test("a tool registered after the session still ends up restricted", () => {
   try {
     apply(fixture.host);
     fixture.handlers.get("agent/created")({ agent });
-    assert.equal(filters.length, 0);
+    assert.deepEqual(filters, [{ deny: ["mcp__openviking__remember"] }]);
 
-    // The MCP client finishes listing its tools: the retry path must apply.
-    known = true;
+    // A later registration does not change the fixed deny set.
     fixture.handlers.get("tools/change")();
+    assert.equal(filters.length, 1);
+  } finally {
+    fixture.dispose();
+    setOpenVikingEnabled(id, true);
+    rmSync(preferencesPath, { force: true });
+  }
+});
+
+test("the off level covers MCP tools registered after the first snapshot", () => {
+  const id = "apply-off-late-tool";
+  setOpenVikingEnabled(id, true);
+  const preferencesPath = join(dshHome, "plugin-data", "dsh-openviking-manager", "preferences.json");
+  mkdirSync(dirname(preferencesPath), { recursive: true });
+  writeFileSync(preferencesPath, JSON.stringify({ mcpTools: "off" }), "utf8");
+  const fixture = createHost();
+  const names = ["mcp__openviking__search"];
+  const filters = [];
+  let lifted = 0;
+  const agent = {
+    id,
+    ctx: {
+      tools: {
+        getAll: () => names.map((name) => ({ name })),
+        restrict(filter) {
+          filters.push(filter);
+          return () => {
+            lifted += 1;
+          };
+        },
+      },
+    },
+  };
+  try {
+    apply(fixture.host);
+    fixture.handlers.get("agent/created")({ agent });
+    assert.deepEqual(filters, [{ deny: ["mcp__openviking__search"] }]);
+
+    // The MCP client announces another OpenViking tool. `off` has to replace
+    // its layer, because the first snapshot could not name the new tool.
+    names.push("mcp__openviking__remember");
+    fixture.handlers.get("tools/change")();
+    assert.equal(filters.length, 2);
+    assert.deepEqual(
+      [...filters[1].deny].sort(),
+      ["mcp__openviking__remember", "mcp__openviking__search"],
+    );
+    assert.equal(lifted, 1, "the stale layer is lifted exactly once");
+
+    fixture.handlers.get("tools/change")();
+    assert.equal(filters.length, 2, "an unchanged deny set is not stacked");
+    assert.equal(lifted, 1);
+  } finally {
+    fixture.dispose();
+    setOpenVikingEnabled(id, true);
+    rmSync(preferencesPath, { force: true });
+  }
+});
+
+test("an agent without tools.restrict does not break later syncs", () => {
+  const id = "apply-remember-no-restrict";
+  setOpenVikingEnabled(id, true);
+  const preferencesPath = join(dshHome, "plugin-data", "dsh-openviking-manager", "preferences.json");
+  mkdirSync(dirname(preferencesPath), { recursive: true });
+  writeFileSync(preferencesPath, JSON.stringify({ disableMcpRemember: true }), "utf8");
+  const fixture = createHost();
+  const filters = [];
+  const tools = {};
+  const agent = { id, ctx: { tools } };
+  try {
+    apply(fixture.host);
+    assert.doesNotThrow(() => fixture.handlers.get("agent/created")({ agent }));
+
+    // The live context later exposes the scoped tool service.
+    tools.getAll = () => [{ name: "mcp__openviking__remember" }];
+    tools.restrict = (filter) => {
+      filters.push(filter);
+      return () => {};
+    };
+    assert.doesNotThrow(() => fixture.handlers.get("tools/change")());
     assert.deepEqual(filters, [{ deny: ["mcp__openviking__remember"] }]);
   } finally {
     fixture.dispose();

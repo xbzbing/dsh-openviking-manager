@@ -21,7 +21,7 @@ function fakeAgent(id = "agent-1", names = [REMEMBER, SEARCH, WRITE]) {
       },
     },
   };
-  return { agent, filters, lifted: () => lifted };
+  return { agent, filters, names, lifted: () => lifted };
 }
 
 test("the default level hides only remember", () => {
@@ -57,6 +57,76 @@ test("off hides every OpenViking tool the registry announced", () => {
   restriction.dispose();
 });
 
+test("off covers a tool that registers after the first snapshot", () => {
+  const { agent, filters, lifted, names } = fakeAgent("agent-off-late", [SEARCH]);
+  const restriction = new McpToolRestriction({ mode: () => "off" });
+  restriction.remember(agent);
+  assert.deepEqual(filters, [{ deny: [SEARCH] }]);
+
+  // The MCP client finished `tools/list` and announced a second tool. `off`
+  // has to reinstall the layer: the first snapshot could not name it.
+  names.push(REMEMBER);
+  restriction.sync();
+  assert.equal(filters.length, 2);
+  assert.deepEqual([...filters[1].deny].sort(), [REMEMBER, SEARCH].sort());
+  assert.equal(lifted(), 1, "the stale layer is lifted exactly once");
+  restriction.dispose();
+});
+
+test("an unchanged off snapshot does not reinstall the restriction", () => {
+  const { agent, filters, lifted, names } = fakeAgent("agent-off-stable", [SEARCH, REMEMBER]);
+  const restriction = new McpToolRestriction({ mode: () => "off" });
+  restriction.remember(agent);
+  // A non-OpenViking tool joining the registry must not count as a change.
+  names.push("mcp__other__search");
+  restriction.sync();
+  restriction.sync();
+  assert.equal(filters.length, 1);
+  assert.equal(lifted(), 0);
+  restriction.dispose();
+});
+
+test("off installs nothing while the registry has announced no tools", () => {
+  const { agent, filters, names } = fakeAgent("agent-off-empty", []);
+  const restriction = new McpToolRestriction({ mode: () => "off" });
+  restriction.remember(agent);
+  assert.equal(filters.length, 0, "an empty snapshot yields an empty deny");
+
+  names.push(SEARCH);
+  restriction.sync();
+  assert.deepEqual(filters, [{ deny: [SEARCH] }]);
+  restriction.dispose();
+});
+
+test("a failed off snapshot keeps the live layer instead of exposing everything", () => {
+  let broken = false;
+  const filters = [];
+  let lifted = 0;
+  const agent = {
+    id: "agent-off-broken-snapshot",
+    ctx: { tools: {
+      getAll() {
+        if (broken) throw new Error("registry unavailable");
+        return [{ name: SEARCH }];
+      },
+      restrict(filter) {
+        filters.push(filter);
+        return () => { lifted += 1; };
+      },
+    } },
+  };
+  const restriction = new McpToolRestriction({ mode: () => "off" });
+  restriction.remember(agent);
+  assert.deepEqual(filters, [{ deny: [SEARCH] }]);
+
+  broken = true;
+  restriction.sync();
+  assert.equal(lifted, 0, "the old layer is not lifted on an unreadable snapshot");
+  assert.equal(filters.length, 1);
+  restriction.dispose();
+  assert.equal(lifted, 1);
+});
+
 test("switching levels lifts the old restriction before applying the new one", () => {
   let mode = "off";
   const { agent, filters, lifted } = fakeAgent();
@@ -82,20 +152,34 @@ test("switching back to all lifts every restriction", () => {
   restriction.dispose();
 });
 
-test("a failed restriction is reported once and retried by the next sync", () => {
-  let attempts = 0;
+test("a failing scope is reported once and retried by the next sync", () => {
+  let scoped = false;
   const errors = [];
+  let applied = 0;
+  const tools = {
+    getAll: () => [{ name: REMEMBER }],
+    restrict() {
+      applied += 1;
+      return () => {};
+    },
+  };
   const agent = {
-    id: "agent-2",
-    ctx: { tools: {
-      getAll: () => [],
-      restrict() { attempts += 1; if (attempts === 1) throw new Error("not registered"); return () => {}; },
-    } },
+    id: "agent-unscoped",
+    get ctx() {
+      // Cordis service access throws while the context is not scoped to the
+      // agent; that is the real failure this path tolerates.
+      if (!scoped) throw new Error("tools is not available on this context");
+      return { tools };
+    },
   };
   const restriction = new McpToolRestriction({ mode: () => "no-remember", onError: (error) => errors.push(String(error)) });
   restriction.remember(agent);
   restriction.sync();
-  assert.equal(attempts, 2);
+  assert.equal(applied, 0);
   assert.equal(errors.length, 1);
+  scoped = true;
+  restriction.sync();
+  assert.equal(applied, 1);
+  assert.equal(errors.length, 1, "one report per agent until it succeeds");
   restriction.dispose();
 });

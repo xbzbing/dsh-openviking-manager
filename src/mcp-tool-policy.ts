@@ -1,5 +1,9 @@
 /** Model-facing prefix of the bridged OpenViking MCP tools. Mirrors
- * `MCP_SERVER_NAME = "openviking"` in the official memory plugin. */
+ * `MCP_SERVER_NAME = "openviking"` in the official memory plugin. The name is
+ * copied rather than read from the installed package: a server rename would
+ * make every prefix match miss, and the call-time guard would still deny calls
+ * while `off` silently hid nothing. `test/unit/mcp-tool-restriction.test.mjs`
+ * pins the prefix, so a rename has to be a deliberate edit here. */
 export const OPENVIKING_MCP_PREFIX = "mcp__openviking__";
 
 /** How much of the OpenViking MCP tool surface the model may use.
@@ -34,8 +38,9 @@ export const OPENVIKING_WRITE_TOOLS = [
 ] as const;
 
 /** Names to hide for one level. `available` is the agent's current tool list;
- * `off` can only hide what the registry has announced, and `tools/change`
- * retries once an MCP tool registers later. */
+ * `off` can only hide what the registry has announced, so a later sync after
+ * `tools/change` widens that set. A deny entry may name a tool that is not
+ * registered yet: `tools.restrict` accepts unknown names. */
 export function openVikingDenyList(mode: McpToolsMode, available: readonly string[] = []): string[] {
   if (mode === "all") return [];
   if (mode === "no-remember") return [`${OPENVIKING_MCP_PREFIX}remember`];

@@ -9,8 +9,11 @@ import { openVikingDenyList, type McpToolsMode } from "./mcp-tool-policy.js";
  * HTTP calls from the official plugin and are untouched by all four levels.
  *
  * DSH only exposes `tools.restrict()` on an agent-scoped context, so the
- * restriction is installed per live agent. `tools/change` is the retry point:
- * the bridged MCP tools may register after an agent was created. */
+ * restriction is installed per live agent. A deny entry may name a tool the
+ * registry has not announced yet, so the fixed levels install at
+ * `agent/created` without waiting for the MCP bridge. `off` has to enumerate
+ * the announced tools instead; `tools/change` re-syncs it so a later
+ * registration widens the deny set (the old layer is lifted first). */
 
 /** Structural face of the live agent the restriction needs. */
 export interface McpToolAgent {
@@ -32,8 +35,9 @@ export interface McpToolRestrictionOptions {
   /** Live agents when the host registry can be reached. Agents announced
    * through the events are tracked even when this is absent. */
   listAgents?(): readonly McpToolAgent[];
-  /** Called once per agent and failure; expected while the MCP tools have not
-   * registered yet, so it is diagnostics rather than an error path. */
+  /** Called once per agent and failure; an unscoped context is expected while
+   * the agent's own tool service is not ready, so it is diagnostics rather
+   * than an error path. */
   onError?(error: unknown, agent: McpToolAgent): void;
 }
 
@@ -41,7 +45,8 @@ export interface McpToolRestrictionOptions {
 export class McpToolRestriction {
   private readonly tracked = new Map<string, McpToolAgent>();
   private readonly disposers = new Map<string, () => void>();
-  private readonly appliedMode = new Map<string, McpToolsMode>();
+  /** Normalized deny set currently installed per agent; absent means no layer. */
+  private readonly appliedDeny = new Map<string, string>();
   private readonly pending = new Set<string>();
   private readonly reported = new Set<string>();
 
@@ -50,7 +55,7 @@ export class McpToolRestriction {
   /** Track an agent announced by `agent/created` and apply the current level. */
   remember(agent: McpToolAgent): void {
     this.tracked.set(agent.id, agent);
-    this.apply(agent, this.options.mode());
+    this.reconcile(agent, this.options.mode());
   }
 
   /** Forget a disposed agent. Its scope already unwound the restriction, so the
@@ -58,12 +63,13 @@ export class McpToolRestriction {
   forget(id: string): void {
     this.tracked.delete(id);
     this.disposers.delete(id);
-    this.appliedMode.delete(id);
+    this.appliedDeny.delete(id);
     this.reported.delete(id);
   }
 
-  /** Reconcile every known agent with the current level. Called after a
-   * preference save and on every `tools/change`. */
+  /** Reconcile every known agent with the deny set its level implies now.
+   * Called after a preference save and on every `tools/change`, because an
+   * `off` snapshot grows when the MCP bridge announces more tools. */
   sync(): void {
     const agents = new Map(this.tracked);
     for (const agent of this.options.listAgents?.() ?? []) agents.set(agent.id, agent);
@@ -71,25 +77,46 @@ export class McpToolRestriction {
     for (const [id, agent] of agents) this.tracked.set(id, agent);
 
     const mode = this.options.mode();
-    // A level change replaces the layer instead of stacking one: the old deny
-    // set would otherwise keep hiding names the new level allows.
-    for (const agent of agents.values()) {
-      if (this.appliedMode.get(agent.id) === mode) continue;
-      this.lift(agent);
-      this.appliedMode.delete(agent.id);
-      if (mode !== "all") this.apply(agent, mode);
-    }
+    for (const agent of agents.values()) this.reconcile(agent, mode);
   }
 
   /** Lift every applied restriction without touching the level. */
   dispose(): void {
     for (const agent of [...this.tracked.values()]) this.lift(agent);
     this.tracked.clear();
+    this.appliedDeny.clear();
     this.reported.clear();
   }
 
-  private apply(agent: McpToolAgent, mode: McpToolsMode): void {
-    if (mode === "all" || this.disposers.has(agent.id) || this.pending.has(agent.id)) return;
+  /** Install the level's deny set unless exactly that set is already live.
+   * A changed set replaces the layer instead of stacking one: the old deny
+   * set would otherwise keep hiding names the new level allows. */
+  private reconcile(agent: McpToolAgent, mode: McpToolsMode): void {
+    if (this.pending.has(agent.id)) return;
+    let deny: readonly string[] = [];
+    try {
+      if (mode === "off") {
+        const available = this.visibleNames(agent.ctx?.tools);
+        // A failed snapshot must not lift a live `off` layer: keep it and
+        // retry on the next sync instead of exposing the whole surface.
+        if (available === undefined) return;
+        deny = openVikingDenyList(mode, available);
+      } else if (mode !== "all") {
+        deny = openVikingDenyList(mode);
+      }
+    } catch (error) {
+      this.report(error, agent);
+      return;
+    }
+    const key = denyKey(deny);
+    const applied = this.appliedDeny.get(agent.id);
+    if (applied === key) return;
+    if (applied !== undefined) this.lift(agent);
+    if (deny.length > 0) this.apply(agent, deny, key);
+  }
+
+  private apply(agent: McpToolAgent, deny: readonly string[], key: string): void {
+    if (this.disposers.has(agent.id) || this.pending.has(agent.id)) return;
     this.pending.add(agent.id);
     try {
       // Service access on a context can throw when the scope does not expose
@@ -97,33 +124,37 @@ export class McpToolRestriction {
       const tools = agent.ctx?.tools;
       const restrict = tools?.restrict;
       if (typeof restrict !== "function") return;
-      const deny = openVikingDenyList(mode, this.visibleNames(tools));
-      if (deny.length === 0) return;
       const dispose = restrict.call(tools, { deny });
       if (typeof dispose === "function") {
         this.disposers.set(agent.id, dispose);
-        this.appliedMode.set(agent.id, mode);
+        this.appliedDeny.set(agent.id, key);
         this.reported.delete(agent.id);
       }
     } catch (error) {
-      // Unknown names are normal while the MCP client is still listing its
-      // tools; `tools/change` calls sync() again once they exist.
-      if (!this.reported.has(agent.id)) {
-        this.reported.add(agent.id);
-        this.options.onError?.(error, agent);
-      }
+      // An unscoped context throws on service access; report it once and let
+      // the next sync retry. The deny entries do not have to be registered.
+      this.report(error, agent);
     } finally {
       this.pending.delete(agent.id);
     }
   }
 
-  private visibleNames(tools: NonNullable<McpToolAgent["ctx"]>["tools"]): string[] {
+  private report(error: unknown, agent: McpToolAgent): void {
+    if (this.reported.has(agent.id)) return;
+    this.reported.add(agent.id);
+    this.options.onError?.(error, agent);
+  }
+
+  /** `undefined` means the registry could not be read; the caller keeps the
+   * layer it already has rather than closing over an unknown surface. */
+  private visibleNames(tools: NonNullable<McpToolAgent["ctx"]>["tools"]): string[] | undefined {
     try {
-      return (tools?.getAll?.() ?? [])
+      if (typeof tools?.getAll !== "function") return undefined;
+      return tools.getAll()
         .map((tool) => (typeof tool?.name === "string" ? tool.name : ""))
         .filter((name) => name !== "");
     } catch {
-      return [];
+      return undefined;
     }
   }
 
@@ -131,11 +162,16 @@ export class McpToolRestriction {
     const dispose = this.disposers.get(agent.id);
     if (dispose === undefined) return;
     this.disposers.delete(agent.id);
-    this.appliedMode.delete(agent.id);
+    this.appliedDeny.delete(agent.id);
     try {
       dispose();
     } catch (error) {
       this.options.onError?.(error, agent);
     }
   }
+}
+
+/** Order-insensitive identity of one deny set; the empty set is `""`. */
+function denyKey(deny: readonly string[]): string {
+  return [...deny].sort().join("\n");
 }

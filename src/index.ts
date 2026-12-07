@@ -276,8 +276,9 @@ export function apply(ctx: Context): void {
     mode: () => mcpPolicy.mode,
     listAgents: () => rememberAgentsOf(host),
     onError: (error) => {
-      // Expected while the MCP client has not registered its tools yet; the
-      // next tools/change retries. Keep it diagnosable without failing a step.
+      // `tools.restrict` needs an agent-scoped context, so a context without
+      // the service or a scope that is already gone lands here. Report once per
+      // agent and keep the step alive; the call-time guard still denies.
       host.logger?.warn?.("openviking-manager: could not apply the MCP tools level to a session", error);
     },
   });
@@ -378,8 +379,10 @@ export function apply(ctx: Context): void {
         liveAgents.delete(id);
       }
     });
-    // A late MCP `tools/list` makes the deny name valid; this is also the retry
-    // path for agents created before the official plugin finished mounting.
+    // `deny` accepts names that are not registered yet, so a fixed level is
+    // applied before the MCP client lists its tools. This listener still runs:
+    // `off` is a snapshot and must be widened as tools register, and an agent
+    // whose restriction failed (no agent scope yet) is retried here.
     const offToolsChange = host.on("tools/change", () => mcpRestriction.sync());
     mcpRestriction.sync();
     try {
