@@ -480,6 +480,12 @@ test("shows the session state as a color marker with the detail on hover", async
     await expect(toggle).toHaveAttribute("data-mode", "off");
     await expect(toggle).toHaveClass(/ovm-ovToggleOff/);
     expect(await dotColor()).toBe("rgb(154, 165, 177)");
+    // Off is a short dash, not a smaller grey circle: shape alone tells the
+    // three modes apart, so the marker is not colour-only.
+    expect(await toggle.locator(".ovm-ovToggleDot").evaluate((element) => {
+      const style = getComputedStyle(element);
+      return { width: style.width, height: style.height, radius: style.borderTopLeftRadius };
+    })).toEqual({ width: "7px", height: "2px", radius: "1px" });
     await toggle.hover();
     await expect.poll(async () => (await tooltip()).content).toContain("OpenViking memory is off for this session");
   } finally {
@@ -591,8 +597,8 @@ test("restricted session defaults are editable, saved, and kept across a reload"
   try {
     await page.goto(fixture.url);
     const card = page.getByRole("region", { name: "Restricted sessions" });
-    const subagent = card.getByRole("combobox", { name: "Subagent sessions" });
-    const automation = card.getByRole("combobox", { name: "Automation tasks" });
+    const subagent = card.getByRole("button", { name: "Subagent sessions" });
+    const automation = card.getByRole("button", { name: "Automation tasks" });
     // Each control keeps a visible label and its own explanation; the choice
     // alone does not say which session kind it governs.
     await expect(card.getByText("Subagent sessions", { exact: true })).toBeVisible();
@@ -610,8 +616,8 @@ test("restricted session defaults are editable, saved, and kept across a reload"
 
     await page.reload();
     const reloaded = page.getByRole("region", { name: "Restricted sessions" });
-    await expect(reloaded.getByRole("combobox", { name: "Subagent sessions" })).toHaveAttribute("data-value", "off");
-    await expect(reloaded.getByRole("combobox", { name: "Automation tasks" })).toHaveAttribute("data-value", "read-only");
+    await expect(reloaded.getByRole("button", { name: "Subagent sessions" })).toHaveAttribute("data-value", "off");
+    await expect(reloaded.getByRole("button", { name: "Automation tasks" })).toHaveAttribute("data-value", "read-only");
   } finally {
     await fixture.close();
   }
@@ -622,9 +628,18 @@ test("limits the MCP tools from the configuration page, defaulting to no remembe
   try {
     await page.goto(fixture.url);
     const card = page.getByRole("region", { name: "MCP tools" });
-    const level = card.getByRole("combobox", { name: "OpenViking MCP tools the model may call" });
+    const level = card.getByRole("button", { name: "OpenViking MCP tools the model may call" });
     await expect(level).toHaveAttribute("data-value", "no-remember");
     await expect(level).toContainText("No remember");
+    // The trigger is a menu button, and the current value is part of its name
+    // instead of being visible text only.
+    await expect(level).toHaveAccessibleName("OpenViking MCP tools the model may call: No remember");
+    // A collapsed menu button opens from the keyboard.
+    await level.focus();
+    await page.keyboard.press("ArrowDown");
+    await expect(page.getByRole("menu")).toBeVisible();
+    await page.keyboard.press("Enter");
+    await expect(page.getByRole("menu")).toHaveCount(0);
     // The card says the automatic pipeline is HTTP, not MCP.
     await expect(card.getByText(/long-term memory does not depend on MCP/)).toBeVisible();
 
@@ -636,7 +651,7 @@ test("limits the MCP tools from the configuration page, defaulting to no remembe
 
     // The stored level survives a reload.
     await page.reload();
-    await expect(page.getByRole("region", { name: "MCP tools" }).getByRole("combobox", { name: "OpenViking MCP tools the model may call" })).toHaveAttribute("data-value", "read-only");
+    await expect(page.getByRole("region", { name: "MCP tools" }).getByRole("button", { name: "OpenViking MCP tools the model may call" })).toHaveAttribute("data-value", "read-only");
   } finally {
     await fixture.close();
   }

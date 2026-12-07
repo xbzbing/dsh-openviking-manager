@@ -100,7 +100,7 @@ export function TuningCard(props: {
     return <section className="ovm-card" aria-label={t("tuningTitle")}><h2>{t("tuningTitle")}</h2><p className="ovm-warning" role="alert">{t("configSourceUnavailable")}</p></section>;
   }
   const locked = (source: ConfigSource): boolean => busy || initializing || source === "env" || source === "workspace";
-  const field = (key: typeof RECALL_KEYS[number], control: (describedBy: string) => ReactNode): ReactNode => {
+  const field = (key: typeof RECALL_KEYS[number], control: (describedBy: string, id: string) => ReactNode): ReactNode => {
     const knob = view[key];
     const warnings: string[] = [];
     if (knob.source === "env") warnings.push(t("tuningEnvWarning", { vars: knob.envVar }));
@@ -120,9 +120,9 @@ export function TuningCard(props: {
       t={t}
     />;
   };
-  const numberInput = (key: typeof RECALL_KEYS[number], attributes: { min: number; max: number; step: number | "any" }) => (describedBy: string): ReactNode => (
+  const numberInput = (key: typeof RECALL_KEYS[number], attributes: { min: number; max: number; step: number | "any" }) => (describedBy: string, id: string): ReactNode => (
     <input
-      id={`ovm-recall-${key}`}
+      id={id}
       type="number"
       min={attributes.min}
       max={attributes.max}
@@ -157,8 +157,8 @@ export function TuningCard(props: {
   >
     {field("scoreThreshold", numberInput("scoreThreshold", { min: 0, max: 1, step: "any" }))}
     {field("recallLimit", numberInput("recallLimit", { min: 1, max: 50, step: 1 }))}
-    {field("recallQueryExpansion", (describedBy) => <MenuSelect
-      id="ovm-recall-recallQueryExpansion"
+    {field("recallQueryExpansion", (describedBy, id) => <MenuSelect
+      id={id}
       label={t("queryExpansionLabel")}
       value={draft.recallQueryExpansion}
       disabled={locked(view.recallQueryExpansion.source)}
@@ -166,8 +166,8 @@ export function TuningCard(props: {
       options={[{ value: "auto", label: t("queryExpansionAuto") }, { value: "off", label: t("queryExpansionOff") }]}
       onChange={(next) => onChange("recallQueryExpansion", next === "off" ? "off" : "auto")}
     />)}
-    {field("recallExcludeUris", (describedBy) => <textarea
-      id="ovm-recall-recallExcludeUris"
+    {field("recallExcludeUris", (describedBy, id) => <textarea
+      id={id}
       rows={4}
       value={draft.recallExcludeUris}
       placeholder="viking://"
@@ -175,8 +175,8 @@ export function TuningCard(props: {
       aria-describedby={describedBy}
       onChange={(event) => onChange("recallExcludeUris", event.target.value)}
     />)}
-    {field("recallEventsDecayProtection", (describedBy) => <input
-      id="ovm-recall-recallEventsDecayProtection"
+    {field("recallEventsDecayProtection", (describedBy, id) => <input
+      id={id}
       value={draft.recallEventsDecayProtection}
       placeholder="30d"
       disabled={locked(view.recallEventsDecayProtection.source)}

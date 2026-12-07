@@ -63,9 +63,9 @@ export function CommitTuningCard({ apiPrefix, fetchFn, t, disabled = false, cwd 
         warnings={warnings}
         error={fieldInvalid ? t(ERRORS[key]) : undefined}
         t={t}
-        control={(describedBy) => key === "autoCommitOnCompact"
+        control={(describedBy, id) => key === "autoCommitOnCompact"
           ? <MenuSelect
-            id={`ovm-commit-${key}`}
+            id={id}
             label={t(LABELS[key])}
             value={draft[key]}
             disabled={blocked}
@@ -75,7 +75,7 @@ export function CommitTuningCard({ apiPrefix, fetchFn, t, disabled = false, cwd 
             onChange={(next) => state.change(key, next)}
           />
           : <input
-            id={`ovm-commit-${key}`}
+            id={id}
             type="number"
             step={1}
             min={key === "commitTokenThreshold" ? 1000 : 0}

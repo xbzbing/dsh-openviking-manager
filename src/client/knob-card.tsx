@@ -14,7 +14,9 @@ export function KnobField(props: {
   name: string;
   label: string;
   hint: string;
-  control: (describedBy: string) => ReactNode;
+  /** Receives the description ids and the field id, so the control never
+   * reconstructs an id that can drift from the label's `htmlFor`. */
+  control: (describedBy: string, id: string) => ReactNode;
   effective: string;
   source: string;
   defaultText: string;
@@ -22,17 +24,18 @@ export function KnobField(props: {
   error?: string | undefined;
   t: Translation;
 }) {
+  const id = props.id;
   const ids = {
-    hint: `${props.id}-hint`,
-    effective: `${props.id}-effective`,
-    default: `${props.id}-default`,
-    error: `${props.id}-error`,
+    hint: `${id}-hint`,
+    effective: `${id}-effective`,
+    default: `${id}-default`,
+    error: `${id}-error`,
   };
   const describedBy = [ids.hint, ids.effective, ids.default, props.error === undefined ? undefined : ids.error].filter(Boolean).join(" ");
   return (
     <div className="ovm-tuningField">
-      <label htmlFor={props.id}>{props.label}</label>
-      {props.control(describedBy)}
+      <label htmlFor={id}>{props.label}</label>
+      {props.control(describedBy, id)}
       <p className="ovm-hint" id={ids.hint}>{props.hint}</p>
       <p className="ovm-hint" id={ids.effective}>{props.t("knobEffective", { value: props.effective, source: props.source })}</p>
       <p className="ovm-hint" id={ids.default}>{props.t("knobDefault", { value: props.defaultText })}</p>
@@ -95,6 +98,10 @@ export function KnobCard(props: {
               <ul className="ovm-workspaceRisks">{props.diffs.map((diff) => <li key={diff.key}>{t("knobDiff", { key: diff.key, before: diff.before, after: diff.after })}</li>)}</ul>
             </div> : null}
             {props.footnote === undefined ? null : <p className="ovm-hint">{props.footnote}</p>}
+            {/* Saving these keys writes `plugin.dsh`, which reloads the
+                official plugin and commits every open session once. Say so
+                while there is something to save, not after the fact. */}
+            {props.dirtyCount > 0 ? <p className="ovm-hint">{t("tuningReloadNotice")}</p> : null}
             <div className="ovm-actions">
               {props.actions}
               <button type="submit" disabled={busy || !props.canSave}>{props.saveLabel}</button>

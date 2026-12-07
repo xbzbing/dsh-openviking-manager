@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from "react";
-import { SegmentedControl } from "@deepseek-ai/dsh-client-ui-primitives";
 import { browserLocale, createTranslation, type Translation } from "./i18n.js";
 import { PeerSourceCard, isPeerSourceView, type PeerSourceView, type PeerSourceState } from "./peer-source-card.js";
 import { TuningCard, type RecallTuningDraft, type RecallTuningView } from "./tuning-card.js";
@@ -7,7 +6,11 @@ import { WorkspaceCard, type WorkspacesView } from "./workspace-card.js";
 import { PeerIdCard, type PeerIdView } from "./peer-id-card.js";
 import { IsolationCard, type RecallScopeView } from "./isolation-card.js";
 import { CommitTuningCard } from "./commit-tuning-card.js";
-import { MenuSelect } from "./menu-select.js";
+import { AdminIdentityForm } from "./admin-identity-form.js";
+import { InputPillCard } from "./input-pill-card.js";
+import { ManagerHeader, type VersionView } from "./manager-header.js";
+import { McpToolsCard, mcpToolsLevelOf, type McpToolsLevel } from "./mcp-tools-card.js";
+import { RestrictedSessionsCard, restrictedModeOf, type RestrictedModes } from "./restricted-sessions-card.js";
 import { setShowInputToggle } from "./ui-preferences.js";
 
 export interface ConfigView { url: string; account: string; user: string; apiKeySet: boolean; apiKeyMasked: string; }
@@ -15,28 +18,6 @@ interface ConfigResult { kind: "missing" | "invalid-json" | "invalid-shape" | "r
 interface DiscoveryResult { ovcli: ConfigResult; suggestedEndpoint: string; localServer: { found: boolean; authMode?: string; rootKeyAvailable: boolean; configError?: string }; }
 interface ApiEnvelope { ok: boolean; value?: unknown; error?: string; code?: string; saved?: boolean; }
 type SavedSetting = "scope" | "tuning" | "peer" | "source";
-
-/** The three admission modes a session can have. Subagents and automation
- * tasks are sessions the host classified, so their default is a preference
- * here rather than an explicit per-session choice. */
-type RestrictedMode = "full" | "read-only" | "off";
-
-function restrictedModeOf(value: unknown): RestrictedMode | undefined {
-  return value === "full" || value === "read-only" || value === "off" ? value : undefined;
-}
-
-const RESTRICTED_MODE_OPTIONS = (t: Translation) => [
-  { value: "read-only", label: t("restrictedReadOnly") },
-  { value: "off", label: t("restrictedOff") },
-  { value: "full", label: t("restrictedFull") },
-] as const;
-
-/** The manager's four MCP tool levels, from open to closed. */
-type McpToolsLevel = "all" | "no-remember" | "read-only" | "off";
-
-function mcpToolsLevelOf(value: unknown): McpToolsLevel | undefined {
-  return value === "all" || value === "no-remember" || value === "read-only" || value === "off" ? value : undefined;
-}
 
 /** A persisted file can outlive the host instance that supplied its read view. */
 function savedConfigurationView<T>(envelope: ApiEnvelope): T | undefined {
@@ -49,7 +30,6 @@ function savedConfigurationView<T>(envelope: ApiEnvelope): T | undefined {
   }
   return value as T;
 }
-interface VersionView { current: string; repositoryUrl?: string; latest?: string; updateAvailable: boolean; releaseUrl?: string; checkedRemote: boolean; error?: string; }
 interface RestartView { restarted: boolean; count: number; reason?: string; error?: string; }
 /** The `/probe` route always writes every field; keep the shape explicit so a
  * new probe state cannot be silently ignored here. */
@@ -65,8 +45,6 @@ interface ProbeView {
 }
 export interface ManagerFormProps { apiPrefix?: string; fetchFn?: typeof fetch; t?: Translation; }
 
-/** The composer pill control's two choices, in render order: each owns a panel id. */
-const INPUT_PILL_MODES = ["hide", "show"] as const;
 /** Mirrors ENDPOINT_NOT_CONFIGURED_CODE in src/manager-api.ts across the client boundary. */
 const ENDPOINT_NOT_CONFIGURED = "endpoint-not-configured";
 
@@ -108,48 +86,6 @@ async function responseJson(response: Response): Promise<ApiEnvelope> {
     throw error;
   }
   return value;
-}
-
-interface AdminIdentityFormProps {
-  title: string;
-  submit: string;
-  accountLabel: string;
-  userLabel: string;
-  disabled: boolean;
-  defaultAccount?: string;
-  defaultUser?: string;
-  danger?: boolean;
-  hint?: string;
-  accountOptions?: string[];
-  chooseAccountLabel?: string;
-  noAccountsLabel?: string;
-  loadAccountsLabel?: string;
-  onLoadAccounts?: () => void;
-  onSubmit: (accountId: string, userId: string) => void;
-}
-
-function AdminIdentityForm(props: AdminIdentityFormProps) {
-  const [accountId, setAccountId] = useState(props.defaultAccount ?? "");
-  const [userId, setUserId] = useState(props.defaultUser ?? "");
-  useEffect(() => { setAccountId(props.defaultAccount ?? ""); }, [props.defaultAccount]);
-  useEffect(() => { setUserId(props.defaultUser ?? ""); }, [props.defaultUser]);
-  // Picking from existing accounts is only possible once they were listed; the
-  // account must already exist, so there is nothing to create until then.
-  const accountsMissing = props.accountOptions !== undefined && props.accountOptions.length === 0;
-  return <form className="ovm-adminForm" onSubmit={(event) => { event.preventDefault(); props.onSubmit(accountId, userId); }}>
-    <h3>{props.title}</h3>
-    {props.hint === undefined ? null : <p className="ovm-hint">{props.hint}</p>}
-    {props.accountOptions === undefined
-      ? <label>{props.accountLabel}<input required value={accountId} onChange={(event) => setAccountId(event.target.value)} /></label>
-      : accountsMissing
-        ? <>
-          <p className="ovm-hint">{props.noAccountsLabel}</p>
-          <button type="button" className="ovm-secondary" disabled={props.disabled} onClick={() => props.onLoadAccounts?.()}>{props.loadAccountsLabel}</button>
-        </>
-        : <label>{props.accountLabel}<select required value={accountId} onChange={(event) => setAccountId(event.target.value)}><option value="">{props.chooseAccountLabel}</option>{props.accountOptions.map((account) => <option key={account} value={account}>{account}</option>)}</select></label>}
-    <label>{props.userLabel}<input required value={userId} onChange={(event) => setUserId(event.target.value)} /></label>
-    <button type="submit" className={props.danger ? "ovm-danger" : ""} disabled={props.disabled || accountsMissing}>{props.submit}</button>
-  </form>;
 }
 
 export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api", fetchFn = fetch, t = createTranslation(browserLocale()) }: ManagerFormProps) {
@@ -199,7 +135,7 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
   const [mcpToolsStatus, setMcpToolsStatus] = useState("");
   /** Defaults for sessions the host classified (subagents, schedule tasks).
    * undefined hides the card on hosts that do not serve the preference yet. */
-  const [restricted, setRestricted] = useState<{ subagentMode: RestrictedMode; automationMode: RestrictedMode }>();
+  const [restricted, setRestricted] = useState<RestrictedModes>();
   const [restrictedBusy, setRestrictedBusy] = useState(false);
   const [restrictedStatus, setRestrictedStatus] = useState("");
   // The first-load pass pins product defaults and may reload the official
@@ -327,7 +263,7 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
       setMcpToolsStatus(t("mcpToolsSaveFailed"));
     } finally { setMcpToolsBusy(false); }
   };
-  const saveRestricted = async (next: { subagentMode: RestrictedMode; automationMode: RestrictedMode }) => {
+  const saveRestricted = async (next: RestrictedModes) => {
     const previous = restricted;
     setRestricted(next);
     setRestrictedBusy(true);
@@ -829,21 +765,7 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
 
   const studioUrl = `${config.url.replace(/\/$/, "")}/studio`;
   return <main className="ovm-shell">
-    <header className="ovm-header">
-      <div className="ovm-headerMain">
-        <p className="ovm-eyebrow">{t("eyebrow")}</p>
-        <div className="ovm-titleRow"><h1>{t("title")}</h1>{version?.current !== undefined ? <span className="ovm-versionTag">v{version.current}</span> : null}</div>
-        <p className="ovm-intro">{t("intro")}</p>
-      </div>
-      <aside className="ovm-about" aria-label={t("aboutTitle")}>
-        <div className="ovm-aboutActions">
-          {version?.repositoryUrl !== undefined ? <a href={version.repositoryUrl} title={version.repositoryUrl} target="_blank" rel="noreferrer">{t("openRepository")}</a> : null}
-          <button type="button" className="ovm-secondary" onClick={() => void checkUpdates()} disabled={checkingVersion}>{t("checkUpdates")}</button>
-          {version?.updateAvailable && version.releaseUrl !== undefined ? <a href={version.releaseUrl} target="_blank" rel="noreferrer">{t("viewRelease")}</a> : null}
-        </div>
-        {versionStatus !== "" ? <p className={version?.error !== undefined ? "ovm-warning" : "ovm-aboutStatus"} role="status">{versionStatus}</p> : null}
-      </aside>
-    </header>
+    <ManagerHeader version={version} versionStatus={versionStatus} checkingVersion={checkingVersion} onCheckUpdates={() => void checkUpdates()} t={t} />
     <section className="ovm-card" aria-busy={busy}>
       <div className="ovm-status" role="status">{status}</div>
       {localServer?.found ? <p className="ovm-hint">{t("localServerFound")} · {t("authMode")}: {localServer.authMode ?? t("authModeUnknown")} · {localServer.rootKeyAvailable ? t("localManagementAvailable") : t("noLocalRootKey")}</p> : null}
@@ -878,100 +800,31 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
       >{t(setting === "scope" ? "configSavedScopeReread" : setting === "tuning" ? "configSavedTuningReread" : setting === "peer" ? "configSavedPeerReread" : "configSavedSourceReread")}</button>)}</div>
     </section> : null}
     {inputPill === undefined ? null : (
-      <section className="ovm-card" aria-label={t("inputPillTitle")}>
-        <h2>{t("inputPillTitle")}</h2>
-        <SegmentedControl
-          id="ovm-inputPill"
-          label={t("inputPillLabel")}
-          value={inputPill ? "show" : "hide"}
-          disabled={inputPillBusy}
-          options={[
-            { value: "hide", label: t("inputPillHide") },
-            { value: "show", label: t("inputPillShow") },
-          ]}
-          onChange={(next: string) => void saveInputPill(next === "show")}
-        />
-        {INPUT_PILL_MODES.map((mode) => (
-          <div
-            key={mode}
-            id={`ovm-inputPill-${mode}-panel`}
-            role="tabpanel"
-            aria-labelledby={`ovm-inputPill-${mode}`}
-            hidden={(inputPill ? "show" : "hide") !== mode}
-          >
-            <p className="ovm-hint ovm-isolationHint">{t("inputPillHint")}</p>
-          </div>
-        ))}
-        {inputPillStatus !== "" ? <p className="ovm-status" role="status">{inputPillStatus}</p> : null}
-      </section>
+      <InputPillCard
+        value={inputPill}
+        busy={inputPillBusy}
+        status={inputPillStatus}
+        onChange={(show) => void saveInputPill(show)}
+        t={t}
+      />
     )}
     {mcpTools === undefined ? null : (
-      <section className="ovm-card" aria-label={t("mcpToolsTitle")}>
-        <h2>{t("mcpToolsTitle")}</h2>
-        <div className="ovm-tuningField">
-          <label htmlFor="ovm-mcp-tools">{t("mcpToolsLabel")}</label>
-          <MenuSelect
-            id="ovm-mcp-tools"
-            label={t("mcpToolsLabel")}
-            describedBy="ovm-mcp-tools-hint"
-            value={mcpTools}
-            disabled={mcpToolsBusy}
-            options={[
-              { value: "all", label: t("mcpToolsAll") },
-              { value: "no-remember", label: t("mcpToolsNoRemember") },
-              { value: "read-only", label: t("mcpToolsReadOnly") },
-              { value: "off", label: t("mcpToolsOff") },
-            ]}
-            onChange={(next) => {
-              const level = mcpToolsLevelOf(next);
-              if (level) void saveMcpTools(level);
-            }}
-          />
-          <p className="ovm-hint" id="ovm-mcp-tools-hint">{t("mcpToolsHint")}</p>
-        </div>
-        {mcpToolsStatus !== "" ? <p className="ovm-status" role="status">{mcpToolsStatus}</p> : null}
-      </section>
+      <McpToolsCard
+        value={mcpTools}
+        busy={mcpToolsBusy}
+        status={mcpToolsStatus}
+        onChange={(level) => void saveMcpTools(level)}
+        t={t}
+      />
     )}
     {restricted === undefined ? null : (
-      <section className="ovm-card" aria-label={t("restrictedTitle")}>
-        <h2>{t("restrictedTitle")}</h2>
-        <div className="ovm-restricted">
-          <div className="ovm-tuningField">
-            <label htmlFor="ovm-restricted-subagent">{t("restrictedSubagentLabel")}</label>
-            <MenuSelect
-              id="ovm-restricted-subagent"
-              label={t("restrictedSubagentLabel")}
-              describedBy="ovm-restricted-subagent-hint"
-              value={restricted.subagentMode}
-              disabled={restrictedBusy}
-              options={RESTRICTED_MODE_OPTIONS(t)}
-              onChange={(next) => {
-                const mode = restrictedModeOf(next);
-                if (mode) void saveRestricted({ ...restricted, subagentMode: mode });
-              }}
-            />
-            <p className="ovm-hint" id="ovm-restricted-subagent-hint">{t("restrictedSubagentHint")}</p>
-          </div>
-          <div className="ovm-tuningField">
-            <label htmlFor="ovm-restricted-automation">{t("restrictedAutomationLabel")}</label>
-            <MenuSelect
-              id="ovm-restricted-automation"
-              label={t("restrictedAutomationLabel")}
-              describedBy="ovm-restricted-automation-hint"
-              value={restricted.automationMode}
-              disabled={restrictedBusy}
-              options={RESTRICTED_MODE_OPTIONS(t)}
-              onChange={(next) => {
-                const mode = restrictedModeOf(next);
-                if (mode) void saveRestricted({ ...restricted, automationMode: mode });
-              }}
-            />
-            <p className="ovm-hint" id="ovm-restricted-automation-hint">{t("restrictedAutomationHint")}</p>
-          </div>
-        </div>
-        <p className="ovm-hint ovm-isolationHint">{t("restrictedHint")}</p>
-        {restrictedStatus !== "" ? <p className="ovm-status" role="status">{restrictedStatus}</p> : null}
-      </section>
+      <RestrictedSessionsCard
+        value={restricted}
+        busy={restrictedBusy}
+        status={restrictedStatus}
+        onChange={(next) => void saveRestricted(next)}
+        t={t}
+      />
     )}
     {recallScope === undefined ? null : (
       <IsolationCard

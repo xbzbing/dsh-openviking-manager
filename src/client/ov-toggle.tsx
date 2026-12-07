@@ -189,11 +189,12 @@ export function OpenVikingToggle({ sessionId, t, apiPrefix = DEFAULT_TOGGLE_API_
 
   return (
     <div className="ovm-ovToggleControls">
-      {/* One control: the dot carries the current mode (filled, ring, hollow)
-          and the pill opens the same three-way choice the settings page
-          documents, instead of a switch plus a select saying it twice. The
-          mode is named in the menu and in the described hint, never as text
-          next to the plugin name. */}
+      {/* One control: the dot carries the current mode by shape as well as
+          colour (full = filled circle, read-only = ring, off = short dash,
+          unknown = dashed ring), and the pill opens the same three-way choice
+          the settings page documents, instead of a switch plus a select saying
+          it twice. The mode is named in the menu and in the described hint,
+          never as text next to the plugin name. */}
       <Menu
         open={showMenu}
         side="top"

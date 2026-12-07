@@ -108,7 +108,7 @@ test("commit card loads effective defaults without writing and recommendations o
     await card(page).getByRole("button", { name: "Use suggested values" }).click();
     await expect(card(page).getByLabel("Commit token threshold", { exact: true })).toHaveValue("250000");
     await expect(card(page).getByLabel("Idle commit delay (seconds)", { exact: true })).toHaveValue("0");
-    await expect(card(page).getByLabel("Commit on compaction", { exact: true })).toHaveAttribute("data-value", "false");
+    await expect(card(page).getByLabel(/^Commit on compaction: /)).toHaveAttribute("data-value", "false");
     await expect(card(page).getByText("commitTokenThreshold: inherit → 250000", { exact: true })).toBeVisible();
     await expect(save(page)).toBeEnabled();
     expect(methods).toEqual(["GET"]);
@@ -191,10 +191,10 @@ test("restoring inheritance sends three nulls and distinguishes confirmed reload
     await route.fulfill({ json: { ok: true, value: initial } });
   });
   try {
-    await expect(card(page).getByLabel("Commit on compaction", { exact: true })).toHaveAttribute("data-value", "false");
+    await expect(card(page).getByLabel(/^Commit on compaction: /)).toHaveAttribute("data-value", "false");
     await card(page).getByRole("button", { name: "Restore DSH inheritance" }).click();
     await expect(card(page).getByText(/this may not restore official defaults/)).toBeVisible();
-    await expect(card(page).getByLabel("Commit on compaction", { exact: true })).toHaveAttribute("data-value", "");
+    await expect(card(page).getByLabel(/^Commit on compaction: /)).toHaveAttribute("data-value", "");
     await save(page).click();
     await expect(card(page).getByRole("status")).toContainText("the official plugin confirmed a reload");
     expect(puts).toEqual([{ revision, values: { commitTokenThreshold: null, commitIdleSeconds: null, autoCommitOnCompact: null } }]);

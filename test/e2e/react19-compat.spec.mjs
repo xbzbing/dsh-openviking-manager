@@ -166,7 +166,7 @@ for (const [width, productionLoader] of [[320, false], [1440, false], [1440, tru
       expect(JSON.parse(await readFile(fixture.configPath, "utf8"))).toEqual(fixture.original);
       const save = card(page).getByRole("button", { name: "Save commit settings" });
       await card(page).getByLabel("Idle commit delay (seconds)", { exact: true }).fill("0");
-      await card(page).getByLabel("Commit on compaction", { exact: true }).click();
+      await card(page).getByLabel(/^Commit on compaction: /).click();
       await page.getByRole("menuitem", { name: "Off (false)", exact: true }).click();
       await expect(save).toBeEnabled();
       await save.click();

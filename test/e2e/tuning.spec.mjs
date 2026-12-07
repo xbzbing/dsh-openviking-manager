@@ -331,3 +331,34 @@ test("an unrelated save never copies an env-overridden value into plugin.dsh", a
     await fixture.close();
   }
 });
+
+test("warns that saving these keys reloads the plugin until the draft is saved", async ({ page }) => {
+  const fixture = await startTuningFixture({
+    restartMemoryPlugin: async () => ({ restarted: true, count: 1 }),
+    // Every product default is already pinned, so a clean draft writes nothing
+    // and the only reload in this test comes from the save under test.
+    initialConfig: {
+      plugin: {
+        recallPeerScope: "actor", scoreThreshold: 0.5, recallQueryExpansion: "off", timeoutMs: 15000,
+        peerSource: ["{git_remote}", "{git_root}", "{cwd}"],
+      },
+    },
+  });
+  try {
+    await page.goto(fixture.url);
+    await expandTuning(page);
+    const notice = page.getByText(/Saving these keys reloads the official memory plugin/);
+    // Nothing to save: the card does not warn about a reload it will not do.
+    await expect(notice).toHaveCount(0);
+
+    await page.getByLabel("Maximum injected items").fill("6");
+    await expect(notice).toBeVisible();
+
+    await page.getByRole("button", { name: "Save recall tuning" }).click();
+    await expect(page.getByRole("status")).toContainText("The official memory plugin reloaded. The new setting is active.");
+    // The saved view clears the draft, so the reminder disappears with it.
+    await expect(notice).toHaveCount(0);
+  } finally {
+    await fixture.close();
+  }
+});
