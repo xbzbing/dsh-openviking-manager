@@ -281,6 +281,7 @@ export const en: Record<TranslationKey, string> = {
   configSavedViewReading: "Rereading saved configuration…",
   configSavedViewRead: "Configuration reread; check its actual sources before editing again.",
   configSavedViewReadFailed: "The saved configuration still cannot be read. Reread later instead of saving again.",
+  degradedNotice: "The official configuration schema cannot be read right now, so this page shows the built-in key set. Product defaults are not written automatically while degraded; treat the official files as the source of truth before saving.",
   configSavedScopeReread: "Reread saved isolation settings",
   configSavedTuningReread: "Reread saved recall settings",
   configSavedPeerReread: "Reread saved peer settings",

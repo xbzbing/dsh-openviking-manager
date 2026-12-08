@@ -771,8 +771,14 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
   };
 
   const studioUrl = `${config.url.replace(/\/$/, "")}/studio`;
+  // A view built from the built-in key set is not proof of the official
+  // values; say so once at the top instead of letting each card's source label
+  // imply the fallback was the official schema.
+  const degradedConfig = [recallScope, recallTuning, peerId, peerSource]
+    .some(view => (view as { degraded?: boolean } | undefined)?.degraded === true);
   return <main className="ovm-shell">
     <ManagerHeader version={version} versionStatus={versionStatus} checkingVersion={checkingVersion} onCheckUpdates={() => void checkUpdates()} t={t} />
+    {degradedConfig ? <p className="ovm-warning" role="status">{t("degradedNotice")}</p> : null}
     <section className="ovm-card" aria-busy={busy}>
       <div className="ovm-status" role="status">{status}</div>
       {localServer?.found ? <p className="ovm-hint">{t("localServerFound")} · {t("authMode")}: {localServer.authMode ?? t("authModeUnknown")} · {localServer.rootKeyAvailable ? t("localManagementAvailable") : t("noLocalRootKey")}</p> : null}

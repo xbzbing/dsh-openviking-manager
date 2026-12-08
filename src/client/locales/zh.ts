@@ -279,6 +279,7 @@ export const zh = {
   configSavedViewReading: "正在重新读取已保存配置…",
   configSavedViewRead: "已重新读取配置，请检查真实来源后再编辑。",
   configSavedViewReadFailed: "仍无法读取已保存配置，请稍后重新读取，不要重复保存。",
+  degradedNotice: "官方配置 schema 当前不可读取，页面显示的是内置键集；降级期间不会自动写入产品默认值，保存前请以官方文件为准。",
   configSavedScopeReread: "重新读取已保存的隔离设置",
   configSavedTuningReread: "重新读取已保存的召回设置",
   configSavedPeerReread: "重新读取已保存的 peer 设置",

@@ -663,6 +663,24 @@ test("limits the MCP tools from the configuration page, defaulting to no remembe
   }
 });
 
+test("a degraded configuration view says it came from the built-in key set", async ({ page }) => {
+  const fixture = await startManagerFixture();
+  await page.route("**/recall-peer**", route => route.fulfill({ json: { ok: true, value: {
+    peerId: "", source: "default", envOverride: "", ovcliOverride: "", sharedPeerId: "",
+    restartPending: false, runtimeState: "unknown", project: {}, degraded: true,
+  } } }));
+  try {
+    await page.goto(fixture.url);
+    await expect(page.getByText(/shows the built-in key set/i)).toBeVisible();
+    // A normally resolved page must not keep the warning around.
+    await page.unroute("**/recall-peer**");
+    await page.reload();
+    await expect(page.getByText(/shows the built-in key set/i)).toHaveCount(0);
+  } finally {
+    await fixture.close();
+  }
+});
+
 test("the manager stylesheet stays inside its own shell", async ({ page }) => {
   const fixture = await startManagerFixture();
   try {
