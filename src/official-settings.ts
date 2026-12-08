@@ -64,7 +64,9 @@ interface FallbackKnob extends Knob {
   values?: readonly string[];
 }
 
-const FALLBACK_KNOBS: FallbackKnob[] = [
+/** Exported for the drift test that compares this table with the installed
+ * official schema; it is not a second source of truth for production reads. */
+export const FALLBACK_KNOBS: readonly FallbackKnob[] = [
   { name: "enabled", type: "bool", default: true, env: "OPENVIKING_MEMORY_ENABLED" },
   { name: "apiKey", type: "string", default: "" },
   { name: "accountId", type: "string", default: "" },
@@ -126,7 +128,7 @@ function coerceFallback(knob: FallbackKnob, raw: unknown): unknown {
 
 function fallbackSchema(): OfficialKnobSchema {
   return {
-    KNOBS: FALLBACK_KNOBS,
+    KNOBS: [...FALLBACK_KNOBS],
     coerceKnobValue: (knob, raw, fallback) => {
       const value = coerceFallback(knob as FallbackKnob, raw);
       return value === INVALID ? fallback : value;
