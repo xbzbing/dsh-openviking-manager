@@ -14,7 +14,7 @@ import { verifySharedFlowContract } from "../../lib/openviking-flow-contract.js"
 test("real published 1.0.1 is accepted by the existing adapter resolver", { timeout: 90_000 }, async t => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "ovm-adapter-real-")));
   try {
-    const directory = await extractFlowArtifact(root);
+    const directory = await extractFlowArtifact(root, "1.0.1");
     const code = [
       'globalThis.fetch = () => { throw new Error("adapter test forbids HTTP"); };',
       `const { resolveOpenVikingAdapter } = await import(${JSON.stringify(new URL("../../lib/openviking-gate.js", import.meta.url).href)});`,
@@ -33,7 +33,7 @@ test("real published 1.0.1 is accepted by the existing adapter resolver", { time
 test("actual loaded host event/fact changes invalidate health without treating our read wrapper as replacement", { timeout: 90_000 }, async t => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "ovm-adapter-real-")));
   try {
-    const directory = await extractFlowArtifact(root);
+    const directory = await extractFlowArtifact(root, "1.0.1");
     const code = [
       'globalThis.fetch = () => { throw new Error("health test forbids HTTP"); };',
       'const { default: assert } = await import("node:assert/strict");',
@@ -131,12 +131,14 @@ test("version diagnostics accept complete semver labels and reject malformed or 
   }
 });
 
-test("1.0.0 with a modified seam is rejected before importing that seam", async (t) => {
+test("a supported version label cannot admit a modified seam", async (t) => {
   const pkg = await tempPackage(t, "1.0.0");
   const official = new URL("../../node_modules/@openviking/dsh-memory-plugin/", import.meta.url);
   await cp(official, pkg.directory, { recursive: true });
+  // Whatever label the copied manifest carries, the broken seam decides.
+  const { version } = JSON.parse(await readFile(join(pkg.directory, "package.json"), "utf8"));
   await writeFile(join(pkg.directory, "host.mjs"), 'throw new Error("this unverified module must never execute");');
-  assert.deepEqual(await resolveOpenVikingAdapter(pkg.entry), { kind: "unavailable", reason: "contract-mismatch", version: "1.0.0" });
+  assert.deepEqual(await resolveOpenVikingAdapter(pkg.entry), { kind: "unavailable", reason: "contract-mismatch", version });
 });
 
 test("an unreadable official copy is a damaged install, not a new artifact", async (t) => {

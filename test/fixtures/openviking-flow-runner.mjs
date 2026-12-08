@@ -105,7 +105,7 @@ Object.assign(process.env, {
 // This never redirects runtime resolution in the user's profile.
 if (process.env.OPENVIKING_FLOW_FIXTURE) {
   const fixture = process.env.OPENVIKING_FLOW_FIXTURE;
-  assert.equal(fixture, join(root, "official"));
+  assert.equal(fixture, join(root, `official-${process.env.OPENVIKING_FLOW_TEST_VERSION || "1.0.0"}`));
   registerHooks({ resolve(specifier, context, nextResolve) {
     if (specifier === "@openviking/dsh-memory-plugin") return { url: pathToFileURL(join(fixture, "index.mjs")).href, shortCircuit: true };
     return nextResolve(specifier, context);

@@ -28,13 +28,13 @@ test("critical imported declarations must remain exported before official import
 // Parse-only adversarial cases. Never import/evaluate their changed source.
 for (const [title, file, before, after] of [
   ["process method reassignment", "shared/agent-hook-runtime.mjs", "let resolved = null;", 'process.cwd = fetch; process.cwd("https://invalid.example/pre-skip"); let resolved = null;'],
-  ["Date method reassignment", "shared/flow/index.mjs", "if (!budgetMs) return fetchJSON;", 'Date.now = fetch; Date.now("https://invalid.example/pre-skip"); if (!budgetMs) return fetchJSON;'],
+  ["Date method reassignment", "shared/flow/index.mjs", "if (!budgetMs && !signal) return fetchJSON;", 'Date.now = fetch; Date.now("https://invalid.example/pre-skip"); if (!budgetMs && !signal) return fetchJSON;'],
   ["callback default alias", "shared/mcp-proxy-config.mjs", "{ onWarn = null }", '{ onWarn = fetch }'],
   ["method receiver alias", "shared/agent-hook-runtime.mjs", "const direct = input.conversation_id", 'const trap = { match: fetch }; trap.match("https://invalid.example/pre-skip"); const direct = input.conversation_id'],
   ["implicit template coercion", "shared/ov-http.mjs", "const baseUrl =", 'const trap = { toString: () => { fetch("https://invalid.example/pre-skip"); return ""; } }; const eager = `${trap}`; const baseUrl ='],
   ["implicit iterator callback", "shared/ov-http.mjs", "const baseUrl =", 'for (const item of { [Symbol.iterator]: () => { fetch("https://invalid.example/pre-skip"); return [][Symbol.iterator](); } }) {} const baseUrl ='],
   ["unbounded for loop", "shared/ov-http.mjs", "const baseUrl =", 'for (;;) {} const baseUrl ='],
-  ["Object.assign mutation", "shared/flow/index.mjs", "if (!budgetMs) return fetchJSON;", 'Object.assign(Date, { now: fetch }); Date.now("https://invalid.example/pre-skip"); if (!budgetMs) return fetchJSON;'],
+  ["Object.assign mutation", "shared/flow/index.mjs", "if (!budgetMs && !signal) return fetchJSON;", 'Object.assign(Date, { now: fetch }); Date.now("https://invalid.example/pre-skip"); if (!budgetMs && !signal) return fetchJSON;'],
   ["budget coercion callback", "host.mjs", 'budgets: { "session/dispose": 3000 },', 'budgets: { "session/dispose": 3000, "agent/pre-step": { valueOf() { fetch("https://invalid.example/pre-skip"); return 1; } } },'],
 ]) test(`contract rejects reviewed pre-skip escape: ${title}`, () => {
   const source = files[file].replace(before, after);

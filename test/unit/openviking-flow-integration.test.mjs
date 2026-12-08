@@ -19,13 +19,15 @@ const cases = [
   ["manager-first", "real official + manager apply work in manager-first order through dispose/reapply"],
 ];
 
-for (const version of ["1.0.0", "1.0.1"]) for (const [scenario, title] of cases) {
+for (const version of ["1.0.0", "1.0.1", "1.0.2"]) for (const [scenario, title] of cases) {
   test(`${version}: ${title}`, { timeout: 120_000 }, async context => {
     const root = await realpath(await mkdtemp(join(tmpdir(), "ovm-real-flow-")));
     const cwd = join(root, "workspace");
     await mkdir(cwd);
     try {
-      const fixture = version === "1.0.1" ? await extractFlowArtifact(root) : undefined;
+      // Every audited architecture is pinned by tarball and sha512, so the
+      // integration baseline never moves with the devDependency.
+      const fixture = await extractFlowArtifact(root, version);
       const result = await new Promise((resolve, reject) => {
         const child = spawn(process.execPath, [runner, scenario], {
           cwd,
@@ -46,7 +48,7 @@ for (const version of ["1.0.0", "1.0.1"]) for (const [scenario, title] of cases)
             OPENVIKING_DEBUG_LOG: join(root, "logs", "flow.log"),
             OPENVIKING_INTEGRATION_ROOT: root,
             OPENVIKING_FLOW_TEST_VERSION: version,
-            ...(fixture ? { OPENVIKING_FLOW_FIXTURE: fixture } : {}),
+            OPENVIKING_FLOW_FIXTURE: fixture,
           },
           stdio: ["ignore", "pipe", "pipe"],
           timeout: 35_000,

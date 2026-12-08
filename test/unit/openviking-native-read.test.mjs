@@ -454,7 +454,7 @@ test("real official native stages read child/task profile and recall, refresh af
 test("pinned npm 1.0.1 native reader preserves real task sources, cancelled-read retries and shared pending isolation", { timeout: 90000 }, async () => {
   const artifactRoot = join(root, "artifact");
   await mkdir(artifactRoot);
-  const official = await extractFlowArtifact(artifactRoot);
+  const official = await extractFlowArtifact(artifactRoot, "1.0.1");
   const isolated = join(root, "pinned");
   await mkdir(join(isolated, "workspace"), { recursive: true });
   const result = await exec(process.execPath, [fileURLToPath(new URL("../fixtures/openviking-native-read-runner.mjs", import.meta.url))], { cwd: join(isolated, "workspace"), env: { ...isolatedEnv(isolated), OPENVIKING_INTEGRATION_ROOT: isolated, OPENVIKING_NATIVE_MODULE: compiled, OPENVIKING_OFFICIAL_ENTRY: pathToFileURL(join(official, "index.mjs")).href }, timeout: 20000 });
