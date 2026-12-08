@@ -135,7 +135,7 @@ async function startFixture(productionLoader = false) {
 }
 
 for (const [width, productionLoader] of [[320, false], [1440, false], [1440, true]]) {
-  test(`React19 ${productionLoader ? "production loader registered slots in StrictMode" : "existing standalone"} edits, acknowledges, saves and selects read-only at ${width}px without React warnings`, async ({ page }) => {
+  test(`React19 ${productionLoader ? "production loader registered slots in StrictMode" : "existing standalone"} edits, acknowledges, saves and selects off at ${width}px without React warnings`, async ({ page }) => {
     const fixture = await startFixture(productionLoader);
     const errors = [];
     const puts = [];
@@ -183,18 +183,18 @@ for (const [width, productionLoader] of [[320, false], [1440, false], [1440, tru
         await pillToggle.click();
         await page.getByRole("menuitem", { name: label, exact: true }).click();
       };
-      await pickMode("Read-only");
-      await expect(pillToggle).toHaveAttribute("data-mode", "read-only");
+      await pickMode("Off");
+      await expect(pillToggle).toHaveAttribute("data-mode", "off");
       await expect(pillToggle).toBeEnabled();
-      await expect(pillToggle).toHaveClass(/ovm-ovToggleReadOnly/);
-      expect((await fixture.inspect()).modes["standalone-session"]).toBe("read-only");
+      await expect(pillToggle).toHaveClass(/ovm-ovToggleOff/);
+      expect((await fixture.inspect()).modes["standalone-session"]).toBe("off");
       await page.reload();
       await expect(card(page).getByLabel("Idle commit delay (seconds)", { exact: true })).toHaveValue("0");
-      await expect(page.getByRole("button", { name: "Toggle OpenViking memory for this session" })).toHaveAttribute("data-mode", "read-only");
-      await pickMode("Off"); await expect(pillToggle).toHaveAttribute("data-mode", "off"); await expect(pillToggle).toBeEnabled();
+      await expect(page.getByRole("button", { name: "Toggle OpenViking memory for this session" })).toHaveAttribute("data-mode", "off");
       await pickMode("Read and write"); await expect(pillToggle).toHaveAttribute("data-mode", "full"); await expect(pillToggle).toBeEnabled();
+      await pickMode("Off"); await expect(pillToggle).toHaveAttribute("data-mode", "off"); await expect(pillToggle).toBeEnabled();
       expect(puts.filter(put => put.path.endsWith("session-toggle")).map(put => put.body)).toEqual([
-        { sessionId: "standalone-session", mode: "read-only" }, { sessionId: "standalone-session", mode: "off" }, { sessionId: "standalone-session", mode: "full" },
+        { sessionId: "standalone-session", mode: "off" }, { sessionId: "standalone-session", mode: "full" }, { sessionId: "standalone-session", mode: "off" },
       ]);
       await page.screenshot({ path: join(dependencyDirectory, `react19-${productionLoader ? "loader" : "compat"}-${width}.png`), fullPage: true });
       const final = await fixture.inspect();

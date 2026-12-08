@@ -12,25 +12,23 @@ interface ToggleEnvelope {
   code?: string;
 }
 
-type MemoryMode = "full" | "read-only" | "off";
+type MemoryMode = "full" | "off";
 type ToggleResult = { kind: "available"; enabled: boolean; mode: MemoryMode } | { kind: "unavailable" } | { kind: "unconfirmed" } | { kind: "failed" };
 
 /** Least privilege first: the same ordering the platform's permission menu
  * uses, so "off" is the first row rather than a separate switch. */
-const MODE_ORDER: readonly MemoryMode[] = ["off", "read-only", "full"];
+const MODE_ORDER: readonly MemoryMode[] = ["off", "full"];
 const MODE_LABEL_KEYS: Record<MemoryMode, TranslationKey> = {
   off: "toggleModeOff",
-  "read-only": "toggleModeReadOnly",
   full: "toggleModeFull",
 };
 const MODE_CLASS: Record<MemoryMode, string> = {
   off: " ovm-ovToggleOff",
-  "read-only": " ovm-ovToggleReadOnly",
   full: " ovm-ovToggleFull",
 };
 
 function isMemoryMode(mode: unknown): mode is MemoryMode {
-  return mode === "full" || mode === "read-only" || mode === "off";
+  return mode === "full" || mode === "off";
 }
 
 export interface OpenVikingToggleProps {
@@ -188,8 +186,7 @@ export function OpenVikingToggle({ sessionId, t, apiPrefix = DEFAULT_TOGGLE_API_
     ? t("toggleLoading")
     : failed ? t(available ? "toggleFailed" : "toggleReadFailed")
       : !available ? t("toggleUnavailable")
-        : state.mode === "read-only" ? t("toggleStateReadOnly")
-          : t(state.mode === "full" ? "toggleModeFullHint" : "toggleModeOffHint");
+        : t(state.mode === "full" ? "toggleModeFullHint" : "toggleModeOffHint");
   const reasons = [
     unconfirmed ? t("toggleUnconfirmed") : "",
     state.restricted ? t("togglePolicyRestricted") : "",
@@ -210,11 +207,11 @@ export function OpenVikingToggle({ sessionId, t, apiPrefix = DEFAULT_TOGGLE_API_
   return (
     <div className="ovm-ovToggleControls">
       {/* One control: the dot carries the current mode by shape as well as
-          colour (full = filled circle, read-only = ring, off = short dash,
-          unknown = dashed ring), and the pill opens the same three-way choice
-          the settings page documents, instead of a switch plus a select saying
-          it twice. The mode is named in the menu and in the described hint,
-          never as text next to the plugin name. */}
+          colour (full = filled circle, off = short dash, unknown = dashed
+          ring), and the pill opens the same two-way choice the settings page
+          documents, instead of a switch plus a select saying it twice. The
+          mode is named in the menu and in the described hint, never as text
+          next to the plugin name. */}
       <Menu
         open={showMenu}
         side="top"

@@ -51,6 +51,9 @@ export interface RecallScopeView {
   restartPending: boolean;
   /** The project this answer was resolved for. */
   project: MemoryProject;
+  /** True when the official schema was unavailable and the built-in key set
+   * produced this view, so the first-load initializer must not write. */
+  degraded: boolean;
 }
 
 export interface RecallScopeEnv {
@@ -158,5 +161,6 @@ export async function recallScopeView(
     sharedScope: sharedRecallScope(config),
     restartPending: effective.scope !== options.loadedScope,
     project: options.project,
+    degraded: resolved.degraded,
   };
 }

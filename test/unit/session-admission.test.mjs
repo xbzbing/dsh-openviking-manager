@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { resolveMemoryAdmission } from "../../lib/session-admission.js";
+import { DEFAULT_RESTRICTED_SESSION_DEFAULTS, isMemoryMode, resolveMemoryAdmission } from "../../lib/session-admission.js";
 
 test("ordinary and unclassified main sessions keep the read/write default", () => {
   assert.deepEqual(resolveMemoryAdmission(), {
@@ -10,14 +10,28 @@ test("ordinary and unclassified main sessions keep the read/write default", () =
   assert.equal(resolveMemoryAdmission({ title: "temporary automation", sessionId: "uuid" }).mode, "full");
 });
 
-test("a project subagent keeps reads but never inherits its parent's write permission", () => {
+test("subagents and automation tasks default to full, not a tightened mode", () => {
+  assert.deepEqual(DEFAULT_RESTRICTED_SESSION_DEFAULTS, { subagent: "full", automation: "full" });
   assert.deepEqual(resolveMemoryAdmission({ origin: "subagent", parentMode: "full" }), {
-    mode: "read-only", reason: "subagent", canRead: true, canWrite: false,
+    mode: "full", reason: "subagent", canRead: true, canWrite: true,
   });
-  assert.equal(resolveMemoryAdmission({ origin: "subagent", requestedMode: "full" }).mode, "read-only");
+  assert.deepEqual(resolveMemoryAdmission({ automation: true }), {
+    mode: "full", reason: "schedule-task", canRead: true, canWrite: true,
+  });
 });
 
-test("manual off and confirmed parent off are stricter than the subagent read-only rule", () => {
+test("a user may still close subagents or automation tasks through their defaults", () => {
+  const defaults = { subagent: "off", automation: "off" };
+  assert.deepEqual(resolveMemoryAdmission({ origin: "subagent" }, defaults), {
+    mode: "off", reason: "subagent", canRead: false, canWrite: false,
+  });
+  assert.deepEqual(resolveMemoryAdmission({ automation: true }, defaults), {
+    mode: "off", reason: "schedule-task", canRead: false, canWrite: false,
+  });
+  assert.equal(resolveMemoryAdmission({}, defaults).mode, "full", "main sessions are unaffected");
+});
+
+test("manual off and a confirmed parent off are still stricter than any default", () => {
   assert.deepEqual(resolveMemoryAdmission({ enabled: false, origin: "subagent" }), {
     mode: "off", reason: "user", canRead: false, canWrite: false,
   });
@@ -25,28 +39,13 @@ test("manual off and confirmed parent off are stricter than the subagent read-on
   assert.deepEqual(resolveMemoryAdmission({ origin: "subagent", parentMode: "off" }), {
     mode: "off", reason: "parent-task", canRead: false, canWrite: false,
   });
+  // Parent lineage wins even when the subagent default is full.
+  assert.equal(resolveMemoryAdmission({ origin: "subagent", parentMode: "off" }, { subagent: "full", automation: "full" }).mode, "off");
 });
 
-test("confirmed automation and explicit read-only choices cannot capture or submit", () => {
-  assert.deepEqual(resolveMemoryAdmission({ automation: true }), {
-    mode: "read-only", reason: "schedule-task", canRead: true, canWrite: false,
-  });
-  assert.deepEqual(resolveMemoryAdmission({ requestedMode: "read-only" }), {
-    mode: "read-only", reason: "user", canRead: true, canWrite: false,
-  });
-});
-
-test("configured restricted defaults change only classified sessions", () => {
-  const defaults = { subagent: "off", automation: "full" };
-  assert.deepEqual(resolveMemoryAdmission({ origin: "subagent" }, defaults), {
-    mode: "off", reason: "subagent", canRead: false, canWrite: false,
-  });
-  assert.deepEqual(resolveMemoryAdmission({ automation: true }, defaults), {
-    mode: "full", reason: "schedule-task", canRead: true, canWrite: true,
-  });
-  // A closed parent and an explicit per-session choice still win.
-  assert.equal(resolveMemoryAdmission({ origin: "subagent", parentMode: "off" }, defaults).reason, "parent-task");
-  assert.equal(resolveMemoryAdmission({ origin: "subagent", requestedMode: "read-only" }, { subagent: "full", automation: "read-only" }).mode, "read-only");
-  // The defaults never change what an ordinary main session gets.
-  assert.equal(resolveMemoryAdmission({}, defaults).mode, "full");
+test("only two memory modes are accepted", () => {
+  assert.equal(isMemoryMode("full"), true);
+  assert.equal(isMemoryMode("off"), true);
+  assert.equal(isMemoryMode("read-only"), false);
+  assert.equal(isMemoryMode(undefined), false);
 });

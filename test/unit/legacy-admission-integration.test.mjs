@@ -48,7 +48,7 @@ test("real manager.apply and legacy.apply share persistent and step admission", 
     await mkdir(join(manager, "node_modules", "@openviking"), { recursive: true });
     await symlink(legacy, join(manager, "node_modules", "@openviking", "dsh-memory-plugin"), "dir");
     await symlink(join(ROOT, "node_modules", "acorn"), join(manager, "node_modules", "acorn"), "dir");
-    for (const scenario of ["persisted-off", "read-only", "parent-off", "late-child-with-parent-off", "bad-preferences", "full", "step-stability", "legacy-config"]) {
+    for (const scenario of ["persisted-off", "parent-off", "late-child-with-parent-off", "bad-preferences", "full", "step-stability", "legacy-config"]) {
       await t.test(scenario, async () => {
         const home = join(root, scenario);
         await mkdir(home);

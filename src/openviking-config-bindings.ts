@@ -1,16 +1,17 @@
 import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { resolvedOpenVikingAdapter } from "./openviking-gate.js";
 
-/** Configuration parsing is independent of native read-only capability. Both
- * legacy and flow may expose the same mounted official module's config schema. */
+/** Configuration parsing is independent of the shared-flow contract. The
+ * installed package entry and directory are resolved and reported even when
+ * the session gate refuses the artifact; only the plugin module identity is
+ * withheld when the entry cannot be imported, so a contract mismatch cannot
+ * take the configuration page down with it. */
 async function configBinding() {
-  if (resolvedOpenVikingAdapter.kind === "unavailable") return undefined;
   try {
     const entry = import.meta.resolve("@openviking/dsh-memory-plugin");
-    const plugin = await import(entry);
-    if (plugin !== resolvedOpenVikingAdapter.plugin) return undefined;
-    return { plugin, entry, officialPackageDir: dirname(fileURLToPath(entry)) };
+    const officialPackageDir = dirname(fileURLToPath(entry));
+    const plugin: unknown = await import(entry).catch(() => undefined);
+    return { entry, officialPackageDir, plugin };
   } catch { return undefined; }
 }
 

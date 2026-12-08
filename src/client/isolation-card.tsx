@@ -15,6 +15,7 @@ export interface RecallScopeView {
   sharedScope: string;
   restartPending: boolean;
   runtimeState?: ConfigRuntimeState;
+  degraded?: boolean;
 }
 
 /** The isolation control's two modes, in render order: each owns a panel id. */

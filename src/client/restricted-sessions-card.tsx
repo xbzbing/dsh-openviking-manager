@@ -1,18 +1,17 @@
 import type { Translation } from "./i18n.js";
 import { MenuSelect } from "./menu-select.js";
 
-/** The three admission modes a session can have. Subagents and automation
- * tasks are sessions the host classified, so their default is a preference
- * here rather than an explicit per-session choice. */
-export type RestrictedMode = "full" | "read-only" | "off";
+/** The two admission modes a session can have. Subagents and automation tasks
+ * are sessions the host classified, so their default is a preference here
+ * rather than an explicit per-session choice. */
+export type RestrictedMode = "full" | "off";
 
 /** Parse a persisted mode; anything else means the card stays hidden. */
 export function restrictedModeOf(value: unknown): RestrictedMode | undefined {
-  return value === "full" || value === "read-only" || value === "off" ? value : undefined;
+  return value === "full" || value === "off" ? value : undefined;
 }
 
 const RESTRICTED_MODE_OPTIONS = (t: Translation) => [
-  { value: "read-only", label: t("restrictedReadOnly") },
   { value: "off", label: t("restrictedOff") },
   { value: "full", label: t("restrictedFull") },
 ] as const;

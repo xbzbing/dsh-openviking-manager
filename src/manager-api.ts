@@ -95,6 +95,10 @@ export interface ManagerApiOptions {
   /** This manager's own preferences file; defaults to
    * `$DSH_HOME/plugin-data/dsh-openviking-manager/preferences.json`. */
   preferencesPath?: string;
+  /** The installed official package directory. Configuration schema reads stay
+   * available from it even when the session gate refuses the artifact, so a
+   * contract mismatch cannot take the whole configuration page down. */
+  officialPackageDir?: string;
   /** Called after a preferences save so the host can apply the MCP remember
    * policy to its synchronous tool guard without restarting the plugin. */
   onPreferencesSaved?: (preferences: UiPreferences) => void;
@@ -104,8 +108,6 @@ export interface ManagerApiOptions {
   sessionAdmission?: {
     get(sessionId: string): MemoryAdmission;
     setMode(sessionId: string, mode: MemoryMode): Promise<void>;
-    preview?(sessionId: string, mode: MemoryMode): MemoryAdmission;
-    readOnlyAvailable(sessionId?: string): boolean;
   };
   /** Authorities (host names, optionally with a port) this process serves in
    * addition to loopback. The host passes its own bound origin here; a reverse
@@ -256,9 +258,16 @@ export function makeManagerRoutes(options: ManagerApiOptions = {}): WebRoute[] {
       loadOvcliUserKey(ovcliPath),
     ]);
     const context = options.commitContext?.();
-    if (options.commitContext && !context) return readMemoryProject({ cwd, env, ovcli, ovconfDsh, requireOfficialBinding: true });
-    const resolved = await readOfficialSettings(ovcli, env, { legacy: ovconfDsh, hostInput: context?.input, officialPackageDir: context?.officialPackageDir, cliPath: ovcliPath });
-    const pinned = { peerId: resolved.peerId, source: resolved.peerSource };
+    const officialPackageDir = context?.officialPackageDir ?? options.officialPackageDir;
+    // The schema may be read from the installed package even when no official
+    // fiber is mounted; only the commit write path needs the live fiber.
+    if (options.commitContext && !context && officialPackageDir === undefined) {
+      return readMemoryProject({ cwd, env, ovcli, ovconfDsh, requireOfficialBinding: true });
+    }
+    const resolved = await readOfficialSettings(ovcli, env, {
+      legacy: ovconfDsh, hostInput: context?.input, officialPackageDir, cliPath: ovcliPath,
+    }).catch(() => undefined);
+    const pinned = resolved ? { peerId: resolved.peerId, source: resolved.peerSource } : { peerId: "", source: "" as const };
     return readMemoryProject({
       cwd,
       env,
@@ -266,7 +275,7 @@ export function makeManagerRoutes(options: ManagerApiOptions = {}): WebRoute[] {
       ovconfDsh,
       hostInput: context?.input,
       cliPath: ovcliPath,
-      officialPackageDir: context?.officialPackageDir,
+      officialPackageDir,
       rootKeyCredential: await credentialIsLocalRootKey(ovconfPath, userKey),
       pinnedPeer: { peerId: pinned.peerId, source: pinned.source },
     });
@@ -307,10 +316,18 @@ export function makeManagerRoutes(options: ManagerApiOptions = {}): WebRoute[] {
   const runtimeStateFor = async (cwd: string) => reload.state((await planFor(cwd)).plan);
   const officialOptions = async (): Promise<OfficialSettingsOptions> => {
     const context = options.commitContext?.();
-    if (options.commitContext && !context) throw new Error("The mounted official configuration is unavailable");
     const currentPaths = resolvePaths(options, env);
     if (currentPaths.ovcliPath !== ovcliPath || currentPaths.ovconfPath !== ovconfPath) throw new Error("The configuration source changed");
-    return { legacy: await readOvconfDshSection(ovconfPath), hostInput: context?.input, officialPackageDir: context?.officialPackageDir, cliPath: ovcliPath };
+    const officialPackageDir = context?.officialPackageDir ?? options.officialPackageDir;
+    return {
+      legacy: await readOvconfDshSection(ovconfPath),
+      hostInput: context?.input,
+      officialPackageDir,
+      // With a required mounted binding absent and no directory to read, use
+      // the built-in key set instead of the manager's own installed copy.
+      fallbackOnly: officialPackageDir === undefined && options.commitContext !== undefined,
+      cliPath: ovcliPath,
+    };
   };
   const commitView = async (req: IncomingMessage) => {
     const sample = await planFor(cwdOf(req));
@@ -332,12 +349,11 @@ export function makeManagerRoutes(options: ManagerApiOptions = {}): WebRoute[] {
   const sessionValue = (sessionId: string) => {
     const status = (options.sessionGateStatus ?? getSessionGateStatus)();
     const policy = options.sessionAdmission?.get(sessionId);
-    const readOnlyUnavailable = policy?.mode === "read-only" && !options.sessionAdmission?.readOnlyAvailable(sessionId);
     return {
       sessionId, enabled: policy ? policy.mode !== "off" : isSessionOpenVikingEnabled(sessionId),
-      available: status.available && !readOnlyUnavailable,
+      available: status.available,
       ...(policy ? { mode: policy.mode, reason: policy.reason, canRead: policy.canRead, canWrite: policy.canWrite } : {}),
-      ...(!status.available ? { reason: status.reason } : readOnlyUnavailable ? { reason: "read-only-unavailable" } : {}),
+      ...(!status.available ? { reason: status.reason } : {}),
     };
   };
   const routes: WebRoute[] = [
@@ -526,8 +542,8 @@ export function makeManagerRoutes(options: ManagerApiOptions = {}): WebRoute[] {
             return;
           }
           const nextMode = mode === undefined && typeof input.enabled === "boolean" ? (input.enabled ? "full" : "off") : mode;
-          if (nextMode !== "full" && nextMode !== "read-only" && nextMode !== "off") {
-            writeJson(res, 400, { ok: false, error: "Provide enabled boolean or full/read-only/off mode" });
+          if (nextMode !== "full" && nextMode !== "off") {
+            writeJson(res, 400, { ok: false, error: "Provide enabled boolean or full/off mode" });
             return;
           }
           const status = (options.sessionGateStatus ?? getSessionGateStatus)();
@@ -537,12 +553,6 @@ export function makeManagerRoutes(options: ManagerApiOptions = {}): WebRoute[] {
             } });
             return;
           }
-          const preview = options.sessionAdmission?.preview?.(sessionId, nextMode);
-          const needsReadOnly = nextMode === "read-only" || Boolean(preview?.canRead && !preview.canWrite);
-          if (needsReadOnly && (!options.sessionAdmission || !options.sessionAdmission.readOnlyAvailable(sessionId))) {
-            writeJson(res, 409, { ok: false, code: "session-gate-unavailable", error: "Read-only admission is unavailable", value: sessionValue(sessionId) });
-            return;
-          }
           if (options.sessionAdmission) {
             try {
               await options.sessionAdmission.setMode(sessionId, nextMode);
@@ -550,7 +560,7 @@ export function makeManagerRoutes(options: ManagerApiOptions = {}): WebRoute[] {
               // The mode is already on disk; only the runtime table could not be
               // re-read. Reporting a plain save failure would hide the write and
               // contradict the file, so answer with the state the runtime keeps
-              // (fail-closed read-only) plus a code the composer can explain.
+              // (fail-closed off) plus a code the composer can explain.
               if (error instanceof SessionModeRuntimeUnconfirmedError) {
                 writeJson(res, 409, { ok: false, code: "session-mode-unconfirmed", error: error.message, value: sessionValue(sessionId) });
                 return;

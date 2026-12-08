@@ -90,10 +90,8 @@ test("a saved session mode with an unreadable runtime table is reported as uncon
   const sessionId = `unit-session-unconfirmed-${process.pid}-${Date.now()}`;
   const base = await withRoutes(t, join(directory, "ovcli.conf"), {
     sessionAdmission: {
-      get: () => ({ mode: "read-only", canRead: true, canWrite: false }),
-      preview: () => ({ mode: "off", canRead: false, canWrite: false }),
+      get: () => ({ mode: "full", canRead: true, canWrite: true }),
       setMode: async () => { throw new SessionModeRuntimeUnconfirmedError(new Error("unreadable preferences")); },
-      readOnlyAvailable: () => true,
     },
   });
 

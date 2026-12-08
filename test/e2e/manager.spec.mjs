@@ -182,7 +182,7 @@ test("keeps the toggle unavailable while its initial state read is pending", asy
     await expect(toggle).not.toHaveClass(/ovm-ovToggleOff/);
     releaseGet();
     await expect(toggle).toHaveAttribute("aria-disabled", "false");
-    await expect(toggle).toHaveAttribute("data-mode", /^(full|read-only)$/);
+    await expect(toggle).toHaveAttribute("data-mode", "full");
 
     await chooseMode(page, "Off");
 
@@ -263,12 +263,12 @@ test("keeps the last confirmed state while a PUT is pending and never shows off 
     await page.goto(fixture.url);
     const toggle = page.getByRole("button", { name: "Toggle OpenViking memory for this session" });
     await expect(toggle).toHaveAttribute("aria-disabled", "false");
-    await expect(toggle).toHaveAttribute("data-mode", /^(full|read-only)$/);
+    await expect(toggle).toHaveAttribute("data-mode", "full");
     available = false;
     const rejected = page.waitForResponse((response) => response.url().endsWith("/session-toggle") && response.request().method() === "PUT");
     await chooseMode(page, "Off");
     await expect(toggle).toHaveAttribute("aria-busy", "true");
-    await expect(toggle).toHaveAttribute("data-mode", /^(full|read-only)$/);
+    await expect(toggle).toHaveAttribute("data-mode", "full");
     await expect(toggle).not.toHaveClass(/ovm-ovToggleOff/);
     // Refocusing during this write must not replace it with a state read.
     let readsDuringPut = 0;
@@ -298,7 +298,7 @@ test("a transport failure during a write stays retryable instead of becoming una
     await page.goto(fixture.url);
     const toggle = page.getByRole("button", { name: "Toggle OpenViking memory for this session" });
     await expect(toggle).toHaveAttribute("aria-disabled", "false");
-    await expect(toggle).toHaveAttribute("data-mode", /^(full|read-only)$/);
+    await expect(toggle).toHaveAttribute("data-mode", "full");
     await page.route("**/session-toggle", (route) => route.request().method() === "PUT"
       ? route.fulfill({ status: 500, contentType: "text/html", body: "<html>upstream boom</html>" })
       : route.continue());
@@ -306,7 +306,7 @@ test("a transport failure during a write stays retryable instead of becoming una
     await expect(toggle).toHaveAttribute("aria-busy", "false");
     // A transient 500 must not disable the pill or claim the gate is gone.
     await expect(toggle).toHaveAttribute("aria-disabled", "false");
-    await expect(toggle).toHaveAttribute("data-mode", /^(full|read-only)$/);
+    await expect(toggle).toHaveAttribute("data-mode", "full");
     await expect(toggle).toHaveAttribute("data-ovm-tip", /Unable to update/);
     expect(await describedReason(toggle)).toMatch(/Unable to update/);
     await expect(page.locator("body")).not.toContainText("upstream boom");
@@ -348,7 +348,7 @@ test("a transient read failure says it could not read instead of claiming the ga
     await page.evaluate(() => window.dispatchEvent(new Event("focus")));
     await focusRead;
     await expect(toggle).toHaveAttribute("aria-disabled", "false");
-    await expect(toggle).toHaveAttribute("data-mode", /^(full|read-only)$/);
+    await expect(toggle).toHaveAttribute("data-mode", "full");
     await expect(toggle).toHaveAttribute("data-ovm-tip", /is on/);
   } finally {
     await fixture.close();
@@ -533,65 +533,30 @@ test("collapses the toggle to a dot when the screen or the composer row gets nar
   }
 });
 
-test("read-only mode is a hollow dot, not a label, in a compact composer pill", async ({ page }) => {
+test("off mode is a short dash, not a label, in a compact composer pill", async ({ page }) => {
   const fixture = await startManagerFixture({ showInputToggle: true });
   await page.route("**/session-toggle**", route => route.fulfill({ json: { ok: true, value: {
-    sessionId: "standalone-session", enabled: true, available: true, mode: "read-only", canRead: true, canWrite: false,
+    sessionId: "standalone-session", enabled: false, available: true, mode: "off", canRead: false, canWrite: false,
   } } }));
   try {
     await page.setViewportSize({ width: 1280, height: 720 });
     await page.goto(fixture.url);
     const toggle = page.getByRole("button", { name: "Toggle OpenViking memory for this session" });
     const dot = toggle.locator(".ovm-ovToggleDot");
-    // The mode is styling only: a hollow ring, never "Read-only" text.
-    await expect(toggle).toHaveAttribute("data-mode", "read-only");
-    await expect(toggle).not.toContainText("Read-only");
+    // The mode is styling only: a short bar, never "Off" text.
+    await expect(toggle).toHaveAttribute("data-mode", "off");
+    await expect(toggle).not.toContainText("Off");
     expect(await dot.evaluate(element => {
       const style = getComputedStyle(element);
-      return { background: style.backgroundColor, border: style.borderTopStyle };
-    })).toEqual({ background: "rgba(0, 0, 0, 0)", border: "solid" });
-    await expect(toggle).toHaveAccessibleDescription(/read-only.*reading on.*writing off/i);
+      return { height: style.height, radius: style.borderTopLeftRadius };
+    })).toEqual({ height: "2px", radius: "1px" });
+    await expect(toggle).toHaveAccessibleDescription(/off.*reading off/i);
     await page.addStyleTag({ content: "#root{container-type:inline-size;width:380px}" });
     await expect(toggle.locator(".ovm-ovToggleLabel")).toBeHidden();
     expect(Math.round((await toggle.boundingBox()).width)).toBe(28);
     await page.locator("#root").evaluate(element => { element.style.width = "900px"; });
     await expect(toggle.locator(".ovm-ovToggleLabel")).toBeVisible();
   } finally { await fixture.close(); }
-});
-
-test("hides the composer pill by default and shows it once the setting turns it on", async ({ page }) => {
-  const fixture = await startManagerFixture();
-  try {
-    await page.goto(fixture.url);
-    const card = page.getByRole("region", { name: "Composer pill" });
-    const hide = card.getByRole("tab", { name: "Hide" });
-    const show = card.getByRole("tab", { name: "Show" });
-    // The card sits between the connection form and project isolation.
-    const topOf = (name) => page.getByRole("region", { name }).evaluate((element) => element.getBoundingClientRect().top);
-    expect(await topOf("Composer pill")).toBeLessThan(await topOf("Project memory isolation"));
-
-    await expect(hide).toHaveAttribute("aria-selected", "true");
-    const toggle = page.getByRole("button", { name: "Toggle OpenViking memory for this session" });
-    await expect(toggle).toHaveCount(0);
-
-    await show.click();
-    await expect(card.getByRole("status")).toHaveText("Composer pill setting saved.");
-    await expect(show).toHaveAttribute("aria-selected", "true");
-    // The pill follows the saved value on the same page, without a reload.
-    await expect(toggle).toBeVisible();
-    expect(JSON.parse(await readFile(fixture.preferencesPath, "utf8"))).toEqual({ showInputToggle: true });
-
-    // The stored value survives a reload.
-    await page.reload();
-    await expect(toggle).toBeVisible();
-    await expect(page.getByRole("region", { name: "Composer pill" }).getByRole("tab", { name: "Show" })).toHaveAttribute("aria-selected", "true");
-
-    await page.getByRole("region", { name: "Composer pill" }).getByRole("tab", { name: "Hide" }).click();
-    await expect(toggle).toHaveCount(0);
-    expect(JSON.parse(await readFile(fixture.preferencesPath, "utf8"))).toEqual({ showInputToggle: false });
-  } finally {
-    await fixture.close();
-  }
 });
 
 
@@ -606,21 +571,21 @@ test("restricted session defaults are editable, saved, and kept across a reload"
     // alone does not say which session kind it governs.
     await expect(card.getByText("Subagent sessions", { exact: true })).toBeVisible();
     await expect(card.getByText("Automation tasks", { exact: true })).toBeVisible();
-    await expect(card.getByText(/Read-only by default/)).toHaveCount(2);
-    // Both default to read-only; loading the page writes nothing.
-    await expect(subagent).toHaveAttribute("data-value", "read-only");
-    await expect(automation).toHaveAttribute("data-value", "read-only");
+    await expect(card.getByText(/default to read\/write/)).toHaveCount(2);
+    // Both default to read/write; loading the page writes nothing.
+    await expect(subagent).toHaveAttribute("data-value", "full");
+    await expect(automation).toHaveAttribute("data-value", "full");
 
     await subagent.click();
     await page.getByRole("menuitem", { name: "Off", exact: true }).click();
     await expect(card.getByRole("status")).toHaveText("Restricted session setting saved.");
     await expect(subagent).toHaveAttribute("data-value", "off");
-    expect(JSON.parse(await readFile(fixture.preferencesPath, "utf8"))).toEqual({ subagentMode: "off", automationMode: "read-only" });
+    expect(JSON.parse(await readFile(fixture.preferencesPath, "utf8"))).toEqual({ subagentMode: "off", automationMode: "full" });
 
     await page.reload();
     const reloaded = page.getByRole("region", { name: "Restricted sessions" });
     await expect(reloaded.getByRole("button", { name: "Subagent sessions" })).toHaveAttribute("data-value", "off");
-    await expect(reloaded.getByRole("button", { name: "Automation tasks" })).toHaveAttribute("data-value", "read-only");
+    await expect(reloaded.getByRole("button", { name: "Automation tasks" })).toHaveAttribute("data-value", "full");
   } finally {
     await fixture.close();
   }

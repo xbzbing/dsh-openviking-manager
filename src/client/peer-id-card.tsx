@@ -11,6 +11,7 @@ export interface PeerIdView {
   restartPending: boolean;
   runtimeState?: ConfigRuntimeState;
   project: unknown;
+  degraded?: boolean;
 }
 
 /** The advanced process-level pin. The page owns the draft and the requests;

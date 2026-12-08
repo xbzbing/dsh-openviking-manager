@@ -131,7 +131,7 @@ test('real routes preserve legacy and host plan sources without copying them int
   assert.equal(await readFile(f.configPath, 'utf8'), bytes);
 });
 
-test('ordinary saves remain successful when the exact mounted view is temporarily unavailable during reload', async t => {
+test('ordinary saves remain successful and the built-in schema keeps the view readable during a reload gap', async t => {
   const officialPackageDir = dirname(createRequire(import.meta.url).resolve('@openviking/dsh-memory-plugin/package.json'));
   const started = latch(); const release = latch(); let available = true;
   const f = await fixture(t, async () => { available = false; started.resolve(); await release.promise; available = true; return { restarted: true, count: 1 }; },
@@ -142,8 +142,9 @@ test('ordinary saves remain successful when the exact mounted view is temporaril
     for (const [suffix, body] of [['/recall-scope', { scope: 'actor' }], ['/recall-tuning', { recallLimit: 12 }], ['/recall-peer', { peerId: 'saved-peer' }], ['/peer-source', { peerSource: 'cwd' }]]) {
       const saved = await f.request(suffix, 'PUT', body);
       assert.equal(saved.status, 200, suffix);
-      assert.equal(saved.body.saved, true, suffix);
-      assert.equal(saved.body.value.kind, 'unavailable', suffix);
+      assert.equal(saved.body.ok, true, suffix);
+      // The mounted fiber is gone for this moment, so the view is read from the
+      // built-in schema and reports the saved value with an unknown runtime.
       assert.equal(saved.body.value.runtimeState, 'unknown', suffix);
       assert.equal(saved.body.value.restartPending, true, suffix);
     }

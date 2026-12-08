@@ -42,7 +42,7 @@ await mkdir(dirname(preferencesPath), { recursive: true });
 await writeFile(preferencesPath, JSON.stringify({
   sessionModes: { parent: "off" },
   subagentMode: "full",
-  automationMode: "read-only",
+  automationMode: "full",
 }));
 const official = await import("@openviking/dsh-memory-plugin");
 const manager = await import("../../lib/index.js");

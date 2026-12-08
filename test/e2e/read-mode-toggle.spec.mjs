@@ -66,7 +66,7 @@ async function describedReason(toggle) {
   });
 }
 
-const modeItems = { off: "Off", "read-only": "Read-only", full: "Read and write" };
+const modeItems = { off: "Off", full: "Read and write" };
 const pill = (page) => page.getByRole("button", { name: action });
 
 /** One control: the pill opens the platform menu and a row is the only thing
@@ -109,56 +109,34 @@ async function standaloneFixture() {
   };
 }
 
-test("GET read-only mode displays reading on and writing off, not a writable on pill", async ({ page }) => {
-  const f = await standaloneFixture();
-  const writes = [];
-  await page.route("**/session-toggle**", async (route) => {
-    if (route.request().method() === "PUT") writes.push(route.request().postDataJSON());
-    await route.fulfill({ json: { ok: true, value: {
-      sessionId: "standalone-session", enabled: true, available: true,
-      mode: "read-only", canRead: true, canWrite: false, reason: "subagent",
-    } } });
-  });
-  try {
-    await page.goto(f.url);
-    const toggle = page.getByRole("button", { name: action });
-    await expect(toggle).toHaveAttribute("aria-disabled", "false");
-    await expect(toggle).toHaveAttribute("data-ovm-tip", /read-only.*reading on.*writing off/i);
-    await expect(toggle).toHaveClass(/ovm-ovToggleReadOnly/);
-    await expect(toggle).toHaveAttribute("data-mode", "read-only");
-    expect(writes).toEqual([]);
-  } finally { await f.close(); }
-});
-
 test("explicit mode choices send mode only and follow the server's effective policy", async ({ page }) => {
   const f = await harnessFixture(), writes = [], arrived = latch(), release = latch();
   await page.route("**/session-toggle**", async (route) => {
     if (route.request().method() !== "PUT") return route.fulfill({ json: { ok: true, value: value() } });
     const body = route.request().postDataJSON(); writes.push(body);
-    if (body.mode === "read-only") { arrived.resolve(); await release.promise; }
-    // A formal subagent cannot become writable, even after requesting full.
-    await route.fulfill({ json: { ok: true, value: value("A", body.mode === "off" ? "off" : "read-only") } });
+    if (body.mode === "off") { arrived.resolve(); await release.promise; }
+    // Automatic session policy (for example a closed parent) may keep off even
+    // when the user asks for full.
+    await route.fulfill({ json: { ok: true, value: value("A", "off") } });
   });
   try {
     await page.goto(f.url);
     const toggle = pill(page);
     await expect(toggle).toHaveAttribute("aria-disabled", "false");
     expect(writes).toEqual([]);
-    await chooseMode(page, "read-only"); await arrived.promise;
+    await chooseMode(page, "off"); await arrived.promise;
     await expect(toggle).toHaveAttribute("aria-disabled", "true");
     await expect(toggle).toHaveAttribute("data-mode", "full");
     await expect(toggle).toHaveAttribute("aria-busy", "true");
     release.resolve();
-    await expect(toggle).toHaveAttribute("data-mode", "read-only"); await expect(toggle).toHaveAttribute("aria-disabled", "false");
-    expect(await describedReason(toggle)).toMatch(/reading on.*writing off/i);
+    await expect(toggle).toHaveAttribute("data-mode", "off"); await expect(toggle).toHaveAttribute("aria-disabled", "false");
+    expect(await describedReason(toggle)).toMatch(/reading off/i);
     await chooseMode(page, "full");
-    await expect(toggle).toHaveAttribute("data-mode", "read-only"); await expect(toggle).toHaveAttribute("aria-disabled", "false");
+    await expect(toggle).toHaveAttribute("data-mode", "off"); await expect(toggle).toHaveAttribute("aria-disabled", "false");
     await expect(page.getByRole("status")).toContainText("Automatic session policy kept a stricter mode");
     expect(await describedReason(toggle)).toMatch(/Full restores automatic policy/);
-    await chooseMode(page, "off");
-    await expect(toggle).toHaveAttribute("data-mode", "off");
     expect(writes).toEqual([
-      { sessionId: "A", mode: "read-only" }, { sessionId: "A", mode: "full" }, { sessionId: "A", mode: "off" },
+      { sessionId: "A", mode: "off" }, { sessionId: "A", mode: "full" },
     ]);
   } finally { release.resolve(); await f.close(); }
 });
@@ -187,7 +165,7 @@ test("a refused off-to-full choice never confirms a mode update or retries the w
 
 test("a legacy server that only echoes enabled still answers an explicit mode choice", async ({ page }) => {
   const f = await harnessFixture(), writes = [];
-  let mode = "read-only";
+  let mode = "full";
   await page.route("**/session-toggle**", async (route) => {
     if (route.request().method() === "PUT") {
       const body = route.request().postDataJSON(); writes.push(body);
@@ -221,7 +199,6 @@ for (const [name, patch] of [
   ["unknown mode", { mode: "future-mode" }],
   ["null mode", { mode: null }],
   ["mode contradicts enabled", { mode: "off", enabled: true }],
-  ["read-only contradicts enabled", { mode: "read-only", enabled: false }],
   ["capabilities contradict mode", { canWrite: false }],
   ["foreign session", { sessionId: "foreign" }],
 ]) {
@@ -280,20 +257,20 @@ test("409 capability refusal after a choice is not a successful mode write", asy
 test("a saved mode with an unconfirmed runtime keeps the confirmed mode and says so", async ({ page }) => {
   const f = await harnessFixture(), writes = [];
   await page.route("**/session-toggle**", (route) => {
-    if (route.request().method() !== "PUT") return route.fulfill({ json: { ok: true, value: value("A", "read-only") } });
+    if (route.request().method() !== "PUT") return route.fulfill({ json: { ok: true, value: value("A", "full") } });
     writes.push(route.request().postDataJSON());
     return route.fulfill({ status: 409, json: { ok: false, code: "session-mode-unconfirmed", error: "internal diagnostic must not appear",
-      value: { sessionId: "A", mode: "read-only", enabled: true, available: true, canRead: true, canWrite: false } } });
+      value: { sessionId: "A", mode: "full", enabled: true, available: true, canRead: true, canWrite: true } } });
   });
   try {
     await page.goto(f.url);
     const toggle = pill(page);
-    await expect(toggle).toHaveAttribute("data-mode", "read-only");
+    await expect(toggle).toHaveAttribute("data-mode", "full");
     await expect(toggle).toHaveAttribute("aria-disabled", "false");
     await chooseMode(page, "off");
     // The write is durable but the runtime is not confirmed: the pill keeps the
     // last confirmed mode and the reason says the change is not effective yet.
-    await expect(toggle).toHaveAttribute("data-mode", "read-only");
+    await expect(toggle).toHaveAttribute("data-mode", "full");
     await expect(toggle).toHaveAttribute("data-ovm-tip", /saved.*could not be confirmed/);
     await expect(toggle).toHaveAttribute("aria-disabled", "false");
     await expect(page.locator("body")).not.toContainText("internal diagnostic must not appear");
@@ -310,7 +287,7 @@ test("failed read retries on focus without writing and failed choices retain con
       return route.fulfill({ json: { ok: true, value: { ...value("A", "off"), enabled: true } } });
     }
     if (++reads === 1) return route.abort("failed");
-    await route.fulfill({ json: { ok: true, value: value("A", "read-only") } });
+    await route.fulfill({ json: { ok: true, value: value("A", "full") } });
   });
   try {
     await page.goto(f.url);
@@ -318,12 +295,12 @@ test("failed read retries on focus without writing and failed choices retain con
     await expect(toggle).toHaveAttribute("data-ovm-tip", /Could not read/);
     await expect(toggle).toHaveAttribute("aria-disabled", "true");
     await page.evaluate(() => window.dispatchEvent(new Event("focus")));
-    await expect(toggle).toHaveAttribute("aria-disabled", "false"); await expect(toggle).toHaveAttribute("data-mode", "read-only");
+    await expect(toggle).toHaveAttribute("aria-disabled", "false"); await expect(toggle).toHaveAttribute("data-mode", "full");
     expect(writes).toEqual([]);
     await chooseMode(page, "off");
     await expect(toggle).toHaveAttribute("data-ovm-tip", /Unable to update/);
-    await expect(toggle).toHaveAttribute("data-mode", "read-only");
-    await expect(toggle).toHaveClass(/ovm-ovToggleReadOnly/);
+    await expect(toggle).toHaveAttribute("data-mode", "full");
+    await expect(toggle).toHaveClass(/ovm-ovToggleFull/);
   } finally { await f.close(); }
 });
 
@@ -342,7 +319,7 @@ for (const mutation of [false, true]) {
           try { await route.fulfill({ json: { ok: true, value: value("A", "full") } }); } catch { /* Aborted on target change. */ }
           return;
         }
-        await route.fulfill({ json: { ok: true, value: value(id, "read-only") } });
+        await route.fulfill({ json: { ok: true, value: value(id, "full") } });
       });
       try {
         await page.goto(f.url);
@@ -351,12 +328,12 @@ for (const mutation of [false, true]) {
         await arrived.promise;
         await page.getByRole("button", { name: target === "unmount" ? "Mount toggle" : `Switch ${target}` }).click();
         if (target === "unmount") await expect(toggle).toHaveCount(0);
-        else { await expect(toggle).toHaveAttribute("aria-disabled", "false"); await expect(toggle).toHaveAttribute("data-mode", "read-only"); }
+        else { await expect(toggle).toHaveAttribute("aria-disabled", "false"); await expect(toggle).toHaveAttribute("data-mode", "full"); }
         release.resolve();
         if (target === "unmount") {
           await page.getByRole("button", { name: "Mount toggle" }).click();
-          await expect(pill(page)).toHaveAttribute("data-mode", "read-only");
-        } else await expect(toggle).toHaveAttribute("data-mode", "read-only");
+          await expect(pill(page)).toHaveAttribute("data-mode", "full");
+        } else await expect(toggle).toHaveAttribute("data-mode", "full");
         expect(writes).toEqual(mutation ? [{ sessionId: "A", mode: "off" }] : []);
       } finally { release.resolve(); await f.close(); }
     });

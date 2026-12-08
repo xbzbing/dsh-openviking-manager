@@ -19,6 +19,7 @@ export interface PeerSourceView {
   sharedValue: string;
   recommended: "git" | "git-directory" | "cwd" | "none";
   needsAttention: boolean;
+  degraded?: boolean;
 }
 export type PeerSourceState = PeerSourceView | { kind: "unavailable" };
 

@@ -28,13 +28,24 @@ test("loading missing preferences is pure and does not persist runtime defaults"
   await assert.rejects(stat(path), { code: "ENOENT" });
 });
 
-test("explicit read-only selection survives a fresh synchronous load", async (t) => {
+test("a stored read-only choice migrates to full on the first load and write-back", async (t) => {
   const path = await temporaryPreferences(t);
-  await writeFile(path, '{"showInputToggle":true,"futureRoot":{"keep":1}}', "utf8");
-  await saveSessionMode(path, "main-session", "read-only");
+  await writeFile(path, JSON.stringify({
+    showInputToggle: true, futureRoot: { keep: 1 },
+    sessionModes: { legacy: "read-only", closed: "off", current: "full", future: { keep: 2 }, wrong: true },
+  }), "utf8");
+  // The removed level was readable, so it migrates to full rather than closing
+  // memory. Invalid values keep their existing filtered-and-preserved handling.
+  assert.deepEqual(loadSessionModesSync(path), { legacy: "full", closed: "off", current: "full" });
+  await saveSessionMode(path, "next", "off");
   const stored = JSON.parse(await readFile(path, "utf8"));
-  assert.equal(stored.sessionModes?.["main-session"], "read-only");
-  assert.deepEqual(loadSessionModesSync(path), { "main-session": "read-only" });
+  assert.deepEqual(stored.sessionModes, {
+    legacy: "full", closed: "off", current: "full", future: { keep: 2 }, wrong: true, next: "off",
+  });
+  // Idempotent: a second load and write do not change the migrated values.
+  assert.deepEqual(loadSessionModesSync(path), { legacy: "full", closed: "off", current: "full", next: "off" });
+  await saveSessionMode(path, "next", "off");
+  assert.deepEqual(JSON.parse(await readFile(path, "utf8")).sessionModes.legacy, "full");
   assert.deepEqual(stored.futureRoot, { keep: 1 });
   assert.equal(stored.showInputToggle, true);
 });
@@ -42,9 +53,9 @@ test("explicit read-only selection survives a fresh synchronous load", async (t)
 test("off persists while full removes only the selected override", async (t) => {
   const path = await temporaryPreferences(t);
   await saveSessionMode(path, "first", "off");
-  await saveSessionMode(path, "second", "read-only");
+  await saveSessionMode(path, "second", "off");
   await saveSessionMode(path, "first", "full");
-  assert.deepEqual(loadSessionModesSync(path), { second: "read-only" });
+  assert.deepEqual(loadSessionModesSync(path), { second: "off" });
   await saveSessionMode(path, "second", "full");
   assert.deepEqual(loadSessionModesSync(path), {});
   assert.deepEqual(JSON.parse(await readFile(path, "utf8")).sessionModes, {});
@@ -74,10 +85,10 @@ test("valid IDs are opaque; unknown or invalid stored entries are ignored but pr
   };
   await writeFile(path, JSON.stringify(stored), "utf8");
   assert.deepEqual(loadSessionModesSync(path), { known: "full" });
-  await saveSessionMode(path, "opaque/非UUID:id?x#y", "read-only");
+  await saveSessionMode(path, "opaque/非UUID:id?x#y", "off");
   const saved = JSON.parse(await readFile(path, "utf8"));
-  assert.deepEqual(saved, { ...stored, sessionModes: { ...stored.sessionModes, "opaque/非UUID:id?x#y": "read-only" } });
-  assert.deepEqual(loadUiPreferencesSync(path), { showInputToggle: true, mcpTools: "all", subagentMode: "read-only", automationMode: "read-only" });
+  assert.deepEqual(saved, { ...stored, sessionModes: { ...stored.sessionModes, "opaque/非UUID:id?x#y": "off" } });
+  assert.deepEqual(loadUiPreferencesSync(path), { showInputToggle: true, mcpTools: "all", subagentMode: "full", automationMode: "full" });
 });
 
 test("prototype-shaped JSON keys remain own data without prototype pollution", async (t) => {
@@ -86,13 +97,13 @@ test("prototype-shaped JSON keys remain own data without prototype pollution", a
   const loaded = loadSessionModesSync(path);
   assert.equal(Object.hasOwn(loaded, "__proto__"), true);
   assert.equal(loaded.__proto__, "off");
-  assert.equal(loaded.constructor, "read-only");
+  assert.equal(loaded.constructor, "full");
   assert.equal(loaded.toString, "full");
   assert.equal({}.dummy, undefined);
-  await saveSessionMode(path, "__proto__", "read-only");
+  await saveSessionMode(path, "__proto__", "off");
   let stored = JSON.parse(await readFile(path, "utf8"));
   assert.deepEqual(stored.__proto__, { dummy: true });
-  assert.equal(stored.sessionModes.__proto__, "read-only");
+  assert.equal(stored.sessionModes.__proto__, "off");
   assert.deepEqual(stored.sessionModes.future, { keep: 2 });
   await saveSessionMode(path, "__proto__", "full");
   stored = JSON.parse(await readFile(path, "utf8"));
@@ -108,8 +119,8 @@ test("a new prototype-shaped session ID is persisted as own data", async (t) => 
   assert.equal(Object.hasOwn(stored.sessionModes, "__proto__"), true);
   assert.equal(stored.sessionModes.__proto__, "off");
   assert.equal(loadSessionModesSync(path).__proto__, "off");
-  await saveSessionMode(path, "constructor", "read-only");
-  assert.equal(loadSessionModesSync(path).constructor, "read-only");
+  await saveSessionMode(path, "constructor", "off");
+  assert.equal(loadSessionModesSync(path).constructor, "off");
 });
 
 test("IDs and modes are validated exactly without echoing their values", async (t) => {
@@ -154,8 +165,8 @@ test("all existing mode entries count towards the limit, including unknown futur
   const before = await readFile(path, "utf8");
   await assert.rejects(saveSessionMode(path, "overflow", "off"), /2048/);
   assert.equal(await readFile(path, "utf8"), before);
-  await saveSessionMode(path, "session-1", "read-only");
-  assert.equal(loadSessionModesSync(path)["session-1"], "read-only");
+  await saveSessionMode(path, "session-1", "off");
+  assert.equal(loadSessionModesSync(path)["session-1"], "off");
   await saveSessionMode(path, "session-2", "full");
   await saveSessionMode(path, "replacement", "off");
   assert.equal(Object.keys(JSON.parse(await readFile(path, "utf8")).sessionModes).length, 2048);
@@ -191,7 +202,7 @@ test("serialized UTF-8 byte limit rejects growth without touching the original",
   const before = JSON.stringify({ future: "字".repeat(Math.floor((MAX_FILE_BYTES - 32) / 3)) });
   assert.ok(Buffer.byteLength(before) <= MAX_FILE_BYTES);
   await writeFile(path, before, "utf8");
-  await assert.rejects(saveSessionMode(path, "main", "read-only"), /size|2 MiB/i);
+  await assert.rejects(saveSessionMode(path, "main", "off"), /size|2 MiB/i);
   assert.equal(await readFile(path, "utf8"), before);
   assert.deepEqual(await readdir(dirname(path)), ["preferences.json"]);
 });
@@ -205,7 +216,7 @@ test("new directories are private and atomic replacement tightens existing reade
   assert.equal((await stat(dirname(dirname(path)))).mode & 0o777, 0o700);
   await chmod(path, 0o644);
   const before = await stat(path);
-  await saveSessionMode(path, "main", "read-only");
+  await saveSessionMode(path, "main", "full");
   const after = await stat(path);
   assert.equal(after.mode & 0o777, 0o600);
   assert.notEqual(after.ino, before.ino);
@@ -215,10 +226,10 @@ test("new directories are private and atomic replacement tightens existing reade
 test("concurrent choices sharing normalized path aliases preserve every entry", async (t) => {
   const path = await temporaryPreferences(t);
   const alias = join(path, "..", "preferences.json");
-  await Promise.all(Array.from({ length: 40 }, (_, i) => saveSessionMode(i % 2 ? alias : path, `choice-${i}`, i % 2 ? "off" : "read-only")));
+  await Promise.all(Array.from({ length: 40 }, (_, i) => saveSessionMode(i % 2 ? alias : path, `choice-${i}`, "off")));
   const loaded = loadSessionModesSync(path);
   assert.equal(Object.keys(loaded).length, 40);
-  for (let i = 0; i < 40; i++) assert.equal(loaded[`choice-${i}`], i % 2 ? "off" : "read-only");
+  for (let i = 0; i < 40; i++) assert.equal(loaded[`choice-${i}`], "off");
   assert.deepEqual(await readdir(dirname(path)), ["preferences.json"]);
 });
 
@@ -231,7 +242,7 @@ test("mode saves wait for the existing config mutation boundary and preserve UI 
     await blocked;
     await writeFile(path, JSON.stringify({ showInputToggle: true, disableMcpRemember: false }), "utf8");
   });
-  const modeWrite = saveSessionMode(path, "main", "read-only").then(() => { saved = true; });
+  const modeWrite = saveSessionMode(path, "main", "off").then(() => { saved = true; });
   try {
     await new Promise((resolve) => setImmediate(resolve));
     assert.equal(saved, false);
@@ -239,8 +250,8 @@ test("mode saves wait for the existing config mutation boundary and preserve UI 
     release();
     await Promise.all([uiWrite, modeWrite]);
   }
-  assert.deepEqual(loadSessionModesSync(path), { main: "read-only" });
-  assert.deepEqual(loadUiPreferencesSync(path), { showInputToggle: true, mcpTools: "all", subagentMode: "read-only", automationMode: "read-only" });
+  assert.deepEqual(loadSessionModesSync(path), { main: "off" });
+  assert.deepEqual(loadUiPreferencesSync(path), { showInputToggle: true, mcpTools: "all", subagentMode: "full", automationMode: "full" });
 });
 
 test("rejected saves do not poison the mutation queue", async (t) => {
@@ -248,8 +259,8 @@ test("rejected saves do not poison the mutation queue", async (t) => {
   await writeFile(path, "[]", "utf8");
   await assert.rejects(saveSessionMode(path, "main", "off"), /preferences/i);
   await writeFile(path, "{}", "utf8");
-  await saveSessionMode(path, "main", "read-only");
-  assert.deepEqual(loadSessionModesSync(path), { main: "read-only" });
+  await saveSessionMode(path, "main", "off");
+  assert.deepEqual(loadSessionModesSync(path), { main: "off" });
 });
 
 test("UI preference saves reuse the mode writers' storage contract", async (t) => {
@@ -261,7 +272,7 @@ test("UI preference saves reuse the mode writers' storage contract", async (t) =
 
   await saveUiPreferences(path, { showInputToggle: false });
   const stored = JSON.parse(await readFile(path, "utf8"));
-  assert.deepEqual(stored.sessionModes, { main: "off", other: "read-only" });
+  assert.deepEqual(stored.sessionModes, { main: "off", other: "full" });
   assert.deepEqual(stored.futureRoot, { keep: 1 });
   assert.equal(stored.showInputToggle, false);
   // Only writing the level retires the boolean it replaced.
@@ -270,7 +281,7 @@ test("UI preference saves reuse the mode writers' storage contract", async (t) =
 
   await saveUiPreferences(path, { mcpTools: "off" });
   assert.equal(Object.hasOwn(JSON.parse(await readFile(path, "utf8")), "disableMcpRemember"), false);
-  assert.deepEqual(loadSessionModesSync(path), { main: "off", other: "read-only" });
+  assert.deepEqual(loadSessionModesSync(path), { main: "off", other: "full" });
 });
 
 test("neither writer repairs a damaged preferences file", async (t) => {
@@ -278,7 +289,7 @@ test("neither writer repairs a damaged preferences file", async (t) => {
   const damaged = '{"sessionModes":{"main":"off"';
   await writeFile(path, damaged, "utf8");
   await assert.rejects(saveUiPreferences(path, { showInputToggle: true }), /unreadable/i);
-  await assert.rejects(saveSessionMode(path, "main", "read-only"), /preferences/i);
+  await assert.rejects(saveSessionMode(path, "main", "off"), /preferences/i);
   assert.equal(await readFile(path, "utf8"), damaged);
   assert.deepEqual(await readdir(dirname(path)), ["preferences.json"]);
 });

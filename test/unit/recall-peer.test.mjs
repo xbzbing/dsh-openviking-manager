@@ -167,6 +167,7 @@ test("restartPending compares the file against the loaded snapshot", async (t) =
     sharedPeerId: "pinned",
     restartPending: false,
     project: PROJECT,
+    degraded: false,
   });
 
   await savePeerId(path, undefined);

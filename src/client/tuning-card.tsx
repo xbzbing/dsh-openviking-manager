@@ -25,6 +25,7 @@ export interface RecallTuningView {
   recallContextTimeoutMs: RecallTuningKnobView<number>;
   restartPending: boolean;
   runtimeState?: ConfigRuntimeState;
+  degraded?: boolean;
   /** Pinned knobs no layer supplies yet — written once on first load. */
   initPatch: { scoreThreshold?: number; recallLimit?: number; recallQueryExpansion?: "auto" | "off"; recallExcludeUris?: string[]; timeoutMs?: number; recallContextTimeoutMs?: number };
 }

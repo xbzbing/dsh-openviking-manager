@@ -32,7 +32,7 @@ export class SessionModeRuntimeUnconfirmedError extends Error {
   constructor(cause: unknown) {
     super(
       "Session mode was saved, but the runtime admission state could not be confirmed; "
-      + "the manager keeps enforcing fail-closed read-only admission until the preferences file can be read again",
+      + "the manager keeps enforcing fail-closed off admission until the preferences file can be read again",
       { cause },
     );
     this.name = "SessionModeRuntimeUnconfirmedError";
@@ -146,30 +146,20 @@ export class SessionAdmissionRegistry {
     return decision;
   }
 
-  taskQueryMessages<T extends InputMessage>(id: string, messages: readonly T[]): T[] {
-    const state = this.state(id);
-    return messages.filter(message => message.source?.kind !== "schedule" || Boolean(message.id && state.origins.get(message.id)));
-  }
-
   live(id: string, subagent = false): MemoryAdmission {
     return this.resolve(id, subagent);
   }
 
-  /** Pure prospective policy; full clears the explicit choice and boolean off. */
-  preview(id: string, mode: MemoryMode): MemoryAdmission {
-    return this.resolve(id, false, mode);
-  }
-
-  private resolve(id: string, subagent: boolean, nextMode?: MemoryMode): MemoryAdmission {
+  private resolve(id: string, subagent: boolean): MemoryAdmission {
     const state = this.states.get(id);
     const policy = resolveMemoryAdmission({
-      enabled: nextMode === undefined ? this.enabled(id) : true,
-      requestedMode: nextMode ?? state?.requested ?? this.selected(id),
+      enabled: this.enabled(id),
+      requestedMode: state?.requested ?? this.selected(id),
       origin: subagent ? "subagent" : state?.origin,
       parentMode: this.parentIsOff(id, subagent) ? "off" : undefined,
       automation: state?.automation,
     }, this.restricted());
-    const fallback = nextMode === undefined ? this.fallback() : undefined;
+    const fallback = this.fallback();
     return fallback && policy.mode !== "off" ? fallback : policy;
   }
 
@@ -193,9 +183,12 @@ export class SessionAdmissionRegistry {
     const live = this.live(id, subagent);
     if (event === "agent/created" || event === "session/dispose") return live;
     const step = this.steps.get(id);
-    // The authoritative flow payload can identify a subagent even when the
-    // manager's agent/created listener runs after the official one.
-    if (subagent && step?.mode === "full") return { mode: "read-only", reason: "subagent", canRead: true, canWrite: false };
+    // The authoritative flow payload can identify a subagent after the step was
+    // computed from a session header that did not say so. Tighten toward off and
+    // never the other way: a snapshot taken without that fact must not outvote a
+    // user who closed subagents, while a live answer must not reopen a closed
+    // step either.
+    if (step && subagent && step.mode !== "off" && live.mode === "off") return live;
     return step ?? live;
   }
 
