@@ -127,6 +127,11 @@ export async function saveUiPreferences(path: string, patch: Partial<UiPreferenc
     next.sessionModes = ownProperties(Object.entries(next.sessionModes)
       .map(([id, value]) => [id, value === "read-only" ? "full" : value] as [string, unknown]));
   }
+  // The two restricted defaults are memory modes too. They resolve to full
+  // when read, and the next full-file save retires the stored read-only value
+  // instead of leaving a level the current code no longer accepts.
+  if (next.subagentMode === "read-only") next.subagentMode = "full";
+  if (next.automationMode === "read-only") next.automationMode = "full";
   await writePreferences(path, next);
   return normalizePreferences(next);
 }

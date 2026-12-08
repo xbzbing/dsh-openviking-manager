@@ -267,12 +267,16 @@ test("UI preference saves reuse the mode writers' storage contract", async (t) =
   const path = await temporaryPreferences(t);
   await writeFile(path, JSON.stringify({
     showInputToggle: true, futureRoot: { keep: 1 }, disableMcpRemember: false,
+    subagentMode: "read-only", automationMode: "read-only",
     sessionModes: { main: "off", other: "read-only" },
   }), "utf8");
 
   await saveUiPreferences(path, { showInputToggle: false });
   const stored = JSON.parse(await readFile(path, "utf8"));
   assert.deepEqual(stored.sessionModes, { main: "off", other: "full" });
+  // The removed level is retired in the restricted defaults on the same write.
+  assert.equal(stored.subagentMode, "full");
+  assert.equal(stored.automationMode, "full");
   assert.deepEqual(stored.futureRoot, { keep: 1 });
   assert.equal(stored.showInputToggle, false);
   // Only writing the level retires the boolean it replaced.
