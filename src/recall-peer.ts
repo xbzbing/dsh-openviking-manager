@@ -60,6 +60,9 @@ export interface PeerIdView {
   restartPending: boolean;
   /** The project this answer was resolved for. */
   project: MemoryProject;
+  /** True when the built-in key set produced this view because the official
+   * schema could not be read; the first-load initializer must not write. */
+  degraded: boolean;
 }
 
 export interface PeerIdEnv {
@@ -167,6 +170,7 @@ export async function peerIdView(
     // baseline rather than being presumed loaded merely because it is read-only.
     restartPending: effective.peerId !== options.loadedPeerId,
     project: options.project,
+    degraded: resolved.degraded,
   };
 }
 

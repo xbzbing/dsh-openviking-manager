@@ -151,6 +151,7 @@ test("restartPending compares the file against the loaded snapshot", async (t) =
     sharedScope: "actor",
     restartPending: false,
     project: PROJECT,
+    degraded: false,
   });
 
   await saveRecallScope(path, "all");

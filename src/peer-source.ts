@@ -81,6 +81,9 @@ export interface PeerSourceView {
   recommended: PeerSourceKey;
   /** False once every choice is already in force — the UI then offers nothing. */
   needsAttention: boolean;
+  /** True when the official schema was unavailable and the built-in key set
+   * produced this view, so the first-load initializer must not write. */
+  degraded: boolean;
 }
 
 /** Templates → the named choice they correspond to, or "custom". */
@@ -203,6 +206,7 @@ export async function peerSourceView(
     sharedValue: effective.sharedValue,
     recommended: PRODUCT_PEER_SOURCE,
     needsAttention: false,
+    degraded: resolved.degraded,
   };
   return { ...draft, needsAttention: needsAttention(draft) };
 }

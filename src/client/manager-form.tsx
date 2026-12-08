@@ -28,6 +28,9 @@ function savedConfigurationView<T>(envelope: ApiEnvelope): T | undefined {
     if (envelope.saved !== true || view.runtimeState !== "unknown" || view.restartPending !== true) throw new Error("Invalid saved configuration view");
     return undefined;
   }
+  // A view built from the built-in key set is not proof that the official
+  // defaults are in force; a save must not use it to trigger another reload.
+  if (view.degraded === true) return undefined;
   return value as T;
 }
 interface RestartView { restarted: boolean; count: number; reason?: string; error?: string; }
@@ -371,9 +374,10 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
       if (setting === "tuning") keepTuningDraft.current = true;
       if (setting === "peer") keepPeerDraft.current = true;
       const value = setting === "scope" ? await loadRecallScope() : setting === "tuning" ? await loadRecallTuning() : setting === "peer" ? await loadPeerId() : await loadPeerSource();
-      if (!value) {
+      if (!value || value.degraded === true) {
         if (setting === "tuning") keepTuningDraft.current = false;
         if (setting === "peer") keepPeerDraft.current = false;
+        if (value?.degraded === true) reportSavedViewUnknown(setting);
         reportForeground(t("configSavedViewReadFailed"));
         return;
       }
@@ -448,6 +452,9 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
     const scope = await loadRecallScope(true);
     const tuning = await loadRecallTuning(true);
     const source = await loadPeerSource(true);
+    // A view built from the built-in key set is not proof that the official
+    // defaults are in force; never pin product defaults from it.
+    if (scope?.degraded || tuning?.degraded || source?.degraded) return;
     const pinScope = scope?.source === "default";
     const tuningPatch = tuning?.initPatch ?? {};
     const pinTuning = Object.keys(tuningPatch).length > 0;
@@ -764,8 +771,14 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
   };
 
   const studioUrl = `${config.url.replace(/\/$/, "")}/studio`;
+  // A view built from the built-in key set is not proof of the official
+  // values; say so once at the top instead of letting each card's source label
+  // imply the fallback was the official schema.
+  const degradedConfig = [recallScope, recallTuning, peerId, peerSource]
+    .some(view => (view as { degraded?: boolean } | undefined)?.degraded === true);
   return <main className="ovm-shell">
     <ManagerHeader version={version} versionStatus={versionStatus} checkingVersion={checkingVersion} onCheckUpdates={() => void checkUpdates()} t={t} />
+    {degradedConfig ? <p className="ovm-warning" role="status">{t("degradedNotice")}</p> : null}
     <section className="ovm-card" aria-busy={busy}>
       <div className="ovm-status" role="status">{status}</div>
       {localServer?.found ? <p className="ovm-hint">{t("localServerFound")} · {t("authMode")}: {localServer.authMode ?? t("authModeUnknown")} · {localServer.rootKeyAvailable ? t("localManagementAvailable") : t("noLocalRootKey")}</p> : null}

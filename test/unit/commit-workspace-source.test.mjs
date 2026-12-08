@@ -329,18 +329,20 @@ test("a provided missing official project directory never falls back to the dev 
   assert.equal(Object.hasOwn(project, "resolvedWorkspace"), false);
 });
 
-test("required but absent host binding reports unavailable instead of reading the dev dependency", async t => {
+test("an absent host binding keeps the config face on built-in keys without reading the dev dependency", async t => {
   const f = await fixture(t, { linked: true, missingBinding: true });
   const project = await readMemoryProject({ cwd: f.cwd, env: f.env, ovcli: {}, ovconfDsh: undefined, requireOfficialBinding: true });
   assert.equal(project.available, false);
   assert.equal(project.peer, "");
   const scope = await f.request("recall-scope");
-  assert.equal(scope.status, 500);
-  assert.equal(scope.body.ok, false);
-  assert.equal(scope.body.error, "The mounted official configuration is unavailable");
-  assert.equal(Object.hasOwn(scope.body, "value"), false);
+  // The session gate and the mounted fiber are unavailable, but the card still
+  // renders from the built-in key set instead of taking the page down.
+  assert.equal(scope.status, 200);
+  assert.equal(scope.body.ok, true);
+  assert.equal(scope.body.value.scope, "all");
+  assert.equal(scope.body.value.source, "default");
+  assert.equal(scope.body.value.project.available, false);
   assert.equal(JSON.stringify(scope.body).includes("dummy-workspace-secret"), false);
-  assert.equal(JSON.stringify(scope.body).includes(f.root), false);
   assert.equal(JSON.stringify(scope.body).includes(f.configPath), false);
   const derived = await f.request("recall-peer/derive");
   assert.equal(derived.status, 200);

@@ -23,7 +23,7 @@ function sessionIdOf(session: unknown): unknown {
 
 type Adapter =
   | { kind: "legacy"; plugin: unknown; prototype: Record<string, unknown>; version?: string }
-  | { kind: "flow"; plugin: unknown; host: FlowHost; version?: string; isHealthy?: () => boolean }
+  | { kind: "flow"; plugin: unknown; host: FlowHost; version?: string }
   | { kind: "unavailable"; reason: SessionGateReason; version?: string };
 
 const RUNTIME_METHODS = ["initialize", "profileMessage", "recallMessage", "capture", "maybeCommit", "flush", "dispose"];
@@ -40,76 +40,6 @@ function versionLabel(version: unknown): string {
 
 function unavailable(reason: SessionGateReason, version?: string): Adapter {
   return version === undefined ? { kind: "unavailable", reason } : { kind: "unavailable", reason, version };
-}
-
-type FieldSnapshot = ReadonlyArray<readonly [string, unknown]>;
-
-/** Snapshot only flat, descriptor-backed metadata actually loaded from the
- * verified host. read is deliberately excluded: manager owns its wrapper and
- * the flow gate separately checks that wrapper's identity. */
-function flowHostHealth(host: FlowHost): () => boolean {
-  const emit = staticField(host, "emit");
-  if (typeof emit !== "function") throw new Error("OpenViking emit metadata shape");
-  const root: FieldSnapshot = [["id", "dsh"], ["sessionPrefix", "dsh-"], ["observe", undefined], ["present", undefined], ["locate", undefined], ["emit", emit]];
-  const expectedEvents: FieldSnapshot = [
-    ["agent/created", "start"], ["agent/pre-step", "prompt"], ["session/event", "turnEnd"],
-    ["compaction/start", "compactSoon"], ["session/dispose", "end"], ["tools/pre-execute", "toolCall"],
-  ];
-  const events = flatFields(staticField(host, "events"));
-  const facts = flatFields(staticField(host, "facts"));
-  const budgets = flatFields(staticField(host, "budgets"));
-  if (budgets.some(([, value]) => typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > 300_000)) throw new Error("OpenViking numeric budget shape");
-  const effectiveBudgets: FieldSnapshot = expectedEvents.map(([key]) => [key, staticField(staticField(host, "budgets") as object, key)] as const);
-  if (effectiveBudgets.some(([, value]) => value !== undefined && (typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > 300_000))) throw new Error("OpenViking inherited budget shape");
-  const criticalFacts: FieldSnapshot = [["transcript", false], ["compactionDropsProfile", true], ["profileAt", undefined], ["resumeDropsStart", undefined]];
-  if (!sameFields(events, [...expectedEvents].sort(([a], [b]) => a.localeCompare(b)))
-    || !root.every(([key, value]) => Object.is(staticField(host, key), value))
-    || !criticalFacts.every(([key, value]) => Object.is(staticField(staticField(host, "facts") as object, key), value))) {
-    throw new Error("OpenViking host metadata differs from the verified contract");
-  }
-  return () => {
-    try {
-      return root.every(([key, value]) => Object.is(staticField(host, key), value))
-        && sameFields(events, flatFields(staticField(host, "events")))
-        && sameFields(facts, flatFields(staticField(host, "facts")))
-        && sameFields(budgets, flatFields(staticField(host, "budgets")))
-        && effectiveBudgets.every(([key, value]) => Object.is(staticField(staticField(host, "budgets") as object, key), value))
-        && criticalFacts.every(([key, value]) => Object.is(staticField(staticField(host, "facts") as object, key), value));
-    } catch { return false; }
-  };
-}
-
-/** Inspect data descriptors without invoking a replacement metadata getter.
- * Inherited callbacks/facts count too: flow property access would consume them. */
-function staticField(value: object, key: string): unknown {
-  let current: object | null = value;
-  for (let depth = 0; current && depth < 8; depth++) {
-    const descriptor = Object.getOwnPropertyDescriptor(current, key);
-    if (descriptor) {
-      if (!("value" in descriptor)) throw new Error("OpenViking metadata accessor");
-      return descriptor.value as unknown;
-    }
-    current = Object.getPrototypeOf(current) as object | null;
-  }
-  if (current) throw new Error("OpenViking metadata prototype depth");
-  return undefined;
-}
-
-function flatFields(value: unknown): FieldSnapshot {
-  if (!value || typeof value !== "object" || Object.getPrototypeOf(value) !== Object.prototype) throw new Error("OpenViking metadata shape");
-  const keys = Reflect.ownKeys(value);
-  if (keys.length > 32 || keys.some(key => typeof key !== "string")) throw new Error("OpenViking metadata keys");
-  return (keys as string[]).sort((a, b) => a.localeCompare(b)).map(key => {
-    const descriptor = Object.getOwnPropertyDescriptor(value, key);
-    if (!descriptor || !("value" in descriptor)) throw new Error("OpenViking metadata accessor");
-    const field = descriptor.value as unknown;
-    if (field !== null && !["string", "boolean", "number", "undefined"].includes(typeof field)) throw new Error("OpenViking metadata field");
-    return [key, field] as const;
-  });
-}
-
-function sameFields(left: FieldSnapshot, right: FieldSnapshot): boolean {
-  return left.length === right.length && left.every(([key, value], index) => key === right[index]?.[0] && Object.is(value, right[index]?.[1]));
 }
 
 /** Exported for isolated contract tests; never resolve from a browser path. */
@@ -130,13 +60,11 @@ export async function resolveOpenVikingAdapter(entry?: string): Promise<Adapter>
       const contract = verifySharedFlowContract(entry);
       if (contract.kind === "unavailable") return unavailable(contract.reason, version);
       const { default: host } = await import(new URL("host.mjs", entry).href) as { default: FlowHost };
-      // Runtime health is necessary, but never sufficient for admission: the
-      // nonexecuting seam contract already passed above.
+      // Runtime presence is necessary, but never sufficient for admission: the
+      // nonexecuting seam contract already passed above. The wrapper identity
+      // is checked by the gate itself, so no metadata snapshot is pinned here.
       if (typeof host?.read !== "function") return unavailable("contract-mismatch", version);
-      let isHealthy: () => boolean;
-      try { isHealthy = flowHostHealth(host); }
-      catch { return unavailable("contract-mismatch", version); }
-      return { kind: "flow", plugin: await import(entry), host, version, isHealthy };
+      return { kind: "flow", plugin: await import(entry), host, version };
     }
     const mod = await import(new URL("runtime.mjs", entry).href) as { OpenVikingRuntime?: { prototype?: Record<string, unknown> } };
     const prototype = mod.OpenVikingRuntime?.prototype;
@@ -263,7 +191,7 @@ export function installOpenVikingSessionGate(
       const gate = wrapOpenVikingFlow(adapter.host, isEnabled, isEnabledForStep, flowPolicy);
       release = gate.dispose;
       matches = () => {
-        try { return gate.isInstalled() && (adapter.isHealthy ? adapter.isHealthy() === true : true); }
+        try { return gate.isInstalled(); }
         catch { return false; }
       };
     } else {

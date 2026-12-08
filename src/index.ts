@@ -21,10 +21,7 @@ import type { McpToolsMode } from "./mcp-tool-policy.js";
 import { loadUiPreferencesSync, resolveUiPreferencesPath } from "./ui-preferences.js";
 import { SessionAdmissionRegistry, reloadSessionModesAfterSave, type AdmissionSession } from "./session-admission-state.js";
 import type { FlowPolicy } from "./openviking-flow-gate.js";
-import { createNativeOpenVikingReader, type NativeReadAgent } from "./openviking-native-read.js";
-import { nativeReadBindings } from "./openviking-read-bindings.js";
 import { officialConfigBinding } from "./openviking-config-bindings.js";
-import { readOnlyOpenVikingToolDenial } from "./ov-read-tool-policy.js";
 import { loadSessionModesSync, saveSessionMode } from "./session-mode-preferences.js";
 import type { MemoryAdmission, MemoryMode } from "./session-admission.js";
 
@@ -147,12 +144,13 @@ export function apply(ctx: Context): void {
   const host = ctx as unknown as HostContext;
   const preferencesPath = resolveUiPreferencesPath();
   // Read once before the admission registry exists: a malformed or missing
-  // file falls back to the defaults, which keep restricted sessions read-only.
+  // file falls back to the defaults, which keep every session full until the
+  // user picks a per-session mode.
   const initialPreferences = loadUiPreferencesSync(preferencesPath);
   const restricted = { subagent: initialPreferences.subagentMode, automation: initialPreferences.automationMode };
   const configuredModes = new Map<string, MemoryMode>();
   let preferenceError = false;
-  const failedPreferencePolicy: MemoryAdmission = { mode: "read-only", reason: "preferences-unavailable", canRead: true, canWrite: false };
+  const failedPreferencePolicy: MemoryAdmission = { mode: "off", reason: "preferences-unavailable", canRead: false, canWrite: false };
   const admission = new SessionAdmissionRegistry(isSessionOpenVikingEnabled, id => configuredModes.get(id),
     () => preferenceError ? failedPreferencePolicy : undefined, () => restricted);
   try {
@@ -161,22 +159,18 @@ export function apply(ctx: Context): void {
     // The latch is the product behaviour; the warning is the only trace a
     // damaged file leaves, since the request path answers 500 without a log.
     preferenceError = true;
-    host.logger?.warn?.("openviking-manager: manager preferences are unreadable; session admission stays read-only until the file can be read", error);
+    host.logger?.warn?.("openviking-manager: manager preferences are unreadable; session admission stays off until the file can be read", error);
   }
   const policyFor = (id: string, event: string, subagent = false): MemoryAdmission => admission.forEvent(id, event, subagent);
   // Legacy initialize/profile/recall share session creation and pending replay
-  // with writes. Without a native read-only seam, only full admits any runtime
-  // work. Consume the same persisted/derived policy and step snapshot as flow;
-  // copying modes into the old boolean map would lose read-only and lineage.
+  // with writes, so only full admits any runtime work. Consume the same
+  // persisted/derived policy and step snapshot as flow; copying modes into the
+  // old boolean map would lose lineage.
   const legacyCanWriteFor = (sessionId: unknown, event: string): boolean => {
     const id = normalizeSessionId(sessionId);
     return id ? policyFor(id, event).canWrite : !preferenceError;
   };
   const hydrated = new Set<string>();
-  const liveAgents = new Map<string, AgentLike>();
-  let gateStatus = () => ({ available: false } as { available: boolean; kind?: string });
-  let trackedFiber: PublicFiber | undefined;
-  let readerReloading = false;
   const activeOfficialFiber = (): PublicFiber | undefined => {
     try {
       if (!officialConfigBinding) return undefined;
@@ -194,26 +188,8 @@ export function apply(ctx: Context): void {
       return active.length === 1 ? active[0] : undefined;
     } catch { return undefined; }
   };
-  const activeNativeFiber = () => gateStatus().available && resolvedOpenVikingAdapter.kind === "flow" ? activeOfficialFiber() : undefined;
-  const officialInput = (): unknown | undefined => {
-    const fiber = activeNativeFiber();
-    return !readerReloading && fiber && fiber === trackedFiber ? fiber.config ?? {} : undefined;
-  };
-  const makeReader = () => nativeReadBindings ? createNativeOpenVikingReader({
-    ...nativeReadBindings, getInput: officialInput,
-  }) : undefined;
-  let reader = makeReader();
-  const resetReader = () => {
-    trackedFiber = activeNativeFiber();
-    reader?.dispose();
-    reader = makeReader();
-  };
-  const ensureReader = () => { if (activeNativeFiber() !== trackedFiber) resetReader(); };
-  const nativeAgent = (agent: AgentLike): NativeReadAgent | undefined =>
-    agent.session?.id && agent.session.header && typeof agent.status === "string" ? agent as NativeReadAgent : undefined;
   const flowPolicy: FlowPolicy = {
     modeForEvent: (id, event, payload) => policyFor(id, event, payload.subagent === true).mode,
-    useNativeReads: true,
   };
   const observeSession = (session: AgentLike["session"]) => {
     if (!session?.id) return;
@@ -225,7 +201,7 @@ export function apply(ctx: Context): void {
       hydrated.add(session.id);
     }
   };
-  host.effect(() => () => { admission.clear(); configuredModes.clear(); hydrated.clear(); liveAgents.clear(); }, "openviking-manager: release derived admission policies");
+  host.effect(() => () => { admission.clear(); configuredModes.clear(); hydrated.clear(); }, "openviking-manager: release derived admission policies");
   host.effect(() => {
     const legacy = resolvedOpenVikingAdapter.kind === "legacy";
     const gate = installOpenVikingSessionGate(
@@ -234,7 +210,6 @@ export function apply(ctx: Context): void {
       legacy ? id => legacyCanWriteFor(id, "session/event") : isOpenVikingEnabledForActiveStep,
       resolvedOpenVikingAdapter, flowPolicy,
     );
-    gateStatus = gate.status;
     let warned = false;
     const removeStatus = registerSessionGateStatus(() => {
       const status = gate.status();
@@ -261,18 +236,6 @@ export function apply(ctx: Context): void {
     // idempotent and never touches the official instance.
     return host.on("agent/created", ({ agent }) => { observeSession(agent.session); }, { prepend: true });
   }, "openviking-manager: hydrate startup admission from the agent header");
-  host.effect(() => () => reader?.dispose(), "openviking-manager: release native read snapshots");
-  host.effect(() => {
-    // Cordis declares these lifecycle notifications publicly in Events. They
-    // also cover reloads not initiated through this manager's HTTP routes.
-    const changed = (fiber: PublicFiber) => {
-      const runtime = resolvedOpenVikingAdapter.kind === "flow" ? host.registry?.get?.(resolvedOpenVikingAdapter.plugin) : undefined;
-      if (fiber === trackedFiber || (runtime !== undefined && fiber.runtime === runtime)) resetReader();
-    };
-    const offStatus = host.on("internal/status", changed);
-    const offPlugin = host.on("internal/plugin", changed);
-    return () => { offStatus(); offPlugin(); };
-  }, "openviking-manager: invalidate native reads on official fiber lifecycle");
   // The tool guard is synchronous, so the MCP tools level is loaded once here
   // and kept current by the preferences route after a save. A malformed or
   // missing file keeps the default: only `remember` is hidden.
@@ -292,22 +255,17 @@ export function apply(ctx: Context): void {
     // official plugin so an ovcli.conf change is re-read without restarting
     // the DSH instance. The official code and behaviour stay untouched.
     const disposers = makeManagerRoutes({
-      restartMemoryPlugin: async () => {
-        readerReloading = true;
-        reader?.dispose();
-        try { return await restartOfficialOpenViking(ctx); }
-        finally { readerReloading = false; resetReader(); }
-      },
+      restartMemoryPlugin: async () => restartOfficialOpenViking(ctx),
       workspacePaths: () => workspacePathsOf(host),
       allowedHosts: allowedHostsOf(host),
       preferencesPath,
+      officialPackageDir: officialConfigBinding?.officialPackageDir,
       commitContext: () => {
-        const fiber = !readerReloading && activeOfficialFiber();
-        if (!officialConfigBinding || !fiber) return undefined;
+        const fiber = activeOfficialFiber();
+        if (!officialConfigBinding?.plugin || !fiber) return undefined;
         // Cordis keeps the raw entry config, so an official plugin mounted from
         // its bundle patch without a `config:` block has `config === undefined`.
-        // Emptiness is not absence: that host layer simply overrides nothing,
-        // and native read already binds `fiber.config ?? {}` the same way.
+        // Emptiness is not absence: that host layer simply overrides nothing.
         const input = fiber.config ?? {};
         if (typeof input !== "object" || input === null || Array.isArray(input)) return undefined;
         return {
@@ -318,7 +276,6 @@ export function apply(ctx: Context): void {
       },
       sessionAdmission: {
         get: id => policyFor(id, "agent/created"),
-        preview: (id, mode) => admission.preview(id, mode),
         setMode: async (id, mode) => {
           await saveSessionMode(preferencesPath, id, mode);
           try {
@@ -331,13 +288,6 @@ export function apply(ctx: Context): void {
             for (const [sessionId, selected] of Object.entries(loaded)) configuredModes.set(sessionId, selected);
             preferenceError = false;
           } catch (error) { preferenceError = true; throw error; }
-        },
-        readOnlyAvailable: id => {
-          ensureReader();
-          if (preferenceError || readerReloading || !reader || !gateStatus().available || gateStatus().kind !== "flow" || !activeNativeFiber()) return false;
-          const agent = id ? liveAgents.get(id) : undefined;
-          const native = agent && nativeAgent(agent);
-          return !native || reader.status(native).kind === "ready";
         },
       },
       onPreferencesSaved: (preferences) => {
@@ -356,24 +306,15 @@ export function apply(ctx: Context): void {
 
   host.effect(() => {
     const offSessionCreated = host.on("session/created", session => admission.observeSession(session));
-    const offCreated = host.on("agent/created", async ({ agent, source, signal }) => {
+    const offCreated = host.on("agent/created", ({ agent }) => {
       observeSession(agent.session);
-      const id = agentSessionId(agent);
-      if (id) liveAgents.set(id, agent);
       const target = rememberAgentOf(agent);
       if (target !== undefined) mcpRestriction.remember(target);
-      const native = nativeAgent(agent);
-      ensureReader();
-      if (native && reader && policyFor(native.session.id, "agent/created").mode === "read-only") {
-        const value = await reader.read("agent/created", native, { source, signal, isCurrent: () => liveAgents.get(native.session.id) === agent && policyFor(native.session.id, "agent/created").canRead });
-        if (value.kind === "ready" && value.message) agent.inject?.(value.message);
-      }
     });
     const offSessionDisposed = host.on("session/disposed", session => {
       if (!session.id) return;
       admission.forget(session.id);
       hydrated.delete(session.id);
-      liveAgents.delete(session.id);
     });
     const offDisposed = host.on("agent/disposed", ({ agent }) => {
       const id = agentSessionId(agent);
@@ -381,7 +322,6 @@ export function apply(ctx: Context): void {
         mcpRestriction.forget(id);
         admission.forget(id);
         hydrated.delete(id);
-        liveAgents.delete(id);
       }
     });
     // `deny` accepts names that are not registered yet, so a fixed level is
@@ -392,11 +332,7 @@ export function apply(ctx: Context): void {
     mcpRestriction.sync();
     try {
       const registry = host.reflect?.get?.("agents", false) as { list?(): AgentLike[] } | undefined;
-      for (const agent of registry?.list?.() ?? []) {
-        observeSession(agent.session);
-        const id = agentSessionId(agent);
-        if (id) liveAgents.set(id, agent);
-      }
+      for (const agent of registry?.list?.() ?? []) observeSession(agent.session);
     } catch { /* Optional live registry: future payloads still carry subagent identity. */ }
     return () => {
       offSessionCreated();
@@ -419,22 +355,11 @@ export function apply(ctx: Context): void {
         const sessionId = agentSessionId(payload.agent);
         const enabled = beginOpenVikingStep(sessionId);
         if (sessionId) {
-          liveAgents.set(sessionId, payload.agent);
           admission.observeSession(payload.agent.session ?? { id: sessionId });
           admission.beginStep(sessionId, payload.messages ?? [], payload.turn);
         }
         const decision = await next();
         if (decision.kind !== "enter") return decision;
-        const native = nativeAgent(payload.agent);
-        ensureReader();
-        if (sessionId && native && reader && policyFor(sessionId, "agent/pre-step").mode === "read-only") {
-          const snapshot = policyFor(sessionId, "agent/pre-step");
-          const value = await reader.read("agent/pre-step", native, {
-            messages: admission.taskQueryMessages(sessionId, decision.messages), signal: payload.signal,
-            isCurrent: () => liveAgents.get(sessionId) === payload.agent && policyFor(sessionId, "agent/pre-step") === snapshot,
-          });
-          if (value.kind === "ready" && value.message) return { ...decision, messages: [...decision.messages, value.message as Decision["messages"][number]] };
-        }
         if (enabled && (!sessionId || policyFor(sessionId, "agent/pre-step").canRead)) return decision;
         const messages = stripOpenVikingInjectedMessages(decision.messages);
         return messages.length === decision.messages.length ? decision : { ...decision, messages };
@@ -447,11 +372,6 @@ export function apply(ctx: Context): void {
   host.effect(() => {
     const dispose = host.on("session/event", (session, event) => {
       if (session.id) admission.observeEvent(session.id, event);
-      if (session.id && event.type === "compaction/start") {
-        const agent = liveAgents.get(session.id);
-        const native = agent && nativeAgent(agent);
-        if (native) reader?.invalidateProfile(native);
-      }
       if (event.type === "turn/end") {
         endOpenVikingStep(session.id);
         if (session.id) admission.endStep(session.id);
@@ -466,11 +386,10 @@ export function apply(ctx: Context): void {
     const policy = id ? policyFor(id, "session/event") : undefined;
     const enabled = isOpenVikingEnabledForActiveStep(exec.agent?.id);
     // A session that is off, or the manager's MCP level off, closes the surface
-    // first; a read-only session still uses the stricter argument contract.
+    // first; the MCP level still governs the remaining four-level policy.
     if (!enabled || policy?.mode === "off") return openVikingToolDenialReason(exec.name, false, mcpPolicy.mode);
     if (mcpPolicy.mode === "off") return openVikingToolDenialReason(exec.name, true, "off");
     if (!id) return undefined;
-    if (policy?.mode === "read-only") return readOnlyOpenVikingToolDenial(exec.name, exec.arguments);
     return openVikingToolDenialReason(exec.name, true, mcpPolicy.mode);
   }), "openviking-manager: gate OpenViking MCP tools");
 }

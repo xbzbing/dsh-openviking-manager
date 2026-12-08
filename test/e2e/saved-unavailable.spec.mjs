@@ -94,7 +94,8 @@ for (const [setting, title, field, newValue, key, reread] of [
     else await region.getByRole("button", { name: setting === "tuning" ? "Save recall tuning" : "Save peer id" }).click();
     const saved = await response;
     expect(saved.status()).toBe(200);
-    expect(await saved.json()).toMatchObject({ ok: true, saved: true, value: { kind: "unavailable", runtimeState: "unknown", restartPending: true } });
+    const body = await saved.json();
+    expect(body).toMatchObject({ ok: true, value: { degraded: true, runtimeState: "unknown", restartPending: true } });
     await expect(page.getByText(/Configuration saved, but its current view could not be confirmed/)).toBeVisible();
     await expect(region).toHaveCount(0);
     expect(JSON.parse(await readFile(f.ovcliPath, "utf8")).plugin.dsh[key]).toBe(setting === "tuning" ? 17 : newValue);

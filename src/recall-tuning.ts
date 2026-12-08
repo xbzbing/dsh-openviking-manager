@@ -77,6 +77,9 @@ export interface RecallTuningKnob<T> {
 }
 
 export interface RecallTuningState {
+  /** True when the official schema was unavailable and the built-in key set
+   * produced this view, so the first-load initializer must not write. */
+  degraded: boolean;
   scoreThreshold: RecallTuningKnob<number>;
   recallLimit: RecallTuningKnob<number>;
   recallQueryExpansion: RecallTuningKnob<RecallQueryExpansion>;
@@ -234,7 +237,7 @@ export function asRecord(value: unknown): Record<string, unknown> | undefined {
 }
 
 function projectedRecallTuning(resolved: SettingsResolution, workspace: WorkspaceKnobValues): RecallTuningState {
-  return Object.fromEntries(SPECS.map(spec => {
+  const knobs = Object.fromEntries(SPECS.map(spec => {
     const source = resolved.sources[spec.key]!;
     const value = resolved.settings[spec.key];
     const valid = spec.kind === "list" ? Array.isArray(value) && value.every(item => typeof item === "string")
@@ -245,7 +248,8 @@ function projectedRecallTuning(resolved: SettingsResolution, workspace: Workspac
     return [spec.key, { value, source, configured: resolved.configured.has(spec.key),
       envOverride: source === "env" ? String(value) : "", workspaceLayer: source === "workspace" ? workspace[spec.workspaceKey ?? ""]?.layer ?? "" : "",
       envVar: spec.envVar, default: PRODUCT_DEFAULTS.has(spec) ? PRODUCT_DEFAULTS.get(spec) : resolved.defaults[spec.key], pinned: PRODUCT_DEFAULTS.has(spec) }];
-  })) as unknown as RecallTuningState;
+  })) as unknown as Omit<RecallTuningState, "degraded">;
+  return { ...knobs, degraded: resolved.degraded };
 }
 
 /** Workspace declarations, keyed by the official dotted key each knob projects

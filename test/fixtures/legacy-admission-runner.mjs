@@ -42,7 +42,6 @@ await writeFile(process.env.OPENVIKING_CONFIG_FILE, legacyConfig ? '{"dsh":{"rec
 const preferences = join(process.env.DSH_HOME, "plugin-data", "dsh-openviking-manager", "preferences.json");
 await mkdir(dirname(preferences), { recursive: true });
 const modes = scenario === "persisted-off" || legacyConfig ? { subject: "off" }
-  : scenario === "read-only" ? { subject: "read-only" }
   : scenario === "parent-off" || lateChild ? { parent: "off" } : {};
 await writeFile(preferences, scenario === "bad-preferences" ? "{broken" : JSON.stringify({ sessionModes: modes }));
 
@@ -132,15 +131,20 @@ try {
     assert.equal(initial.value.available, true);
     assert.equal(initial.value.canRead, false);
     assert.equal(initial.value.canWrite, false);
-  } else if (scenario === "read-only" || scenario === "bad-preferences") {
-    assert.equal(initial.value.mode, "read-only");
-    assert.equal(initial.value.available, false);
-    assert.equal(initial.value.reason, "read-only-unavailable");
-    assert.equal((await toggle("read-only")).status, 409);
+  } else if (scenario === "bad-preferences") {
+    // An unreadable preference file latches admission off, but the legacy
+    // gate itself is available. A damaged file still refuses writes instead of
+    // being replaced by a bare root.
+    assert.equal(initial.value.mode, "off");
+    assert.equal(initial.value.available, true);
+    assert.equal(initial.value.reason, "preferences-unavailable");
+    assert.equal(initial.value.canRead, false);
+    assert.equal(initial.value.canWrite, false);
+    assert.equal((await toggle("full")).status, 400);
   }
   if (legacyConfig) {
     const scope = await getConfig("/recall-scope");
-    assert.equal(scope.status, 200, "legacy config remains independent of unavailable native read-only binding");
+    assert.equal(scope.status, 200, "legacy config stays available without a native read seam");
     assert.equal(scope.value.scope, "actor");
     assert.equal(scope.value.source, "plugin.dsh");
     const tuning = await getConfig("/recall-tuning");
@@ -160,10 +164,8 @@ try {
     assert.equal(commit.status, 200);
     assert.equal(commit.value.kind, "unavailable", "absent legacy commitIdleSeconds only disables the new commit card");
     const { officialConfigBinding } = await import(new URL("openviking-config-bindings.js", managerBase));
-    const { nativeReadBindings } = await import(new URL("openviking-read-bindings.js", managerBase));
     assert.equal(officialConfigBinding.plugin, official);
     assert.equal(officialConfigBinding.officialPackageDir, process.env.LEGACY_FIXTURE);
-    assert.equal(nativeReadBindings, undefined, "legacy configuration binding never grants native read-only capability");
     const active = [...fiber.fibers][0];
     for (const unavailable of ["absent", "ambiguous", "foreign"]) {
       if (unavailable === "absent") liveFiber = undefined;

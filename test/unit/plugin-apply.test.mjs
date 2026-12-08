@@ -1,9 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { apply } from "../../lib/index.js";
 import { resolvedOpenVikingAdapter } from "../../lib/openviking-gate.js";
 import { getSessionGateStatus } from "../../lib/session-gate-status.js";
@@ -120,7 +121,8 @@ test("an unavailable session gate logs one bounded reason with the official vers
     const [message, reason, version] = logs[0];
     assert.match(message, /session toggle unavailable/);
     assert.equal(reason, "module-mismatch");
-    assert.equal(version, "1.0.0", "the resolved official version, not a path or import error");
+    const officialVersion = JSON.parse(readFileSync(fileURLToPath(new URL("../../node_modules/@openviking/dsh-memory-plugin/package.json", import.meta.url)), "utf8")).version;
+    assert.equal(version, officialVersion, "the resolved official version, not a path or import error");
     assert.ok(!logs.flat().some((part) => String(part).includes("node_modules")), "no package paths in logs");
     getSessionGateStatus();
     assert.equal(logs.length, 1, "later status reads stay silent");

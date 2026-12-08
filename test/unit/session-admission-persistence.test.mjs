@@ -23,7 +23,7 @@ test("a post-save runtime reload failure is reported as saved but unconfirmed", 
   }
   assert.ok(caught instanceof SessionModeRuntimeUnconfirmedError);
   assert.match(caught.message, /saved, but the runtime admission state could not be confirmed/i);
-  assert.match(caught.message, /fail-closed read-only/i);
+  assert.match(caught.message, /fail-closed off/i);
   assert.equal(caught.cause, cause, "the original read failure stays diagnosable");
 });
 
@@ -33,15 +33,13 @@ test("an unconfirmed post-save reload rejects the update without flipping the ru
   const sessionId = `unconfirmed-${process.pid}-${Date.now()}`;
   // The fallback models the manager's fail-closed latch after a bad read.
   const admission = new SessionAdmissionRegistry(() => true, () => undefined,
-    () => ({ mode: "read-only", reason: "preferences-unavailable", canRead: true, canWrite: false }));
+    () => ({ mode: "off", reason: "preferences-unavailable", canRead: false, canWrite: false }));
   const routes = makeManagerRoutes({
     ovcliPath: join(directory, "ovcli.conf"),
     ovconfPath: join(directory, "ov.conf"),
     sessionGateStatus: () => ({ available: true, kind: "flow" }),
     sessionAdmission: {
       get: id => admission.forEvent(id, "agent/created"),
-      preview: (id, mode) => admission.preview(id, mode),
-      readOnlyAvailable: () => true,
       setMode: async () => { throw new SessionModeRuntimeUnconfirmedError(new Error("read-back failed")); },
     },
     env: { DSH_HOME: join(directory, "dsh") },

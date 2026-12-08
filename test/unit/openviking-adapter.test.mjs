@@ -14,7 +14,7 @@ import { verifySharedFlowContract } from "../../lib/openviking-flow-contract.js"
 test("real published 1.0.1 is accepted by the existing adapter resolver", { timeout: 90_000 }, async t => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "ovm-adapter-real-")));
   try {
-    const directory = await extractFlowArtifact(root);
+    const directory = await extractFlowArtifact(root, "1.0.1");
     const code = [
       'globalThis.fetch = () => { throw new Error("adapter test forbids HTTP"); };',
       `const { resolveOpenVikingAdapter } = await import(${JSON.stringify(new URL("../../lib/openviking-gate.js", import.meta.url).href)});`,
@@ -30,10 +30,10 @@ test("real published 1.0.1 is accepted by the existing adapter resolver", { time
   }
 });
 
-test("actual loaded host event/fact changes invalidate health without treating our read wrapper as replacement", { timeout: 90_000 }, async t => {
+test("only the wrapped read identity and registry identity gate the switch", { timeout: 90_000 }, async t => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "ovm-adapter-real-")));
   try {
-    const directory = await extractFlowArtifact(root);
+    const directory = await extractFlowArtifact(root, "1.0.1");
     const code = [
       'globalThis.fetch = () => { throw new Error("health test forbids HTTP"); };',
       'const { default: assert } = await import("node:assert/strict");',
@@ -44,31 +44,25 @@ test("actual loaded host event/fact changes invalidate health without treating o
       'const registry = { get: plugin => plugin === adapter.plugin ? runtime : undefined, forEach: visit => visit(runtime) };',
       'const gate = installOpenVikingSessionGate(registry, () => true, undefined, adapter);',
       'try {',
-      'assert.notEqual(host.read, originalRead); assert.deepEqual(gate.status(), { available: true, kind: "flow" });',
+      'assert.notEqual(host.read, originalRead); const wrapper = host.read; assert.deepEqual(gate.status(), { available: true, kind: "flow" });',
+      // Metadata that the manager no longer consumes must not take the switch
+      // down: the seam is host.read plus the flow's skip join.
       'const targets = [[host.events, "session/dispose", "start"], [host.facts, "compactionDropsProfile", false], [host.facts, "profileAt", "firstPrompt"], [host, "observe", () => {}], [host, "sessionPrefix", "other-"], [host, "emit", () => null], [host.budgets, "session/dispose", 4000]];',
       'for (const [target, key, value] of targets) {',
       'const descriptor = Object.getOwnPropertyDescriptor(target, key); target[key] = value;',
-      'try { assert.deepEqual(gate.status(), { available: false, kind: "unavailable", reason: "adapter-replaced" }, `changed ${key} must invalidate the actual adapter`); }',
+      'try { assert.deepEqual(gate.status(), { available: true, kind: "flow" }, `unrelated metadata ${key} must not invalidate the switch`); }',
       'finally { if (descriptor) Object.defineProperty(target, key, descriptor); else delete target[key]; }',
-      'assert.deepEqual(gate.status(), { available: true, kind: "flow" }, `restored ${key} recovers without comparing original read`);',
       '}',
-      'const descriptor = Object.getOwnPropertyDescriptor(host.facts, "compactionDropsProfile"); let getterCalls = 0;',
-      'Object.defineProperty(host.facts, "compactionDropsProfile", { configurable: true, get() { getterCalls++; return true; } });',
-      'try { assert.equal(gate.status().available, false); assert.equal(getterCalls, 0, "health must inspect descriptors, not execute a replacement getter"); }',
-      'finally { Object.defineProperty(host.facts, "compactionDropsProfile", descriptor); }',
-      'const budgetDescriptor = Object.getOwnPropertyDescriptor(host, "budgets"); let budgetGetterCalls = 0;',
-      'Object.defineProperty(host, "budgets", { configurable: true, get() { budgetGetterCalls++; return {}; } });',
-      'try { assert.equal(gate.status().available, false); assert.equal(budgetGetterCalls, 0); } finally { Object.defineProperty(host, "budgets", budgetDescriptor); }',
-      'const prototype = Object.getPrototypeOf(host.budgets); const inherited = Object.getOwnPropertyDescriptor(prototype, "agent/pre-step"); let inheritedGetterCalls = 0;',
-      'Object.defineProperty(prototype, "agent/pre-step", { configurable: true, get() { inheritedGetterCalls++; return 1; } });',
-      'try { assert.equal(gate.status().available, false, "effective inherited budgets must be protected"); assert.equal(inheritedGetterCalls, 0); }',
-      'finally { if (inherited) Object.defineProperty(prototype, "agent/pre-step", inherited); else delete prototype["agent/pre-step"]; }',
+      // Replacing the wrapper is the one replacement that matters.
+      'host.read = () => ({});',
+      'assert.deepEqual(gate.status(), { available: false, kind: "unavailable", reason: "adapter-replaced" });',
+      'host.read = wrapper;',
       'assert.equal(gate.status().available, true);',
       '} finally { gate.dispose(); }',
-      'assert.equal(host.read, originalRead); process.stdout.write("actual host metadata health: PASS");',
+      'assert.equal(host.read, originalRead); process.stdout.write("read seam health: PASS");',
     ].join("\n");
     const { stdout } = await promisify(execFile)(process.execPath, ["--input-type=module", "-e", code], { cwd: root, env: isolatedEnv(root) });
-    assert.match(stdout, /actual host metadata health: PASS/);
+    assert.match(stdout, /read seam health: PASS/);
   } finally {
     assert.equal(await realpath(root), root);
     assert.ok(root.startsWith(join(await realpath(tmpdir()), "ovm-adapter-real-")));
@@ -131,12 +125,14 @@ test("version diagnostics accept complete semver labels and reject malformed or 
   }
 });
 
-test("1.0.0 with a modified seam is rejected before importing that seam", async (t) => {
+test("a supported version label cannot admit a modified seam", async (t) => {
   const pkg = await tempPackage(t, "1.0.0");
   const official = new URL("../../node_modules/@openviking/dsh-memory-plugin/", import.meta.url);
   await cp(official, pkg.directory, { recursive: true });
+  // Whatever label the copied manifest carries, the broken seam decides.
+  const { version } = JSON.parse(await readFile(join(pkg.directory, "package.json"), "utf8"));
   await writeFile(join(pkg.directory, "host.mjs"), 'throw new Error("this unverified module must never execute");');
-  assert.deepEqual(await resolveOpenVikingAdapter(pkg.entry), { kind: "unavailable", reason: "contract-mismatch", version: "1.0.0" });
+  assert.deepEqual(await resolveOpenVikingAdapter(pkg.entry), { kind: "unavailable", reason: "contract-mismatch", version });
 });
 
 test("an unreadable official copy is a damaged install, not a new artifact", async (t) => {
@@ -194,7 +190,7 @@ test("real contract mismatch flows through GET and PUT 409 without changing sele
   t.after(() => gate.dispose());
   const { makeManagerRoutes } = await import("../../lib/manager-api.js");
   const { isSessionOpenVikingEnabled } = await import("../../lib/session-toggle.js");
-  const routes = new Map(makeManagerRoutes({ ovcliPath: join(pkg.directory, "ovcli.conf"), sessionGateStatus: gate.status }).map(route => [route.path, route.handler]));
+  const routes = new Map(makeManagerRoutes({ ovcliPath: join(pkg.directory, "ovcli.conf"), officialPackageDir: pkg.directory, sessionGateStatus: gate.status }).map(route => [route.path, route.handler]));
   const server = createServer((request, response) => {
     const handler = routes.get(new URL(request.url, "http://127.0.0.1").pathname);
     if (!handler) return response.writeHead(404).end();
@@ -213,4 +209,11 @@ test("real contract mismatch flows through GET and PUT 409 without changing sele
   assert.equal(result.code, "session-gate-unavailable");
   assert.equal(result.value.reason, "contract-mismatch");
   assert.equal(isSessionOpenVikingEnabled(sessionId), true);
+  // A rejected session seam must not take the configuration page with it: the
+  // official schema is still read from the installed package directory.
+  const scope = await fetch(`${endpoint.replace(/\/session-toggle$/, "/recall-scope")}?cwd=${encodeURIComponent(pkg.directory)}`);
+  assert.equal(scope.status, 200);
+  const scopeBody = await scope.json();
+  assert.equal(scopeBody.ok, true);
+  assert.equal(scopeBody.value.scope, "all");
 });

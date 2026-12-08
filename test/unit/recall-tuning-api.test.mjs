@@ -66,6 +66,7 @@ test("the default view reports official defaults without inventing a runtime ack
     recallContextTimeoutMs: { value: 0, source: "default", configured: false, envOverride: "", workspaceLayer: "", envVar: "OPENVIKING_RECALL_CONTEXT_TIMEOUT_MS", default: 0, pinned: false },
     restartPending: true,
     runtimeState: "unknown",
+    degraded: false,
     initPatch: { scoreThreshold: 0.5, recallQueryExpansion: "off", timeoutMs: 15000 },
   });
 });

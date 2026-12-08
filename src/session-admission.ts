@@ -1,21 +1,22 @@
-export type MemoryMode = "full" | "read-only" | "off";
+export type MemoryMode = "full" | "off";
 export type AdmissionReason = "default" | "user" | "subagent" | "schedule-task" | "parent-task" | "preferences-unavailable";
 
 export function isMemoryMode(value: unknown): value is MemoryMode {
-  return value === "full" || value === "read-only" || value === "off";
+  return value === "full" || value === "off";
 }
 
 /** What the manager admits for sessions the host classified rather than the
- * user. Both are manager preferences; the default keeps subagents and
- * confirmed automation read-only, which is the cost-control decision. */
+ * user. Both are manager preferences and both default to full: subagents and
+ * automation batches are no longer tightened by the manager, but a user may
+ * still choose to close them. */
 export interface RestrictedSessionDefaults {
   subagent: MemoryMode;
   automation: MemoryMode;
 }
 
 export const DEFAULT_RESTRICTED_SESSION_DEFAULTS: RestrictedSessionDefaults = {
-  subagent: "read-only",
-  automation: "read-only",
+  subagent: "full",
+  automation: "full",
 };
 
 export interface SessionAdmissionInput {
@@ -45,7 +46,6 @@ export function resolveMemoryAdmission(
 ): MemoryAdmission {
   if (input.enabled === false || input.requestedMode === "off") return admission("off", "user");
   if (input.origin === "subagent" && input.parentMode === "off") return admission("off", "parent-task");
-  if (input.requestedMode === "read-only") return admission("read-only", "user");
   if (input.origin === "subagent") return admission(defaults.subagent, "subagent");
   if (input.automation) return admission(defaults.automation, "schedule-task");
   return admission("full", "default");
