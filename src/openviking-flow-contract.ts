@@ -1,5 +1,6 @@
 import { readFileSync, statSync } from "node:fs";
 import { parseModule, requireExports } from "./openviking-contract-ast.js";
+import { FLOW_SHAPES, type FlowShape } from "./openviking-flow-shape.js";
 import { verifyStageContract } from "./openviking-stage-contract.js";
 import { verifyHelperContract } from "./openviking-helper-contract.js";
 import { verifyProfileContract } from "./openviking-profile-contract.js";
@@ -51,6 +52,20 @@ const EXPORTS: Record<string, string[]> = {
   "shared/capture-utils.mjs": ["isCaptureEnabled"],
 };
 
+/** The audited graph of one architecture. The compacted-stage shape reaches
+ * start.mjs for the after-compaction event instead of pointer.mjs, and exports
+ * the stage that answers it; every other edge is shared by all shapes. */
+function graphOf(shape: FlowShape): { imports: Record<string, string[]>; exports: Record<string, string[]> } {
+  if (shape !== "compacted-stage") return { imports: IMPORTS, exports: EXPORTS };
+  return {
+    imports: {
+      ...IMPORTS,
+      "shared/flow/index.mjs": IMPORTS["shared/flow/index.mjs"]!.filter(edge => edge !== "./pointer.mjs"),
+    },
+    exports: { ...EXPORTS, "shared/flow/start.mjs": [...EXPORTS["shared/flow/start.mjs"]!, "sessionCompacted"] },
+  };
+}
+
 /** Nonexecuting package verification; no official import happens on failure. */
 export function verifySharedFlowContract(entry: string): ContractResult {
   const files: Record<string, string> = {};
@@ -60,7 +75,7 @@ export function verifySharedFlowContract(entry: string): ContractResult {
     // neighbouring index cannot certify an exports target named alternate.mjs.
     if (actual.protocol !== "file:" || actual.href !== new URL("index.mjs", actual).href) return { kind: "unavailable", reason: "contract-mismatch" };
     let size = 0;
-    for (const file of Object.keys(IMPORTS)) {
+    for (const file of FLOW_CONTRACT_FILES) {
       const url = new URL(file, entry);
       const bytes = statSync(url).size;
       if (bytes > 1_000_000 || (size += bytes) > 4_000_000) return { kind: "unavailable", reason: "contract-mismatch" };
@@ -70,18 +85,29 @@ export function verifySharedFlowContract(entry: string): ContractResult {
   return verifySharedFlowSources(files);
 }
 
-/** Source-level seam for bounded mutation tests; never evaluates JS. */
+/** Source-level seam for bounded mutation tests; never evaluates JS. An
+ * artifact is admitted only when one audited shape matches it completely: a
+ * mixture of grammars from different architectures is not an audited artifact,
+ * so it stays unavailable instead of being certified file by file. */
 export function verifySharedFlowSources(files: Record<string, string>): ContractResult {
-  try {
-    for (const [file, sources] of Object.entries(IMPORTS)) {
-      const tree = parseModule(files[file]!);
-      verifyModuleBoundary(tree, sources, file === "host.mjs" ? ["mcp"] : file === "config.mjs" ? ["readManifestVersion"] : []);
-      requireExports(tree, EXPORTS[file]!);
-    }
-    verifyStageContract(files["shared/flow/index.mjs"]!, files["host.mjs"]!);
-    verifyHelperContract(files);
-    verifyProfileContract(files);
-    verifyWiringContract(files["index.mjs"]!, files["host.mjs"]!, files["decode.mjs"]!);
-    return { kind: "compatible", contract: "shared-flow-read-v1" };
-  } catch { return { kind: "unavailable", reason: "contract-mismatch" }; }
+  for (const shape of FLOW_SHAPES) {
+    try {
+      verifyShape(shape, files);
+      return { kind: "compatible", contract: "shared-flow-read-v1" };
+    } catch { /* try the next audited shape */ }
+  }
+  return { kind: "unavailable", reason: "contract-mismatch" };
+}
+
+function verifyShape(shape: FlowShape, files: Record<string, string>): void {
+  const { imports, exports } = graphOf(shape);
+  for (const [file, sources] of Object.entries(imports)) {
+    const tree = parseModule(files[file]!);
+    verifyModuleBoundary(tree, sources, file === "host.mjs" ? ["mcp"] : file === "config.mjs" ? ["readManifestVersion"] : []);
+    requireExports(tree, exports[file]!);
+  }
+  verifyStageContract(files["shared/flow/index.mjs"]!, files["host.mjs"]!, shape);
+  verifyHelperContract(files, shape);
+  verifyProfileContract(files, shape);
+  verifyWiringContract(files["index.mjs"]!, files["host.mjs"]!, files["decode.mjs"]!);
 }

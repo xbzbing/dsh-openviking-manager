@@ -61,7 +61,11 @@ function flowHostHealth(host: FlowHost): () => boolean {
   if (budgets.some(([, value]) => typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > 300_000)) throw new Error("OpenViking numeric budget shape");
   const effectiveBudgets: FieldSnapshot = expectedEvents.map(([key]) => [key, staticField(staticField(host, "budgets") as object, key)] as const);
   if (effectiveBudgets.some(([, value]) => value !== undefined && (typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > 300_000))) throw new Error("OpenViking inherited budget shape");
-  const criticalFacts: FieldSnapshot = [["transcript", false], ["compactionDropsProfile", true], ["profileAt", undefined], ["resumeDropsStart", undefined]];
+  // The DSH host must not opt into any optional shared-flow path: not the
+  // generic resume facts, and not the counterpart/strict-peer facts, which
+  // would let this manager's wrapped read answer `read.peer` and become an
+  // input to the outbound actor-peer header.
+  const criticalFacts: FieldSnapshot = [["transcript", false], ["compactionDropsProfile", true], ["profileAt", undefined], ["resumeDropsStart", undefined], ["peer", undefined], ["strictPeerScope", undefined]];
   if (!sameFields(events, [...expectedEvents].sort(([a], [b]) => a.localeCompare(b)))
     || !root.every(([key, value]) => Object.is(staticField(host, key), value))
     || !criticalFacts.every(([key, value]) => Object.is(staticField(staticField(host, "facts") as object, key), value))) {
