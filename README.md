@@ -73,7 +73,7 @@ dsh plugin --profile web add https://github.com/xbzbing/dsh-openviking-manager/r
 
 | 官方架构 | 适配方式 | 能力边界 |
 | --- | --- | --- |
-| shared-flow（真实 1.0.0 / 1.0.1 已验证） | 非执行 AST 契约 + 实例身份 + 包装健康 | 通过核验即可用 full / read-only / off |
+| shared-flow（真实 1.0.0 / 1.0.1 / 1.0.2 已验证） | 非执行 AST 契约 + 实例身份 + 包装健康 | 通过核验即可用 full / read-only / off |
 | 旧 runtime 0.5.29–0.5.44 | 完整 runtime 接口门 | full 正常、off 全关；只读不可用，不宣称保留读取 |
 | 其他架构或不匹配产物 | 拒绝接纳 | 显示不可用，PUT 409 且不落模式状态 |
 
@@ -81,7 +81,7 @@ dsh plugin --profile web add https://github.com/xbzbing/dsh-openviking-manager/r
 
 启动与结束按实时准入；prompt、捕获与压缩使用当前 step 快照，中途切换不改变已获准的 step，也不撤销旧队列。只读绑定实际官方 fiber 配置并调用同一实例的纯 profile/原生召回，保留真实消息来源，不重放共享队列；原生读取自身仍可能更新 debug/hook-state。契约保守地核验关键函数语法与控制流，不是通用 JS 解释器，不承诺所有未来版本兼容。
 
-隔离测试使用真实官方 flow/entry 与临时状态目录，1.0.1 和 legacy tarball 均校验 SHA-512；测试通过不代表当前 profile 已升级。架构理由见 [ADR-0001](docs/decisions/0001-openviking-memory-cost-controls.md)。
+隔离测试使用真实官方 flow/entry 与临时状态目录，1.0.0 / 1.0.1 / 1.0.2 与 legacy tarball 均校验 SHA-512；测试通过不代表当前 profile 已升级。架构理由见 [ADR-0001](docs/decisions/0001-openviking-memory-cost-controls.md)。
 
 ## 安全边界
 
@@ -97,7 +97,7 @@ dsh plugin --profile web add https://github.com/xbzbing/dsh-openviking-manager/r
 - Node.js `>= 22`
 - DSH `>= 0.1.6-alpha.2 < 0.3.0-0`
 - 一个可访问的 OpenViking 服务
-- 官方 `@openviking/dsh-memory-plugin`：shared-flow 按架构契约选择，不钉死补丁版本；隔离基线覆盖真实 `1.0.0`、SHA-512 校验的 `1.0.1` 与旧 runtime `0.5.44`。官方插件自身的 DSH 版本要求仍需满足。
+- 官方 `@openviking/dsh-memory-plugin`：shared-flow 按架构契约选择，不钉死补丁版本；隔离基线覆盖 SHA-512 校验的 `1.0.0`、`1.0.1`、`1.0.2` 与旧 runtime `0.5.44`。官方插件自身的 DSH 版本要求仍需满足。
 
 ## 开发
 

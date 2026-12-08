@@ -27,6 +27,8 @@ DSH 能提供正式 subagent 身份与部分任务来源，但没有统一的“
 - 保留确切 registry callback 身份、包装所有权与健康检查；契约或实例失配时明确不可用，拒绝落下虚假的开关状态。
 - 未知架构和未证明的调用路径拒绝接纳，不承诺所有未来版本天然兼容，不修改官方安装包或重写官方 flow。
 
+2026-12-08 补充：官方 1.0.2 的 shared-flow 相对 1.0.1 改动了受保护语法——after-compaction 事件改由 `start.mjs` 的 `sessionCompacted` 应答（spine 不再从 `pointer.mjs` 取 `deliverPointer`）、预算包装多了每请求下限与 `read.signal`、新增 counterpart 与 strict-peer 分支——管理器的每会话开关因此整体报 `contract-mismatch`。复核确认缝隙性质仍成立（同步 read、同一 skip join、profile 构造/hook-state 持久化/失败重试仍归官方 flow、read 不确认注入、`host.read` 仍是可包装入口）后，按「已审计形状」重新接纳，而不是放宽单条断言：契约现在维护三份**完整**形状（`inline-resume`、`fact-resume`、`compacted-stage`），产物必须整体匹配其中一份，跨形状混合不再逐文件认证；模块边、导出与每条受保护语法按形状写死，1.0.2 里合法消失的 `./pointer.mjs` 边作为该形状的边记录，不是删掉检查。`host.facts` 另外拒绝 `peer` 与 `strictPeerScope`：前者会让管理器包装的 `read` 通过 `read.peer` 变成出站 actor-peer 头的输入，后者会改变召回范围，两者都不是 DSH 主机声明的事实。版本号仍不参与判定，未匹配任何形状的产物继续 `contract-mismatch` 并拒绝 PUT（409）。DSH 的事件表没有 `compacted` 阶段，`sessionCompacted` 仍被审计但不可达。
+
 ### 2. 分离读取与新增写入
 
 | 对象/模式 | 默认行为 |
@@ -87,3 +89,4 @@ commit-tuning     docs/local/specs/commit-tuning.md
 - 先补失败测试，再实现薄切片；完整门禁、产物核验和独立评审通过后才交付升级包，不通过删除或跳过测试降低标准。
 - 个人精选片段不在本轮范围。不修改服务器或数据，不自动安装真实 profile，不推送或发布；这些操作需要各自明确授权。
 - ADR 记录已确认决策，不等于代码或真实运行态已经升级；现行实现的限制仍须准确展示。
+- 形状是整体而非逐文件的：一次重新审计必须覆盖该形状的全部受保护语法，不能靠放宽单条断言或删掉一条边让校验变绿。三份形状各自钉死 npm tarball 与 SHA-512，混合形状与篡改变体（跨缝隙注入 eager factory、改掉导出、换掉 stage 的 join 形状、给 DSH 主机加 opt-in 事实）都由 `openviking-flow-architectures` 固定为不可用；真实官方 flow 集成同时覆盖 1.0.0 / 1.0.1 / 1.0.2。

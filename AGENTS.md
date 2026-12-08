@@ -8,7 +8,7 @@
 
 - `ovcli.conf` 是官方配置真源：读写必须与 `@openviking/dsh-memory-plugin` 的 config-schema 兼容。只写官方声明的 `plugin.dsh` 键，保留未知键与共享 `plugin` 段，不发明自有键。
 - 本插件不实现记忆同步/召回，不修改 `ov.conf`，不编排 OpenViking 服务，也不修改官方插件代码；重载官方插件只通过宿主 Cordis 公开机制。
-- 会话适配是**内部缝隙**而非公开 API：shared-flow 通过 acorn 非执行架构契约、Cordis registry callback 身份及包装健康核验接纳，不维护补丁版本白名单；`0.5.29–0.5.44` 保留完整 runtime 接口的旧布尔门。契约、实例或包装任一失配即报告不可用并拒绝 PUT（409），不落虚假状态；卸载只还原自己仍持有的包装。已批准的只读路径绑定同一官方模块和实际 fiber.config，调用官方纯 profile/原生 recall，保留消息来源、不重放共享队列、不修改官方文件或缓存；原生读取自身仍可能更新 hook-state。见 [ADR-0001](docs/decisions/0001-openviking-memory-cost-controls.md)，隔离测试通过不等于真实 profile 已升级。
+- 会话适配是**内部缝隙**而非公开 API：shared-flow 通过 acorn 非执行架构契约、Cordis registry callback 身份及包装健康核验接纳，不维护补丁版本白名单；契约按**完整形状**（`inline-resume` / `fact-resume` / `compacted-stage`）接纳，产物必须整体匹配其中一份，跨形状混合与未审计产物一律 `contract-mismatch`，重新审计要覆盖该形状的全部受保护语法而不是放宽单条断言；`0.5.29–0.5.44` 保留完整 runtime 接口的旧布尔门。契约、实例或包装任一失配即报告不可用并拒绝 PUT（409），不落虚假状态；卸载只还原自己仍持有的包装。已批准的只读路径绑定同一官方模块和实际 fiber.config，调用官方纯 profile/原生 recall，保留消息来源、不重放共享队列、不修改官方文件或缓存；原生读取自身仍可能更新 hook-state。见 [ADR-0001](docs/decisions/0001-openviking-memory-cost-controls.md)，隔离测试通过不等于真实 profile 已升级。
 - 密钥：`root_api_key` 只用于一次性 Admin API 操作，不得写入 `ovcli.conf`、日志、错误文本、浏览器存储或测试快照；`user_key` 不得从服务端回传给浏览器，已有 key 只掩码展示，新 key 只在当前表单内等待保存。
 - 路由：新增 HTTP 路由必须同源检查、`no-store`、输入验证。Host 白名单只接受回环地址、宿主 `webServer.getOrigin()` 的绑定源和 `DSH_OPENVIKING_MANAGER_ALLOWED_HOSTS` 追加项；端点源变化时不得把旧 `api_key` 转发给新源。
 - 隔离以项目（peer）为单位，默认 `actor`，peer 由官方按 workspace 的 git 身份推导；不得用机器级 pin 实现隔离，目录不在 git 仓库时必须提示 peer 为空。

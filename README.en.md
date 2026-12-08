@@ -73,7 +73,7 @@ These screenshots and the banner are historical illustrations, not a complete vi
 
 | Official architecture | Adapter | Capability |
 | --- | --- | --- |
-| shared-flow (real 1.0.0 / 1.0.1 verified) | Nonexecuting AST contract + instance identity + wrapper health | Verified builds support full / read-only / off |
+| shared-flow (real 1.0.0 / 1.0.1 / 1.0.2 verified) | Nonexecuting AST contract + instance identity + wrapper health | Verified builds support full / read-only / off |
 | Legacy runtime 0.5.29–0.5.44 | Complete runtime interface gate | Full works, off closes; read-only unavailable, no retained reads claimed |
 | Other architectures or mismatched artifacts | Refuse admission | Unavailable status, PUT 409 without storing a mode |
 
@@ -81,7 +81,7 @@ The session gate is an approved internal seam, not a public API. A contract, Cor
 
 Startup and end use live admission; prompts, capture and compaction use the active step snapshot, so switching mid-step neither changes admitted work nor revokes old queues. Read-only binds the actual official fiber configuration and calls the same instance's pure profile/native recall, preserving real message sources and never replaying the shared queue; native reads may still update debug/hook-state. The contract conservatively checks critical grammar and control flow, is not a general JavaScript interpreter, and promises no future-version compatibility.
 
-Isolated tests use the real official flow/entry and temporary state directories, with SHA-512 verified 1.0.1 and legacy tarballs; a green run does not mean the current profile has been upgraded. See [ADR-0001](docs/decisions/0001-openviking-memory-cost-controls.md) for the rationale.
+Isolated tests use the real official flow/entry and temporary state directories, with SHA-512 verified 1.0.0 / 1.0.1 / 1.0.2 and legacy tarballs; a green run does not mean the current profile has been upgraded. See [ADR-0001](docs/decisions/0001-openviking-memory-cost-controls.md) for the rationale.
 
 ## Security boundaries
 
@@ -97,7 +97,7 @@ Isolated tests use the real official flow/entry and temporary state directories,
 - Node.js `>= 22`
 - DSH `>= 0.1.6-alpha.2 < 0.3.0-0`
 - A reachable OpenViking service
-- Official `@openviking/dsh-memory-plugin`: shared-flow candidates are selected by architecture contract, not a patch-version list; isolated baselines cover real `1.0.0`, SHA-512-verified `1.0.1` and legacy runtime `0.5.44`. The official plugin's own DSH requirements still apply.
+- Official `@openviking/dsh-memory-plugin`: shared-flow candidates are selected by architecture contract, not a patch-version list; isolated baselines cover SHA-512-verified `1.0.0`, `1.0.1`, `1.0.2` and legacy runtime `0.5.44`. The official plugin's own DSH requirements still apply.
 
 ## Development
 
