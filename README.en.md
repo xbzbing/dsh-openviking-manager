@@ -4,7 +4,7 @@ English | [简体中文](README.md)
 
 ![OpenViking manager](docs/assets/banner-en.png)
 
-`dsh-openviking-manager` is a DSH Web UI plugin that manages the client connection, user keys and memory settings of an existing OpenViking service, and adds a per-session read/write, read-only or off switch. Memory sync, commit and recall stay with the official [`@openviking/dsh-memory-plugin`](https://www.npmjs.com/package/@openviking/dsh-memory-plugin); this plugin writes only officially declared keys and its own preferences file.
+`dsh-openviking-manager` is a DSH Web UI plugin that manages the client connection, user keys and memory settings of an existing OpenViking service, and adds a per-session read/write or off switch. Memory sync, commit and recall stay with the official [`@openviking/dsh-memory-plugin`](https://www.npmjs.com/package/@openviking/dsh-memory-plugin); this plugin writes only officially declared keys and its own preferences file.
 
 OpenViking is Volcano Engine's open-source context database for AI agents. See the official integration guide: [DeepSeek Harness memory plugin](https://docs.openviking.ai/en/agent-integrations/17-dsh).
 
@@ -38,7 +38,6 @@ On the **first config-page load** this plugin writes one officially declared key
 | `timeoutMs` | 10000 ms | **15000 ms** | One slow backend response should not fail the whole turn |
 | `recallPeerScope` | `all` (project first, cross-project penalized) | **`actor`** (project only) | Isolates projects by default |
 | MCP tools | all available, `remember` included | **`remember` removed** | It takes no peer argument and writes into the user-level space |
-| Subagent / automation admission | same as the main session (read/write) | **read-only** | Background batches amplify write and commit cost |
 
 The remaining differences touch only this plugin's preferences file, never `ovcli.conf`: the composer pill is hidden by default, and an existing but unparseable `preferences.json` is refused instead of overwritten.
 
@@ -49,8 +48,8 @@ Clearing any of the first three restores the official default; `recallPeerScope`
 - **Connection**: read, import and atomically update `ovcli.conf`, verify `/health`, `/ready` and the user identity. An existing `user_key` is shown masked and never returned in plaintext.
 - **Diagnostics**: check JSON shape and file permissions with a confirmed one-click repair, and read non-sensitive `ov.conf` state such as the authentication mode. `ovcli.conf` always wins.
 - **Account recovery**: temporarily use `root_api_key` with the official Admin API to list accounts/users, create an account or user, and rotate a user key. The key is cleared afterwards and never written to a file.
-- **Session memory mode**: one "OpenViking" pill at the composer whose shape carries the mode (filled circle = read/write, ring = read-only, short grey bar = off, dashed ring = unknown) and opens a three-way menu. Main sessions default to read/write; project subagents and confirmed automation batches default to read-only and can be set to off or read/write in "Restricted sessions". An off parent also closes its subagents. Explicit read-only/off choices survive restart, and selecting read/write restores automatic policy.
-- **Read-only boundary**: read-only keeps the official profile, native recall and existing memory/Working Memory reads, and blocks new client capture, commits, session-creation config and MCP writes. It is not zero-cost or log-free and does not revoke in-flight or queued writes.
+- **Session memory mode**: one "OpenViking" pill at the composer whose shape carries the mode (filled circle = read/write, short grey bar = off, dashed ring = unknown) and opens a two-way menu. Ordinary sessions, project subagents and confirmed automation batches all default to read/write; the "Restricted sessions" card can close subagents or automation. An off parent also closes its subagents. Explicit off choices survive restart, and selecting read/write restores automatic policy.
+- **Off boundary**: off makes the official flow receive `read.skip` for that session's startup, prompt, capture and compaction stages, so it neither reads nor writes memory; the legacy runtime is short-circuited as a whole. In-flight or queued requests are not revoked. MCP tools keep their own four levels and do not follow the session switch automatically.
 - **Four MCP tool levels**: All / No remember (the default) / Read-only / Off, applied to each session's model-facing tool list rather than by rejecting calls afterwards. Read-only removes the write tools known to this version (remember, write, edit, forget, add_resource, add_skill, set_acl, privacy_upsert, cancel_watch, invoke_mcp_tool); write tools a later server adds need a release to be covered. All four levels govern manual tool calls only — **long-term memory does not depend on MCP**, because capture, commit and recall are HTTP calls.
 - **Project memory isolation**: the switch writes `plugin.dsh.recallPeerScope`. On, it recalls only this project; off writes `all` and restores the official project-first, cross-project-penalized recall. The official plugin derives the peer from each session's workspace git identity (remote first, repository root otherwise), so one project shares across agents, machines, clones and worktrees while different projects stay isolated.
 - **Isolation rule**: the "Memory isolation rule" card decides which directories count as one project. The default is repository first, then the directory, and the official `git` preset is one click away. A repository declaring `peer.source` makes the card read-only with its source shown.
@@ -73,13 +72,13 @@ These screenshots and the banner are historical illustrations, not a complete vi
 
 | Official architecture | Adapter | Capability |
 | --- | --- | --- |
-| shared-flow (real 1.0.0 / 1.0.1 / 1.0.2 verified) | Nonexecuting AST contract + instance identity + wrapper health | Verified builds support full / read-only / off |
-| Legacy runtime 0.5.29–0.5.44 | Complete runtime interface gate | Full works, off closes; read-only unavailable, no retained reads claimed |
+| shared-flow (real 1.0.0 / 1.0.1 / 1.0.2 verified) | Minimal nonexecuting contract + instance identity | Verified builds support full / off |
+| Legacy runtime 0.5.29–0.5.44 | Complete runtime interface gate | Full works, off closes |
 | Other architectures or mismatched artifacts | Refuse admission | Unavailable status, PUT 409 without storing a mode |
 
-The session gate is an approved internal seam, not a public API. A contract, Cordis callback identity or wrapper-health mismatch refuses changes, and returning focus rechecks. Legacy startup and reads mix in session creation and pending replay, so they cannot provide a safe read-only path — use a verified shared-flow adapter when you need read-only.
+The session gate is an approved internal seam, not a public API. The contract checks exactly two things: `host.mjs` default-exports an object with a `read` function, and `shared/flow/index.mjs` calls `host.read(...)` with a `read.skip` that blocks later stages; it reads no version number and keeps no version allowlist. A contract or Cordis callback-identity mismatch reports the session gate unavailable and answers PUT with 409, while the configuration page and the four MCP levels keep working; returning focus rechecks.
 
-Startup and end use live admission; prompts, capture and compaction use the active step snapshot, so switching mid-step neither changes admitted work nor revokes old queues. Read-only binds the actual official fiber configuration and calls the same instance's pure profile/native recall, preserving real message sources and never replaying the shared queue; native reads may still update debug/hook-state. The contract conservatively checks critical grammar and control flow, is not a general JavaScript interpreter, and promises no future-version compatibility.
+Startup and end use live admission; prompts, capture and compaction use the active step snapshot, so switching mid-step neither changes admitted work nor revokes old queues. The official flow owns profile construction, hook-state and failed-profile retries; this plugin only wraps `read`.
 
 Isolated tests use the real official flow/entry and temporary state directories, with SHA-512 verified 1.0.0 / 1.0.1 / 1.0.2 and legacy tarballs; a green run does not mean the current profile has been upgraded. See [ADR-0001](docs/decisions/0001-openviking-memory-cost-controls.md) for the rationale.
 
@@ -129,7 +128,7 @@ src/
   openviking-admin.ts   official Admin API adapter
   manager-api.ts        same-origin routes (preferences, session modes, tuning, diagnostics)
   session-admission*.ts mode admission, formal identity, task-batch snapshots
-  session-mode-preferences.ts explicit read-only/off persistence
+  session-mode-preferences.ts explicit off persistence and legacy read-only migration
   preferences-file.ts   atomic preferences IO, permissions, corruption detection
   commit-tuning*.ts     official commit keys, sources, save and routes
   recall-tuning.ts      official recall keys, product defaults and sources
@@ -138,8 +137,7 @@ src/
   ov-tool-guard.ts      call-time guard and session-off denial
   openviking-gate.ts    bounded official adapter, module identity and wrapper health
   openviking-flow-gate.ts shared-flow read/write gate and context refresh
-  openviking-*-contract.ts nonexecuting AST consumption contracts
-  openviking-native-read.ts official read-only reads and config lifecycle
+  openviking-flow-contract.ts minimal nonexecuting shared-flow contract
   client/               DSH pages, pill, tuning cards, styles and i18n
 ```
 

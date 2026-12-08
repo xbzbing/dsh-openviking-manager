@@ -29,6 +29,9 @@ DSH 能提供正式 subagent 身份与部分任务来源，但没有统一的“
 
 2026-12-08 补充：官方 1.0.2 的 shared-flow 相对 1.0.1 改动了受保护语法——after-compaction 事件改由 `start.mjs` 的 `sessionCompacted` 应答（spine 不再从 `pointer.mjs` 取 `deliverPointer`）、预算包装多了每请求下限与 `read.signal`、新增 counterpart 与 strict-peer 分支——管理器的每会话开关因此整体报 `contract-mismatch`。复核确认缝隙性质仍成立（同步 read、同一 skip join、profile 构造/hook-state 持久化/失败重试仍归官方 flow、read 不确认注入、`host.read` 仍是可包装入口）后，按「已审计形状」重新接纳，而不是放宽单条断言：契约现在维护三份**完整**形状（`inline-resume`、`fact-resume`、`compacted-stage`），产物必须整体匹配其中一份，跨形状混合不再逐文件认证；模块边、导出与每条受保护语法按形状写死，1.0.2 里合法消失的 `./pointer.mjs` 边作为该形状的边记录，不是删掉检查。`host.facts` 另外拒绝 `peer` 与 `strictPeerScope`：前者会让管理器包装的 `read` 通过 `read.peer` 变成出站 actor-peer 头的输入，后者会改变召回范围，两者都不是 DSH 主机声明的事实。版本号仍不参与判定，未匹配任何形状的产物继续 `contract-mismatch` 并拒绝 PUT（409）。DSH 的事件表没有 `compacted` 阶段，`sessionCompacted` 仍被审计但不可达。
 
+
+2026-12-08 补充（取代上面的三形状契约）：只读档被移除后，管理器不再为「保留读取、禁止写入」单独绑定官方的纯 profile/原生 recall，也不再需要冻结整个消费图。契约收敛为最小断言：`host.mjs` 默认导出带 `read` 函数，`shared/flow/index.mjs` 调用 `host.read(...)` 且 `read.skip` 阻止后续 `sessionStart` / `promptSubmit` / `sessionCompacted` / `capture`。仍用 acorn 做非执行结构核验，仍不读版本号、不做版本白名单；`inline-resume` / `fact-resume` / `compacted-stage` 与 `openviking-read-bindings.ts`、`openviking-native-read.ts` 一并退役。契约失配时只让会话门报告不可用（`available === false`、PUT 409），配置面的官方 schema 读取与 MCP 四档继续可用：配置绑定不再要求 `plugin === resolvedOpenVikingAdapter.plugin`，官方 schema 读不到时退回内置已知键集。取舍是放弃「只读」这一用户可见档位，换取官方升级不再因无关内部语法变化打断管理器。
+
 ### 2. 分离读取与新增写入
 
 | 对象/模式 | 默认行为 |
@@ -39,6 +42,9 @@ DSH 能提供正式 subagent 身份与部分任务来源，但没有统一的“
 | 用户手动全关 | off：读取、注入与新增写入均关闭 |
 
 2026-12-07 补充：子代理与自动化任务这两行的 read-only 现在是本插件偏好（`preferences.json` 的 `subagentMode` / `automationMode`，取值 `full` / `read-only` / `off`），管理页「受限会话」卡片可改；默认值不变。父会话关闭仍强制子代理关闭，该安全规则不随偏好放开。
+
+
+2026-12-08 补充（取代上表的只读两行）：会话模式只剩 `full` / `off`。普通会话、正式子代理与已确认自动化批次都默认 `full`，子代理/自动化的偏好（`subagentMode` / `automationMode`）仍可改成 `off`，默认值不再收紧；父会话 `off` 仍强制子代理 `off`，显式 `full` 只能恢复自动准入，不能越过父会话限制。`preferences.json` 的 `sessionModes` 里历史 `read-only` 在同步读入时迁移为 `full`，并在下一次整文件写入（会话模式保存或 UI 偏好保存）时写回；迁移幂等，不丢其它条目、不覆盖已有合法 `off` / `full`。原生只读读取、`ov-read-tool-policy` 的会话只读参数契约与 `openviking-native-read.ts` 已随该档位删除；官方 flow 的 profile 构建、hook-state 与失败重试仍由官方负责，管理器只包 `read`。
 
 只读保留原生召回、记忆与 WM 读取，阻止新增客户端捕获、会话创建/配置、提交、显式 WM 生成及 OV MCP 写工具。只读不是零费用或零内部副作用；读取、压缩、审计与本地状态仍可能工作。管理器不修改服务器，不能从客户端 helper 名称或 AST 推导服务端读取实现不产生任何内部 WM/查询扩展/缓存副作用。
 
@@ -61,7 +67,7 @@ DSH 能提供正式 subagent 身份与部分任务来源，但没有统一的“
 | 模块 ID | 职责 | 依赖 |
 |---|---|---|
 | flow-compat | shared-flow 契约、实例身份与包装健康 | 无 |
-| session-admission | 会话选择、任务批次来源与 full/read-only/off | flow-compat |
+| session-admission | 会话选择、任务批次来源与 full/off（2026-12-08 起） | flow-compat |
 | commit-tuning | 官方三参数、来源展示、显式保存与一次重载 | 无 |
 
 建设顺序为 flow-compat → session-admission，commit-tuning 可独立推进，最后统一门禁与独立评审。实施规格的位置仅为本地索引，不作为克隆后必须存在的运行依赖：
@@ -77,16 +83,16 @@ commit-tuning     docs/local/specs/commit-tuning.md
 - 逐个补丁版本放行、冻结整文件指纹：容易误拒绝无关变动，不能作为长期兼容策略。
 - 只检查方法名或关键词：不能证明真实控制流和绑定，拒绝采用。
 - 所有未分类会话默认全关：会影响普通项目使用，不符合已确认的默认规则。
-- 对子代理或自动化全部关闭读取：失去项目上下文，采用只读而非全关。
+- 保留只读档：它需要管理器直接调用官方内部的 profile/原生 recall 并绑定实际 fiber 配置，是耦合最深、最容易被官方升级打断的一档；改为默认 full、允许用户显式关闭，同时放弃「读多写少」的中间态。
 - 先等待上游公开会话准入 API：长期更优，但当前不存在，不能将其当成本轮已可用能力；若内部契约不足以可靠实现，必须报告缺口而非降低验收。
 
 ## 后果与验收边界
 
 - 引入受控的解析器依赖和内部契约维护成本，新增依赖需核验许可、包体及安全；不因避免依赖而使用脆弱匹配。
 - 契约是保守接纳而非通用 JS 等价证明。复审证明仅靠 calls/receiver/转换表不能证明隐式执行与数据来源，因而将小型 pre-skip helper 收敛为完整关键语法和绑定，退役无生产消费者的中间效果引擎。无关未执行 helper 的局部遮蔽与旧范围外 `0.5.x` 提前拒绝已经通过回归修复；未知关键执行路径仍须显示不可用，不冒充安全兼容。
-- 旧 runtime 读取与初始化混有写入/重放，不提供新原生只读路径；非 full 使用同一持久/派生准入以禁止 runtime 工作，界面显示只读不可用，不冒充保留读取。全关仍必须在重启和首次生命周期入口实际生效。
+- 旧 runtime 读取与初始化混有写入/重放，只有 full 与 off 两档；非 full 使用同一持久/派生准入以禁止 runtime 工作。关闭仍必须在重启和首次生命周期入口实际生效。
 - 读取与写入分离必须由真实官方组件隔离测试证明，包含首条捕获、启动重放、上下文刷新、step/turn 切换、MCP 参数及同 cwd 的父子隔离。
 - 先补失败测试，再实现薄切片；完整门禁、产物核验和独立评审通过后才交付升级包，不通过删除或跳过测试降低标准。
 - 个人精选片段不在本轮范围。不修改服务器或数据，不自动安装真实 profile，不推送或发布；这些操作需要各自明确授权。
 - ADR 记录已确认决策，不等于代码或真实运行态已经升级；现行实现的限制仍须准确展示。
-- 形状是整体而非逐文件的：一次重新审计必须覆盖该形状的全部受保护语法，不能靠放宽单条断言或删掉一条边让校验变绿。三份形状各自钉死 npm tarball 与 SHA-512，混合形状与篡改变体（跨缝隙注入 eager factory、改掉导出、换掉 stage 的 join 形状、给 DSH 主机加 opt-in 事实）都由 `openviking-flow-architectures` 固定为不可用；真实官方 flow 集成同时覆盖 1.0.0 / 1.0.1 / 1.0.2。
+- 最小契约是整体而非逐文件的：重新审计要覆盖 `host.mjs` 的默认导出 `read` 与 flow 的 `host.read` / `read.skip` 守卫；三个已发布 tarball 各自钉死 SHA-512，删掉 `read`、把 `host.read` 换成别的对象、把 `read.skip` 变成死读取、反转或绕过 skip 守卫都由 `openviking-flow-contract` / `openviking-flow-architectures` 固定为不可用；真实官方 flow 集成同时覆盖 1.0.0 / 1.0.1 / 1.0.2。
