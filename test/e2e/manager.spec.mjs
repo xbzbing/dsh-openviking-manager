@@ -560,6 +560,42 @@ test("off mode is a short dash, not a label, in a compact composer pill", async 
 });
 
 
+test("hides the composer pill by default and shows it once the setting turns it on", async ({ page }) => {
+  const fixture = await startManagerFixture();
+  try {
+    await page.goto(fixture.url);
+    const card = page.getByRole("region", { name: "Composer pill" });
+    const hide = card.getByRole("tab", { name: "Hide" });
+    const show = card.getByRole("tab", { name: "Show" });
+    // The card sits between the connection form and project isolation.
+    const topOf = (name) => page.getByRole("region", { name }).evaluate((element) => element.getBoundingClientRect().top);
+    expect(await topOf("Composer pill")).toBeLessThan(await topOf("Project memory isolation"));
+
+    await expect(hide).toHaveAttribute("aria-selected", "true");
+    const toggle = page.getByRole("button", { name: "Toggle OpenViking memory for this session" });
+    await expect(toggle).toHaveCount(0);
+
+    await show.click();
+    await expect(card.getByRole("status")).toHaveText("Composer pill setting saved.");
+    await expect(show).toHaveAttribute("aria-selected", "true");
+    // The pill follows the saved value on the same page, without a reload.
+    await expect(toggle).toBeVisible();
+    expect(JSON.parse(await readFile(fixture.preferencesPath, "utf8"))).toEqual({ showInputToggle: true });
+
+    // The stored value survives a reload.
+    await page.reload();
+    await expect(toggle).toBeVisible();
+    await expect(page.getByRole("region", { name: "Composer pill" }).getByRole("tab", { name: "Show" })).toHaveAttribute("aria-selected", "true");
+
+    await page.getByRole("region", { name: "Composer pill" }).getByRole("tab", { name: "Hide" }).click();
+    await expect(toggle).toHaveCount(0);
+    expect(JSON.parse(await readFile(fixture.preferencesPath, "utf8"))).toEqual({ showInputToggle: false });
+  } finally {
+    await fixture.close();
+  }
+});
+
+
 test("restricted session defaults are editable, saved, and kept across a reload", async ({ page }) => {
   const fixture = await startManagerFixture();
   try {
