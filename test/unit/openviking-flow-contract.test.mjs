@@ -11,9 +11,9 @@ const mismatch = { kind: "unavailable", reason: "contract-mismatch" };
 test("the installed official package matches the minimal shared-flow seam", () => {
   assert.deepEqual(verifySharedFlowSources(files), compatible);
   assert.deepEqual(verifySharedFlowContract(new URL("index.mjs", base).href), compatible);
-  // The seam is two modules: unrelated modules are not part of it, so an
+  // The seam is three modules: unrelated modules are not part of it, so an
   // upstream update that only touches them cannot take the switch down.
-  assert.deepEqual([...FLOW_CONTRACT_FILES], ["host.mjs", "shared/flow/index.mjs"]);
+  assert.deepEqual([...FLOW_CONTRACT_FILES], ["index.mjs", "host.mjs", "shared/flow/index.mjs"]);
 });
 
 test("the host default export must still carry a read function", () => {
@@ -54,6 +54,27 @@ test("a work stage dispatched outside the skip guard stays unavailable", () => {
   const source = files["shared/flow/index.mjs"].replace("return output;", "capture(ctx); return output;");
   assert.notEqual(source, files["shared/flow/index.mjs"]);
   assert.deepEqual(verifySharedFlowSources({ ...files, "shared/flow/index.mjs": source }), mismatch);
+});
+
+test("the entry must still import and call runStage", () => {
+  const renamedImport = files["index.mjs"].replace('import { runStage } from "./shared/flow/index.mjs";', 'import { runStage as runFlow } from "./shared/flow/index.mjs";');
+  assert.notEqual(renamedImport, files["index.mjs"]);
+  assert.deepEqual(verifySharedFlowSources({ ...files, "index.mjs": renamedImport }), mismatch);
+  const noCall = files["index.mjs"].replaceAll("runStage(", "otherStage(");
+  assert.notEqual(noCall, files["index.mjs"]);
+  assert.deepEqual(verifySharedFlowSources({ ...files, "index.mjs": noCall }), mismatch);
+});
+
+test("the entry cannot reach around the skip join through a stage import", () => {
+  const staticImport = files["index.mjs"] + '\nimport { capture } from "./shared/flow/capture.mjs";\n';
+  assert.deepEqual(verifySharedFlowSources({ ...files, "index.mjs": staticImport }), mismatch);
+  const dynamicImport = files["index.mjs"] + '\nawait import("./shared/flow/prompt.mjs");\n';
+  assert.deepEqual(verifySharedFlowSources({ ...files, "index.mjs": dynamicImport }), mismatch);
+  const directCall = files["index.mjs"] + '\ncapture({});\n';
+  assert.deepEqual(verifySharedFlowSources({ ...files, "index.mjs": directCall }), mismatch);
+  const namespaceImport = files["index.mjs"].replace('import { runStage } from "./shared/flow/index.mjs";', 'import * as flow from "./shared/flow/index.mjs";');
+  assert.notEqual(namespaceImport, files["index.mjs"]);
+  assert.deepEqual(verifySharedFlowSources({ ...files, "index.mjs": namespaceImport }), mismatch);
 });
 
 test("unrelated functions in either module remain outside the seam", () => {

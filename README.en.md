@@ -76,7 +76,7 @@ These screenshots and the banner are historical illustrations, not a complete vi
 | Legacy runtime 0.5.29–0.5.44 | Complete runtime interface gate | Full works, off closes |
 | Other architectures or mismatched artifacts | Refuse admission | Unavailable status, PUT 409 without storing a mode |
 
-The session gate is an approved internal seam, not a public API. The contract checks exactly two things: `host.mjs` default-exports an object with a `read` function, and `shared/flow/index.mjs` calls `host.read(...)` with a `read.skip` that blocks later stages; it reads no version number and keeps no version allowlist. A contract or Cordis callback-identity mismatch reports the session gate unavailable and answers PUT with 409, while the configuration page and the four MCP levels keep working; returning focus rechecks.
+The session gate is an approved internal seam, not a public API. The contract checks exactly three things: the official entry `index.mjs` still dispatches events through `runStage` without reaching around the skip join, `host.mjs` default-exports an object with a `read` function, and `shared/flow/index.mjs` calls `host.read(...)` with a `read.skip` that blocks later stages; it reads no version number and keeps no version allowlist. A contract or Cordis callback-identity mismatch reports the session gate unavailable and answers PUT with 409, while the configuration page and the four MCP levels keep working; returning focus rechecks.
 
 Startup and end use live admission; prompts, capture and compaction use the active step snapshot, so switching mid-step neither changes admitted work nor revokes old queues. The official flow owns profile construction, hook-state and failed-profile retries; this plugin only wraps `read`.
 

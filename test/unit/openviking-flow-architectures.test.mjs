@@ -9,8 +9,9 @@ import { extractFlowArtifact } from "../fixtures/openviking-artifact.mjs";
 
 /**
  * The seam is unchanged across the published shared-flow releases: every
- * pinned artifact must expose a `read` function and consume `read.skip` before
- * the stage dispatch. The contract deliberately ignores the release number.
+ * pinned artifact must route events through `runStage`, expose a `read`
+ * function and consume `read.skip` before the stage dispatch. The contract
+ * deliberately ignores the release number.
  */
 const compatible = { kind: "compatible", contract: "shared-flow-read-v1" };
 const mismatch = { kind: "unavailable", reason: "contract-mismatch" };
@@ -46,6 +47,11 @@ for (const version of ["1.0.0", "1.0.1", "1.0.2"]) {
     const flow = sources[version].files["shared/flow/index.mjs"].replace("const skip = read.skip", "const dead = read.skip; const skip = false");
     assert.notEqual(flow, sources[version].files["shared/flow/index.mjs"]);
     assert.deepEqual(verifySharedFlowSources({ ...sources[version].files, "shared/flow/index.mjs": flow }), mismatch);
+  });
+  test(`pinned ${version} loses the switch when the entry stops calling runStage`, () => {
+    const entry = sources[version].files["index.mjs"].replaceAll("runStage(", "otherStage(");
+    assert.notEqual(entry, sources[version].files["index.mjs"]);
+    assert.deepEqual(verifySharedFlowSources({ ...sources[version].files, "index.mjs": entry }), mismatch);
   });
 }
 

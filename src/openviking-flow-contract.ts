@@ -5,19 +5,31 @@ export type ContractResult =
   | { kind: "compatible"; contract: "shared-flow-read-v1" }
   | { kind: "unavailable"; reason: "contract-mismatch" | "adapter-unavailable" };
 
+const ENTRY = "index.mjs";
 const HOST = "host.mjs";
 const FLOW = "shared/flow/index.mjs";
 
-/** The two official modules the per-session switch actually depends on: the
- * host object that answers `read`, and the flow that consumes `read.skip`
- * before it dispatches a stage. Everything else in the package is deliberately
- * outside this seam, so an upstream upgrade that only touches unrelated files
- * no longer takes the switch down. */
-export const FLOW_CONTRACT_FILES = Object.freeze([HOST, FLOW]);
+/** The official modules the per-session switch actually depends on: the entry
+ * that routes every host event into the flow, the host object that answers
+ * `read`, and the flow that consumes `read.skip` before it dispatches a stage.
+ * Everything else in the package is deliberately outside this seam, so an
+ * upstream upgrade that only touches unrelated files no longer takes the
+ * switch down. The entry is included because an entry that stops calling
+ * `runStage` would leave the switch reported as available while it no longer
+ * gates anything. */
+export const FLOW_CONTRACT_FILES = Object.freeze([ENTRY, HOST, FLOW]);
 
 /** Stages that do work after `host.read()`. `toolCall` runs before the read and
  * is not part of the skip join. */
 const WORK_STAGES = new Set(["sessionStart", "promptSubmit", "sessionCompacted", "capture"]);
+
+/** Stage implementations the entry must not call around the skip join. */
+const STAGE_MODULES = new Set([
+  "./shared/flow/start.mjs",
+  "./shared/flow/prompt.mjs",
+  "./shared/flow/capture.mjs",
+  "./shared/flow/tool.mjs",
+]);
 
 type Ast = { type: string; [key: string]: any };
 
@@ -54,6 +66,39 @@ function moduleDeclaration(tree: Ast, name: string): Ast {
 
 function isFunction(node: Ast | undefined): boolean {
   return node?.type === "FunctionDeclaration" || node?.type === "FunctionExpression" || node?.type === "ArrowFunctionExpression";
+}
+
+/** The entry must still route host events through `runStage` and must not
+ * bypass the skip join by importing a stage implementation or calling a stage
+ * function itself. A renamed direct call is still caught through its import. */
+function verifyEntry(source: string | undefined): void {
+  if (source === undefined) throw new Error("contract entry module");
+  const tree = parseModule(source);
+  let runStageLocal: string | undefined;
+  for (const item of tree.body) {
+    if (item.type !== "ImportDeclaration") continue;
+    const from = item.source?.value;
+    if (STAGE_MODULES.has(from)) throw new Error("contract entry stage import");
+    if (from !== "./shared/flow/index.mjs") continue;
+    for (const specifier of item.specifiers ?? []) {
+      // A namespace/default binding can reach any flow export; only the named
+      // `runStage` import is the audited wiring.
+      if (specifier.type !== "ImportSpecifier") throw new Error("contract entry flow namespace");
+      const imported = specifier.imported?.name ?? specifier.imported?.value;
+      if (imported === "runStage" && typeof specifier.local?.name === "string") runStageLocal = specifier.local.name;
+    }
+  }
+  if (runStageLocal === undefined) throw new Error("contract entry runStage import");
+  let callsRunStage = false;
+  walk(tree, (node) => {
+    if (node.type === "ImportExpression") {
+      if (STAGE_MODULES.has(node.source?.value)) throw new Error("contract entry stage import");
+    } else if (node.type === "CallExpression" && node.callee?.type === "Identifier") {
+      if (node.callee.name === runStageLocal) callsRunStage = true;
+      if (WORK_STAGES.has(node.callee.name)) throw new Error("contract entry direct stage");
+    }
+  }, []);
+  if (!callsRunStage) throw new Error("contract entry runStage call");
 }
 
 function isHostReadCall(node: Ast): boolean {
@@ -177,6 +222,7 @@ export function verifySharedFlowContract(entry: string): ContractResult {
 /** Source-level seam for bounded mutation tests; never evaluates JS. */
 export function verifySharedFlowSources(files: Record<string, string>): ContractResult {
   try {
+    verifyEntry(files[ENTRY]);
     verifyHost(files[HOST]);
     verifyFlow(files[FLOW]);
     return { kind: "compatible", contract: "shared-flow-read-v1" };

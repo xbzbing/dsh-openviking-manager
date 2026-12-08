@@ -76,7 +76,7 @@ dsh plugin --profile web add https://github.com/xbzbing/dsh-openviking-manager/r
 | 旧 runtime 0.5.29–0.5.44 | 完整 runtime 接口门 | full 正常、off 全关 |
 | 其他架构或不匹配产物 | 拒绝接纳 | 显示不可用，PUT 409 且不落模式状态 |
 
-会话门是已批准的内部兼容缝隙，不是官方公开 API。契约只核验两件事：`host.mjs` 的默认导出带 `read` 函数，`shared/flow/index.mjs` 调用 `host.read(...)` 且 `read.skip` 会挡住后续 stage；不读版本号、不做版本白名单。契约或 Cordis 回调身份失配时会话门报告不可用、PUT 返回 409，但配置页与 MCP 四档仍然可用；焦点返回时重新核对。
+会话门是已批准的内部兼容缝隙，不是官方公开 API。契约只核验三件事：官方入口 `index.mjs` 仍通过 `runStage` 派发事件且不绕开 skip join，`host.mjs` 的默认导出带 `read` 函数，`shared/flow/index.mjs` 调用 `host.read(...)` 且 `read.skip` 会挡住后续 stage；不读版本号、不做版本白名单。契约或 Cordis 回调身份失配时会话门报告不可用、PUT 返回 409，但配置页与 MCP 四档仍然可用；焦点返回时重新核对。
 
 启动与结束按实时准入；prompt、捕获与压缩使用当前 step 快照，中途切换不改变已获准的 step，也不撤销旧队列。官方 flow 自己负责 profile 构建、hook-state 与失败重试，本插件只包一层 `read`。
 
