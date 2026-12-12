@@ -94,7 +94,7 @@ dsh plugin --profile web add https://github.com/xbzbing/dsh-openviking-manager/r
 ## 环境要求
 
 - Node.js `>= 22`
-- DSH `>= 0.1.6-alpha.2 < 0.3.0-0`
+- DSH `>= 0.2.2-rc.1`（不设上限）
 - 一个可访问的 OpenViking 服务
 - 官方 `@openviking/dsh-memory-plugin`：shared-flow 按架构契约选择，不钉死补丁版本；隔离基线覆盖 SHA-512 校验的 `1.0.0`、`1.0.1`、`1.0.2` 与旧 runtime `0.5.44`。官方插件自身的 DSH 版本要求仍需满足。
 

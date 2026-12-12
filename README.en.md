@@ -94,7 +94,7 @@ Isolated tests use the real official flow/entry and temporary state directories,
 ## Requirements
 
 - Node.js `>= 22`
-- DSH `>= 0.1.6-alpha.2 < 0.3.0-0`
+- DSH `>= 0.2.2-rc.1` (no upper bound)
 - A reachable OpenViking service
 - Official `@openviking/dsh-memory-plugin`: shared-flow candidates are selected by architecture contract, not a patch-version list; isolated baselines cover SHA-512-verified `1.0.0`, `1.0.1`, `1.0.2` and legacy runtime `0.5.44`. The official plugin's own DSH requirements still apply.
 

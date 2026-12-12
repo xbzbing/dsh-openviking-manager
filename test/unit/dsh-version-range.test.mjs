@@ -2,15 +2,20 @@
  * Locks the DSH compatibility declaration against the versions this repository
  * actually builds and tests against.
  *
- * dsh refuses to start a plugin whose `@deepseek-ai/dsh*` peer ranges exclude
- * the running runtime: the profile boots, the plugin stays installed, and the
- * row is denied with "it stays installed but profile startup denies it". That
- * is a silent-looking total outage of this plugin, and it happens purely from
- * metadata drift — 0.4.0 declared `<0.2.0` and was denied on dsh 0.2.1-alpha.2.
+ * dsh refuses to start a plugin whose declared range excludes the running
+ * runtime: the profile boots, the plugin stays installed, and the row is
+ * denied with "it stays installed but profile startup denies it". That is a
+ * silent-looking total outage of this plugin, and it happens purely from
+ * metadata drift — 0.4.0 declared `<0.2.0` and was denied on dsh 0.2.1-alpha.2,
+ * and `<0.3.0-0` denied 0.3.0-alpha.1.
  *
- * The invariant enforced here: the single declared range must accept every
- * version pinned in `devDependencies` (the version we compile and run tests
- * against), and must not silently stretch into the next minor line.
+ * The invariant enforced here: one declared range, identical in `engines.dsh`
+ * and every `@deepseek-ai/dsh*` peer, that starts at the oldest supported
+ * runtime and stays open-ended so a newer host is never denied by metadata.
+ * `engines.dsh` alone decides loading when it is present.
+ *
+ * `devDependencies` pin the compile/test baseline, which may be older than the
+ * supported floor and therefore is not required to satisfy the range.
  *
  * The range parser deliberately supports only the `>=A <B` form this manifest
  * uses and throws on anything else, so a rewrite to unsupported syntax fails
@@ -151,11 +156,10 @@ test("every @deepseek-ai/dsh peer declares one shared range, identical to engine
   );
 });
 
-test("the declared range accepts every pinned @deepseek-ai/dsh* devDependency", async () => {
+test("every @deepseek-ai/dsh* devDependency is pinned to one compile baseline", async () => {
   const pkg = await manifest();
   const names = dshPeerNames(pkg.devDependencies);
   assert.ok(names.length > 0, "the manifest must pin @deepseek-ai/dsh* devDependencies");
-  const range = pkg.engines.dsh;
 
   const pinned = new Set(names.map((name) => pkg.devDependencies[name]));
   assert.equal(
@@ -163,55 +167,44 @@ test("the declared range accepts every pinned @deepseek-ai/dsh* devDependency", 
     1,
     `every @deepseek-ai/dsh* devDependency must be pinned to one version, found ${JSON.stringify([...pinned])}`,
   );
-
-  for (const name of names) {
-    const version = pkg.devDependencies[name];
-    assert.ok(
-      satisfies(version, range),
-      `${name}@${version} is built and tested against but is outside the declared range "${range}"; `
-        + "dsh denies the whole plugin when a @deepseek-ai/dsh* peer range excludes the running runtime",
-    );
-  }
+  const [baseline] = [...pinned];
+  parseVersion(baseline);
 });
 
-test("the declared range covers the whole 0.2 line and stops before the next minor", async () => {
+test("the declared range starts at the supported floor and stays open-ended", async () => {
   const pkg = await manifest();
   const range = pkg.engines.dsh;
-  const { max } = parseRange(range);
-  assert.ok(
-    max !== undefined,
-    `"${range}" must carry an upper bound: an open-ended range would claim runtimes this plugin was never checked against`,
+  const { min, max } = parseRange(range);
+
+  assert.equal(min, "0.2.2-rc.1", `"${range}" must start at the supported floor 0.2.2-rc.1`);
+  assert.equal(
+    max,
+    undefined,
+    `"${range}" must not cap a newer runtime: "<0.3.0-0" denied 0.3.0-alpha.1`,
   );
 
-  // The runtime that exposed this: dsh 0.2.1-alpha.2 denied 0.4.0 because
-  // "<0.2.0" excluded the entire 0.2 line.
-  for (const version of ["0.2.0-rc.1", "0.2.0", "0.2.1-alpha.2", "0.2.5"]) {
+  // Every runtime above the floor is claimed, prereleases included; DSH matches
+  // with includePrerelease, so 0.3.0-alpha.1 must satisfy the range.
+  for (const version of [
+    "0.2.2-rc.1",
+    "0.2.2",
+    "0.2.3-alpha.4",
+    "0.3.0-alpha.1",
+    "0.3.0",
+    "0.4.0",
+    "1.0.0",
+  ]) {
     assert.ok(
       satisfies(version, range),
-      `"${range}" must accept the 0.2 line, but rejected ${version}`,
+      `"${range}" must accept ${version}, but rejected it`,
     );
   }
 
-  // The upper bound must exclude the next line entirely, prereleases included.
-  const { core } = parseVersion(max);
-  const nextLine = `${core[0]}.${core[1]}.${core[2]}`;
-  for (const version of [`${nextLine}-0`, `${nextLine}-rc.1`, nextLine]) {
+  for (const version of ["0.2.2-alpha.1", "0.2.1", "0.1.6-alpha.2"]) {
     assert.equal(
       satisfies(version, range),
       false,
-      `"${range}" must not claim ${version}: a new minor needs its own verified widening`,
+      `"${range}" must not claim ${version}: it is below the supported floor`,
     );
   }
-
-  // The floor stays where the previous release put it unless deliberately raised.
-  assert.equal(
-    satisfies("0.1.6-alpha.2", range),
-    true,
-    `"${range}" must keep accepting the documented floor 0.1.6-alpha.2`,
-  );
-  assert.equal(
-    satisfies("0.1.6-alpha.1", range),
-    false,
-    "a version below the declared floor must stay outside the range",
-  );
 });
