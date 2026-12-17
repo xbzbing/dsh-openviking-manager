@@ -1,6 +1,6 @@
 /** Safe, bounded capability data returned by the existing session-toggle API.
  * No package paths, import errors or secrets cross into the browser. */
-export type SessionGateReason = "plugin-unavailable" | "unsupported-version" | "adapter-unavailable"
+export type SessionGateReason = "plugin-unavailable" | "adapter-unavailable"
   | "contract-mismatch" | "module-mismatch" | "adapter-replaced";
 
 export type SessionGateStatus =

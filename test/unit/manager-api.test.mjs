@@ -164,11 +164,11 @@ test("an unavailable session gate reports capability and rejects PUT without cha
   const base = await withRoutes(t, join(directory, "ovcli.conf"), {
     sessionGateStatus: () => available
       ? { available: true, kind: "flow" }
-      : { available: false, kind: "unavailable", reason: "unsupported-version" },
+      : { available: false, kind: "unavailable", reason: "adapter-unavailable" },
   });
   const initial = await fetch(`${base}${SESSION_TOGGLE_PATH}?sessionId=${sessionId}`);
   assert.equal(initial.headers.get("cache-control"), "no-store");
-  assert.deepEqual((await initial.json()).value, { sessionId, enabled: true, available: false, reason: "unsupported-version" });
+  assert.deepEqual((await initial.json()).value, { sessionId, enabled: true, available: false, reason: "adapter-unavailable" });
   const put = async (enabled) => fetch(`${base}${SESSION_TOGGLE_PATH}`, {
     method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ sessionId, enabled }),
   });
@@ -182,7 +182,7 @@ test("an unavailable session gate reports capability and rejects PUT without cha
   available = false;
   const lost = await put(true);
   assert.equal(lost.status, 409);
-  assert.deepEqual((await lost.json()).value, { sessionId, enabled: false, available: false, reason: "unsupported-version" });
+  assert.deepEqual((await lost.json()).value, { sessionId, enabled: false, available: false, reason: "adapter-unavailable" });
   assert.equal(isSessionOpenVikingEnabled(sessionId), false);
   // Losing the capability does not rewrite the user's policy.
 });

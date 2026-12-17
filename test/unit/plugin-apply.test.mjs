@@ -608,3 +608,53 @@ test("a scheduled off step reaches official policy before the host captures tool
     rmSync(preferencesPath, { force: true });
   }
 });
+
+test("a corrupt preferences file keeps apply admission closed and refuses writes", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "dsh-ovm-apply-corrupt-"));
+  const previousDshHome = process.env.DSH_HOME;
+  const preferencesPath = join(root, "plugin-data", "dsh-openviking-manager", "preferences.json");
+  const fixture = createHost();
+  let server;
+  t.after(async () => {
+    if (server) {
+      server.closeAllConnections();
+      await new Promise(resolve => server.close(resolve));
+    }
+    fixture.dispose();
+    if (previousDshHome === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = previousDshHome;
+    rmSync(root, { recursive: true, force: true });
+  });
+  process.env.DSH_HOME = root;
+  mkdirSync(dirname(preferencesPath), { recursive: true });
+  const broken = '{"sessionModes":{"main":"off"';
+  writeFileSync(preferencesPath, broken, "utf8");
+  const sessionId = "apply-corrupt-preferences";
+  const runtime = { name: "openviking-memory", fibers: [{ state: 2, config: {} }] };
+  fixture.host.registry = {
+    get: key => (key === resolvedOpenVikingAdapter.plugin ? runtime : undefined),
+    forEach: visit => visit(runtime),
+  };
+  apply(fixture.host);
+  assert.deepEqual(getSessionGateStatus(), { available: true, kind: "flow" });
+  const route = fixture.routes.find(candidate => candidate.path === "/plugins/dsh-openviking-manager/api/session-toggle");
+  assert.ok(route, "the session toggle route is registered");
+  server = createServer((req, res) => route.handler(req, res));
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${server.address().port}${route.path}`;
+  const initial = await fetch(`${base}?sessionId=${sessionId}`);
+  assert.equal(initial.status, 200);
+  const value = (await initial.json()).value;
+  assert.equal(value.mode, "off");
+  assert.equal(value.available, true);
+  assert.equal(value.reason, "preferences-unavailable");
+  assert.equal(value.canRead, false);
+  assert.equal(value.canWrite, false);
+  const put = await fetch(base, {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ sessionId, mode: "full" }),
+  });
+  assert.equal(put.status, 400, "a damaged preference file refuses the write");
+  assert.equal(readFileSync(preferencesPath, "utf8"), broken, "the damaged file is never replaced by an empty root");
+});

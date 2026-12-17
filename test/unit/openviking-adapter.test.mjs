@@ -114,6 +114,21 @@ test("shared-flow candidates are selected by architecture, not their version pre
   assert.deepEqual(await resolveOpenVikingAdapter(pkg.entry), { kind: "unavailable", reason: "contract-mismatch", version: "1.0.45" });
 });
 
+test("a legacy 0.5.x runtime package is refused without importing its entry or runtime", async t => {
+  const pkg = await tempPackage(t, "0.5.44");
+  // The old layout: an entry and a runtime, but none of the shared-flow
+  // modules the contract requires. Both would throw if anything imported them.
+  globalThis.__ovmLegacyImport = false;
+  try {
+    await writeFile(join(pkg.directory, "runtime.mjs"), 'globalThis.__ovmLegacyImport = "runtime"; throw new Error("legacy runtime must not be imported");');
+    await writeFile(join(pkg.directory, "index.mjs"), 'globalThis.__ovmLegacyImport = "entry"; throw new Error("legacy entry must not be imported");');
+    assert.deepEqual(await resolveOpenVikingAdapter(pkg.entry), { kind: "unavailable", reason: "adapter-unavailable", version: "0.5.44" });
+    assert.equal(globalThis.__ovmLegacyImport, false, "the legacy entry and runtime must not be imported");
+  } finally {
+    delete globalThis.__ovmLegacyImport;
+  }
+});
+
 test("version diagnostics accept complete semver labels and reject malformed or oversized labels", async t => {
   for (const version of ["1.0.0-rc.1+build.2", "0.0.0+build.01", "1.2.3-alpha-1.0"]) {
     const pkg = await tempPackage(t, version);
@@ -176,8 +191,8 @@ test("a similarly named different module cannot claim a working gate", () => {
 });
 
 test("unavailable adapter results expose only bounded reason codes", () => {
-  const gate = installOpenVikingSessionGate(undefined, () => true, undefined, { kind: "unavailable", reason: "unsupported-version" });
-  assert.deepEqual(gate.status(), { available: false, kind: "unavailable", reason: "unsupported-version" });
+  const gate = installOpenVikingSessionGate(undefined, () => true, undefined, { kind: "unavailable", reason: "adapter-unavailable" });
+  assert.deepEqual(gate.status(), { available: false, kind: "unavailable", reason: "adapter-unavailable" });
   gate.dispose();
 });
 
