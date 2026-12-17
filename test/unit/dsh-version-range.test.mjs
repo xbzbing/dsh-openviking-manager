@@ -176,7 +176,7 @@ test("the declared range starts at the supported floor and stays open-ended", as
   const range = pkg.engines.dsh;
   const { min, max } = parseRange(range);
 
-  assert.equal(min, "0.2.2-rc.1", `"${range}" must start at the supported floor 0.2.2-rc.1`);
+  assert.equal(min, "0.2.2-rc.5", `"${range}" must start at the supported floor 0.2.2-rc.5`);
   assert.equal(
     max,
     undefined,
@@ -186,7 +186,7 @@ test("the declared range starts at the supported floor and stays open-ended", as
   // Every runtime above the floor is claimed, prereleases included; DSH matches
   // with includePrerelease, so 0.3.0-alpha.1 must satisfy the range.
   for (const version of [
-    "0.2.2-rc.1",
+    "0.2.2-rc.5",
     "0.2.2",
     "0.2.3-alpha.4",
     "0.3.0-alpha.1",
@@ -200,11 +200,19 @@ test("the declared range starts at the supported floor and stays open-ended", as
     );
   }
 
-  for (const version of ["0.2.2-alpha.1", "0.2.1", "0.1.6-alpha.2"]) {
+  for (const version of ["0.2.2-rc.4", "0.2.2-alpha.1", "0.2.1", "0.1.6-alpha.2"]) {
     assert.equal(
       satisfies(version, range),
       false,
       `"${range}" must not claim ${version}: it is below the supported floor`,
     );
   }
+});
+
+test("Node floor and CI matrix cover the supported runtimes", async () => {
+  const pkg = await manifest();
+  assert.equal(pkg.engines.node, ">=24.9.0");
+  const ci = await readFile(join(root, ".github/workflows/ci.yml"), "utf8");
+  assert.match(ci, /node:\s*\[\s*'24\.x'\s*,\s*'26\.x'\s*\]/);
+  assert.doesNotMatch(ci, /22\.x/);
 });

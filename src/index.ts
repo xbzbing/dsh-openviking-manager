@@ -6,7 +6,6 @@ import {
   endOpenVikingStep,
   isOpenVikingEnabledForActiveStep,
   isSessionOpenVikingEnabled,
-  normalizeSessionId,
 } from "./session-toggle.js";
 import { stripOpenVikingInjectedMessages } from "./ov-prestep.js";
 import { openVikingToolDenialReason } from "./ov-tool-guard.js";
@@ -192,14 +191,6 @@ export function apply(ctx: Context): void {
     host.logger?.warn?.("openviking-manager: manager preferences are unreadable; session admission stays off until the file can be read", error);
   }
   const policyFor = (id: string, event: string, subagent = false): MemoryAdmission => admission.forEvent(id, event, subagent);
-  // Legacy initialize/profile/recall share session creation and pending replay
-  // with writes, so only full admits any runtime work. Consume the same
-  // persisted/derived policy and step snapshot as flow; copying modes into the
-  // old boolean map would lose lineage.
-  const legacyCanWriteFor = (sessionId: unknown, event: string): boolean => {
-    const id = normalizeSessionId(sessionId);
-    return id ? policyFor(id, event).canWrite : !preferenceError;
-  };
   const hydrated = new Set<string>();
   const activeOfficialFiber = (): PublicFiber | undefined => {
     try {
@@ -264,11 +255,10 @@ export function apply(ctx: Context): void {
   };
   host.effect(() => () => { configuredModes.clear(); hydrated.clear(); }, "openviking-manager: release derived admission policies");
   host.effect(() => {
-    const legacy = resolvedOpenVikingAdapter.kind === "legacy";
     const gate = installOpenVikingSessionGate(
       host.registry,
-      legacy ? id => legacyCanWriteFor(id, "session/dispose") : isSessionOpenVikingEnabled,
-      legacy ? id => legacyCanWriteFor(id, "session/event") : isOpenVikingEnabledForActiveStep,
+      isSessionOpenVikingEnabled,
+      isOpenVikingEnabledForActiveStep,
       resolvedOpenVikingAdapter, flowPolicy,
     );
     noteSkippedFlow = (event, sessionId) => gate.noteSkipped(event, sessionId);

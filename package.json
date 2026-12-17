@@ -57,8 +57,8 @@
     }
   },
   "engines": {
-    "node": ">=22",
-    "dsh": ">=0.2.2-rc.1"
+    "node": ">=24.9.0",
+    "dsh": ">=0.2.2-rc.5"
   },
   "scripts": {
     "build": "node scripts/clean-lib.mjs && tsc -p tsconfig.json && tsc -p tsconfig.client.json && node scripts/build-client.mjs",
@@ -71,12 +71,12 @@
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": ">=4.0.2",
-    "@deepseek-ai/dsh-client-locale": ">=0.2.2-rc.1",
-    "@deepseek-ai/dsh-client-ui-plugin-manager": ">=0.2.2-rc.1",
-    "@deepseek-ai/dsh-client-ui-renderer": ">=0.2.2-rc.1",
-    "@deepseek-ai/dsh-client-ui-slots": ">=0.2.2-rc.1",
-    "@deepseek-ai/dsh-host-webserver": ">=0.2.2-rc.1",
-    "@openviking/dsh-memory-plugin": ">=0.5.29",
+    "@deepseek-ai/dsh-client-locale": ">=0.2.2-rc.5",
+    "@deepseek-ai/dsh-client-ui-plugin-manager": ">=0.2.2-rc.5",
+    "@deepseek-ai/dsh-client-ui-renderer": ">=0.2.2-rc.5",
+    "@deepseek-ai/dsh-client-ui-slots": ">=0.2.2-rc.5",
+    "@deepseek-ai/dsh-host-webserver": ">=0.2.2-rc.5",
+    "@openviking/dsh-memory-plugin": ">=1.0.0",
     "react": "^18.3.1 || ^19.3.1"
   },
   "peerDependenciesMeta": {

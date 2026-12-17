@@ -3,7 +3,7 @@
  * This is the public seam those releases describe for other DSH UI or policy
  * plugins: the official store owns enforcement, while this manager supplies
  * the per-session choice. Older official releases have no such service and
- * stay on the contract-bounded shared-flow / legacy gates.
+ * stay on the contract-bounded shared-flow gate.
  *
  * The service is read structurally: no import from the official package, so a
  * missing or older plugin never fails this module's load. */
