@@ -32,6 +32,8 @@ DSH 能提供正式 subagent 身份与部分任务来源，但没有统一的“
 
 2026-12-08 补充（取代上面的三形状契约）：只读档被移除后，管理器不再为「保留读取、禁止写入」单独绑定官方的纯 profile/原生 recall，也不再需要冻结整个消费图。契约收敛为最小断言：入口 `index.mjs` 仍从 `shared/flow/index.mjs` 导入并调用 `runStage`，且不直接调用 stage 函数或导入 stage 实现；`host.mjs` 默认导出带 `read` 函数；`shared/flow/index.mjs` 调用 `host.read(...)` 且 `read.skip` 阻止后续 `sessionStart` / `promptSubmit` / `sessionCompacted` / `capture`。仍用 acorn 做非执行结构核验，仍不读版本号、不做版本白名单；`inline-resume` / `fact-resume` / `compacted-stage` 与 `openviking-read-bindings.ts`、`openviking-native-read.ts` 一并退役。契约失配时只让会话门报告不可用（`available === false`、PUT 409），配置面的官方 schema 读取与 MCP 四档继续可用：配置绑定不再要求 `plugin === resolvedOpenVikingAdapter.plugin`，官方 schema 读不到时退回内置已知键集。取舍是放弃「只读」这一用户可见档位，换取官方升级不再因无关内部语法变化打断管理器。
 
+2026-12-17 补充：官方 1.0.8 新增公开的 `openvikingMemory` Cordis 会话策略服务（`normal` / `read-only` / `off`，沿 `parentSession` 继承，`registerPolicyResolver` 供持久化策略来源接入）。管理器以它为首选会话策略通道：通过可选 `inject` 接入，只在提供该服务的活 fiber 的 `provisions` 属于已审计 official adapter 时接纳（legacy 或第三方同名服务保持原有契约/legacy 路径）；注册 resolver 把 full / off 映射为 normal / off，在 step 快照、设置保存、live 启动/结束和服务替换后，通过再次注册同一个 resolver 触发官方重算并刷新 live agent 的工具限制，不改写共享 override 表。官方 policy 是会话级且在 `runStage` 前读取，无法直接表达 manager 的逐事件语义：因此仅在实时准入（启动/结束）与当前 step 快照都为 off 时返回 off，两者不一致时保持 normal，并让事件感知的契约门按事件决定（off 早于 `host.read` 时则用 `noteSkipped` 补记 flow gate 的上下文刷新记号）。官方原生 off 还会屏蔽 OpenViking MCP 工具、skills 与 URI guard，并在 pre-step 清理已注入的上下文。1.0.8 服务在场时，管理器准入也沿任意 `parentSession` 继承 off（包括 fork），与服务行为一致；旧版本以及与 legacy/旧 shared-flow 的契约门保持兼容。管理器不重新开放 `read-only` 会话档。验证基线新增 SHA-512 校验的 1.0.8 真实产物，保留 1.0.0 / 1.0.1 / 1.0.2 与 legacy 基线。
+
 ### 2. 分离读取与新增写入
 
 | 对象/模式 | 默认行为 |
@@ -95,4 +97,4 @@ commit-tuning     docs/local/specs/commit-tuning.md
 - 先补失败测试，再实现薄切片；完整门禁、产物核验和独立评审通过后才交付升级包，不通过删除或跳过测试降低标准。
 - 个人精选片段不在本轮范围。不修改服务器或数据，不自动安装真实 profile，不推送或发布；这些操作需要各自明确授权。
 - ADR 记录已确认决策，不等于代码或真实运行态已经升级；现行实现的限制仍须准确展示。
-- 最小契约是整体而非逐文件的：重新审计要覆盖入口 `index.mjs` 经 `runStage` 派发且不绕开 skip join、`host.mjs` 的默认导出 `read` 与 flow 的 `host.read` / `read.skip` 守卫；三个已发布 tarball 各自钉死 SHA-512，删掉 `read`、把 `host.read` 换成别的对象、把 `read.skip` 变成死读取、反转或绕过 skip 守卫、让入口直接调用 stage 都由 `openviking-flow-contract` / `openviking-flow-architectures` 固定为不可用；真实官方 flow 集成同时覆盖 1.0.0 / 1.0.1 / 1.0.2。
+- 最小契约是整体而非逐文件的：重新审计要覆盖入口 `index.mjs` 经 `runStage` 派发且不绕开 skip join、`host.mjs` 的默认导出 `read` 与 flow 的 `host.read` / `read.skip` 守卫；已发布 tarball 各自钉死 SHA-512，删掉 `read`、把 `host.read` 换成别的对象、把 `read.skip` 变成死读取、反转或绕过 skip 守卫、让入口直接调用 stage 都由 `openviking-flow-contract` / `openviking-flow-architectures` 固定为不可用；真实官方 flow 集成同时覆盖 1.0.0 / 1.0.1 / 1.0.2 / 1.0.8。
