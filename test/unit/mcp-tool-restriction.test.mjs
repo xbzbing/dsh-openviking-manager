@@ -183,3 +183,62 @@ test("a failing scope is reported once and retried by the next sync", () => {
   assert.equal(errors.length, 1, "one report per agent until it succeeds");
   restriction.dispose();
 });
+
+test("an off layer keeps tools hidden when getAll excludes its own deny", () => {
+  let mode = "off";
+  let deny = new Set();
+  const names = [REMEMBER, SEARCH, WRITE];
+  const filters = [];
+  const agent = {
+    id: "agent-off-self-filtering",
+    ctx: { tools: {
+      getAll: () => names.filter((name) => !deny.has(name)).map((name) => ({ name })),
+      restrict(filter) {
+        const previous = deny;
+        deny = new Set([...deny, ...filter.deny]);
+        filters.push(filter);
+        return () => { deny = previous; };
+      },
+    } },
+  };
+  const restriction = new McpToolRestriction({ mode: () => mode });
+  restriction.remember(agent);
+  assert.deepEqual(filters[0], { deny: [REMEMBER, SEARCH, WRITE] });
+
+  // Leaving and re-entering off must not expose tools hidden by the earlier
+  // layer just because getAll can no longer see them.
+  mode = "read-only";
+  restriction.sync();
+  mode = "off";
+  restriction.sync();
+  for (const name of names) assert.ok(filters.at(-1).deny.includes(name), name);
+  for (const name of names) assert.ok(deny.has(name), name);
+  restriction.dispose();
+});
+
+test("off includes names hidden by the restriction it replaces", () => {
+  let mode = "read-only";
+  let deny = new Set();
+  const names = [REMEMBER, SEARCH, WRITE];
+  const filters = [];
+  const agent = {
+    id: "agent-off-after-read-only",
+    ctx: { tools: {
+      getAll: () => names.filter((name) => !deny.has(name)).map((name) => ({ name })),
+      restrict(filter) {
+        const previous = deny;
+        deny = new Set([...deny, ...filter.deny]);
+        filters.push(filter);
+        return () => { deny = previous; };
+      },
+    } },
+  };
+  const restriction = new McpToolRestriction({ mode: () => mode });
+  restriction.remember(agent);
+  assert.equal(filters[0].deny.includes(SEARCH), false);
+  mode = "off";
+  restriction.sync();
+  for (const name of names) assert.ok(filters.at(-1).deny.includes(name), name);
+  for (const name of names) assert.ok(deny.has(name), name);
+  restriction.dispose();
+});

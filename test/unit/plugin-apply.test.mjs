@@ -111,7 +111,7 @@ function policyService() {
   return service;
 }
 
-test("the installed official 1.0.0 adapter is resolvable; missing peers must fail", () => {
+test("the installed official 1.0.8 adapter is resolvable; missing peers must fail", () => {
   assert.equal(resolvedOpenVikingAdapter.kind, "flow");
   assert.equal(typeof resolvedOpenVikingAdapter.host.read, "function");
 });
@@ -495,6 +495,15 @@ test("the 1.0.8 policy service receives manager admission and becomes the gate",
     assert.ok(fixture.injections.some(entry => entry.deps.includes("openvikingMemory")));
     fixture.activateService("openvikingMemory", service);
     assert.deepEqual(getSessionGateStatus(), { available: true, kind: "policy" });
+    const wrappedRead = resolvedOpenVikingAdapter.host.read;
+    resolvedOpenVikingAdapter.host.read = () => ({});
+    try {
+      assert.deepEqual(getSessionGateStatus(), { available: false, kind: "unavailable", reason: "adapter-replaced" },
+        "policy cannot claim availability when its event-sensitive flow fallback was replaced");
+    } finally {
+      resolvedOpenVikingAdapter.host.read = wrappedRead;
+    }
+    assert.deepEqual(getSessionGateStatus(), { available: true, kind: "policy" });
     assert.equal(service.resolvers.size, 1);
     assert.equal(service.calls.filter(([kind]) => kind === "set" || kind === "clear").length, 0);
     const [resolver] = [...service.resolvers];
@@ -562,5 +571,40 @@ test("a same-shaped service that is not provided by the official fiber is ignore
   } finally {
     fixture.dispose();
     setOpenVikingEnabled(id, true);
+  }
+});
+
+test("a scheduled off step reaches official policy before the host captures tools", () => {
+  const id = "apply-claimed-step";
+  setOpenVikingEnabled(id, true);
+  const preferencesPath = join(dshHome, "plugin-data", "dsh-openviking-manager", "preferences.json");
+  mkdirSync(dirname(preferencesPath), { recursive: true });
+  writeFileSync(preferencesPath, JSON.stringify({ automationMode: "off", mcpTools: "no-remember" }), "utf8");
+  const fixture = createHost();
+  const service = policyService();
+  try {
+    const officialFiber = { state: 2, provisions: new Set([{ name: "openvikingMemory", value: service }]) };
+    const runtime = { name: "openviking-memory", fibers: new Set([officialFiber]) };
+    fixture.host.registry = {
+      get: key => (key === resolvedOpenVikingAdapter.plugin ? runtime : undefined),
+      forEach: visit => visit(runtime),
+    };
+    apply(fixture.host);
+    fixture.activateService("openvikingMemory", service);
+    fixture.handlers.get("session/created")({ id });
+    fixture.handlers.get("session/event")({ id }, {
+      type: "agent/inbox/spliced",
+      data: { target: "next-turn", inserted: [{ id: "task", source: { kind: "schedule" } }] },
+    });
+    const claimed = fixture.handlers.get("agent/inbox/claimed");
+    assert.equal(typeof claimed, "function");
+    claimed({ agent: { id, session: { id } }, message: { id: "task", source: { kind: "schedule" } }, turn: 1 });
+    const [resolver] = [...service.resolvers];
+    assert.equal(resolver(id), "off", "the official restriction is updated before ToolStep.capture");
+    assert.ok(service.registrations >= 2, "the policy change was broadcast");
+  } finally {
+    fixture.dispose();
+    setOpenVikingEnabled(id, true);
+    rmSync(preferencesPath, { force: true });
   }
 });

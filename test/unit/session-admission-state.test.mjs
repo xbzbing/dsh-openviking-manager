@@ -210,3 +210,44 @@ test("a fork's own off does not hide a later parent off while its old step is st
   assert.equal(policy.forEvent("fork", "agent/pre-step").mode, "off",
     "the fork's own earlier off must not mask the parent off the official store still inherits");
 });
+
+test("official inheritance follows effective restricted ancestor policy, including step disagreement", () => {
+  let defaults = { subagent: "full", automation: "full" };
+  const policy = new SessionAdmissionRegistry(undefined, undefined, undefined, () => defaults, () => true);
+  policy.observeSession({ id: "root", header: { origin: "subagent" } });
+  policy.observeSession({ id: "fork", header: { origin: "side", parentSession: "root" } });
+  assert.equal(policy.beginStep("root", [human("h")]).mode, "full");
+  defaults = { subagent: "off", automation: "off" };
+  assert.equal(policy.live("fork").mode, "full", "the official ancestor policy remains normal during a full step");
+  policy.endStep("root");
+  assert.equal(policy.live("fork").mode, "off");
+  defaults = { subagent: "full", automation: "off" };
+  policy.observeSession({ id: "root", header: {} });
+  policy.observeSplice("root", "next-turn", [schedule("task")]);
+  assert.equal(policy.beginStep("root", [schedule("task")]).mode, "off");
+  assert.equal(policy.live("fork").mode, "off");
+  defaults = { subagent: "full", automation: "full" };
+  assert.equal(policy.live("fork").mode, "full", "an off snapshot alone is not official off");
+});
+
+test("known subagent preserves its full step on its own off but obeys a later parent off", () => {
+  const policy = new SessionAdmissionRegistry();
+  policy.observeSession({ id: "child", header: { origin: "subagent", parentSession: "parent" } });
+  assert.equal(policy.beginStep("child", [human("h")]).mode, "full");
+  policy.setMode("child", "off");
+  assert.equal(policy.forEvent("child", "agent/pre-step", true).mode, "full");
+  policy.observeSession({ id: "parent", header: {} });
+  policy.setMode("parent", "off");
+  assert.equal(policy.forEvent("child", "agent/pre-step", true).mode, "off");
+});
+
+test("an explicit parent off tightens a fork even while the parent step is full", () => {
+  const enabled = new Set(["parent", "fork"]);
+  const policy = new SessionAdmissionRegistry(id => enabled.has(id), undefined, undefined, undefined, () => true);
+  policy.observeSession({ id: "parent", header: {} });
+  policy.observeSession({ id: "fork", header: { origin: "side", parentSession: "parent" } });
+  assert.equal(policy.beginStep("parent", [human("h")]).mode, "full");
+  assert.equal(policy.beginStep("fork", [human("f")]).mode, "full");
+  enabled.delete("parent");
+  assert.equal(policy.forEvent("fork", "agent/pre-step").mode, "off");
+});

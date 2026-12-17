@@ -174,14 +174,30 @@ export class SessionAdmissionRegistry {
     const visited = new Set<string>();
     let current = this.states.get(id);
     let currentId = id;
-    const inherits = () => subagent || current?.origin === "subagent" || this.inheritAcrossParentSessions();
+    const official = this.inheritAcrossParentSessions();
+    const defaults = official ? this.restricted() : undefined;
+    const inherits = () => subagent || current?.origin === "subagent" || official;
     while (current && inherits() && current.parent) {
       if (visited.has(currentId)) return true;
       visited.add(currentId);
       const parent = current.parent;
-      if (!this.enabled(parent) || (this.states.get(parent)?.requested ?? this.selected(parent)) === "off") return true;
+      const parentState = this.states.get(parent);
+      if (official) {
+        const own = resolveMemoryAdmission({
+          enabled: this.enabled(parent),
+          requestedMode: parentState?.requested ?? this.selected(parent),
+          origin: parentState?.origin,
+          automation: parentState?.automation,
+        }, defaults);
+        // Explicit user/lineage off is live immediately. Defaults only count
+        // when the ancestor's live and current-step decisions agree, matching
+        // the official resolver's conservative snapshot handling.
+        if (own.reason === "user" || own.reason === "parent-task") return true;
+        const step = this.steps.get(parent);
+        if (own.mode === "off" && (!step || step.mode === "off")) return true;
+      } else if (!this.enabled(parent) || (parentState?.requested ?? this.selected(parent)) === "off") return true;
       currentId = parent;
-      current = this.states.get(parent);
+      current = parentState;
       subagent = false;
     }
     return false;
@@ -203,7 +219,10 @@ export class SessionAdmissionRegistry {
     // itself reports "user" even when a parent is also off, so asking whether
     // the parent chain is closed must be independent of that reason.
     const closedParent = this.parentIsOff(id, subagent || this.states.get(id)?.origin === "subagent");
-    const tightenedByLineage = subagent || this.states.get(id)?.origin === "subagent" || closedParent;
+    const lateSubagent = subagent && this.states.get(id)?.origin !== "subagent";
+    const lateDefaultOff = lateSubagent && this.restricted().subagent === "off"
+      && (this.states.get(id)?.requested ?? this.selected(id)) !== "off" && this.enabled(id);
+    const tightenedByLineage = closedParent || lateDefaultOff;
     if (step && tightenedByLineage && step.mode !== "off" && live.mode === "off") return live;
     return step ?? live;
   }

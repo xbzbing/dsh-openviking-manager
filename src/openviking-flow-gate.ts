@@ -41,6 +41,29 @@ interface SharedGate {
 }
 
 const installed = new WeakMap<FlowHost, SharedGate>();
+interface SharedPolicy {
+  modeForEvent?: FlowPolicy["modeForEvent"];
+  policy?: FlowPolicy;
+}
+const sharedPolicies = new WeakMap<FlowHost, SharedPolicy>();
+
+/** The manager fiber may be reapplied while an official provider is still
+ * unloading and its delayed flow gate still owns the wrapper. A stable policy
+ * object lets the new manager join that wrapper instead of treating the
+ * reapply as a conflicting owner. */
+export function sharedFlowPolicy(host: FlowHost, resolve: FlowPolicy["modeForEvent"]): FlowPolicy {
+  let state = sharedPolicies.get(host);
+  if (!state) {
+    state = {};
+    sharedPolicies.set(host, state);
+  }
+  state.modeForEvent = resolve;
+  state.policy ??= {
+    modeForEvent: (sessionId, event, payload) => state.modeForEvent?.(sessionId, event, payload) ?? "full",
+  };
+  return state.policy;
+}
+
 
 /** Snapshot policy before the flow takes a lock or queues a request. A refresh
  * token is only an input to the official flow: it owns profile construction,

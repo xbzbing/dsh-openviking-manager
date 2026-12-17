@@ -95,6 +95,18 @@ test("syncAll also covers live ids known only to the caller, and forget drops tr
   assert.equal(service.registrations, 3, "only the remembered live-b gets a fresh broadcast");
 });
 
+test("forget stops resolving and notifying a removed session", () => {
+  const service = fakeService();
+  const modes = new Map([["live-a", "off"]]);
+  const gate = installOfficialPolicyGate(service, id => modes.get(id) ?? "normal");
+  gate.syncAll(["live-a"]);
+  assert.equal(service.registrations, 2);
+  modes.set("live-a", "normal");
+  gate.forget("live-a");
+  gate.syncAll();
+  assert.equal(service.registrations, 2, "the forgotten session cannot trigger a notification");
+});
+
 test("dispose unregisters and never clears another plugin's overrides", () => {
   const service = fakeService();
   service.overrides.set("s1", "off");
@@ -139,9 +151,10 @@ test("works with the real 1.0.8 store without clearing another plugin's override
 test("only a provision of the audited official plugin fiber proves policy provider identity", () => {
   const service = { registerPolicyResolver: () => () => {} };
   const plugin = { name: "openviking-memory" };
-  const runtime = { fibers: new Set([{ provisions: new Set([{ name: "openvikingMemory", value: service }]) }]) };
+  const runtime = { fibers: new Set([{ state: 2, provisions: new Set([{ name: "openvikingMemory", value: service }]) }]) };
   const registry = { get: key => (key === plugin ? runtime : undefined) };
   assert.equal(isAuditedPolicyProvider(registry, plugin, service), true);
+  assert.equal(isAuditedPolicyProvider({ get: () => ({ fibers: new Set([{ state: 5, provisions: new Set([{ name: "openvikingMemory", value: service }]) }]) }) }, plugin, service), false, "an unloading fiber is not an active provider");
   assert.equal(isAuditedPolicyProvider(registry, plugin, { ...service }), false, "a same-shaped object is not the provided service");
   assert.equal(isAuditedPolicyProvider(undefined, plugin, service), false);
   assert.equal(isAuditedPolicyProvider(registry, {}, service), false);

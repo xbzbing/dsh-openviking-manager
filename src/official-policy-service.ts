@@ -46,21 +46,31 @@ export interface PolicyProviderRegistry {
   get?(plugin: unknown): { fibers?: unknown } | undefined;
 }
 
+export interface AuditedPolicyFiber {
+  state?: number;
+  provisions?: Iterable<{ name?: unknown; value?: unknown }>;
+}
+
 /** Whether `service` was actually provided by a fiber of the audited official
  * adapter (not merely a same-named object from another plugin). The registry is
  * the Cordis one the manager already reads for the session gate. */
-export function isAuditedPolicyProvider(registry: PolicyProviderRegistry | undefined, plugin: unknown, service: unknown): boolean {
+export function findAuditedPolicyFiber(registry: PolicyProviderRegistry | undefined, plugin: unknown, service: unknown): AuditedPolicyFiber | undefined {
   try {
     const runtime = registry?.get?.(plugin);
     const fibers = runtime?.fibers;
-    if (!fibers || typeof (fibers as Iterable<unknown>)[Symbol.iterator] !== "function") return false;
-    for (const fiber of fibers as Iterable<{ provisions?: Iterable<{ name?: unknown; value?: unknown }> }>) {
+    if (!fibers || typeof (fibers as Iterable<unknown>)[Symbol.iterator] !== "function") return undefined;
+    for (const fiber of fibers as Iterable<AuditedPolicyFiber>) {
+      if (fiber?.state !== 2) continue;
       for (const provision of fiber?.provisions ?? []) {
-        if (provision?.name === "openvikingMemory" && provision?.value === service) return true;
+        if (provision?.name === "openvikingMemory" && provision?.value === service) return fiber;
       }
     }
   } catch { /* unstable registry: never trust an unproven provider */ }
-  return false;
+  return undefined;
+}
+
+export function isAuditedPolicyProvider(registry: PolicyProviderRegistry | undefined, plugin: unknown, service: unknown): boolean {
+  return findAuditedPolicyFiber(registry, plugin, service) !== undefined;
 }
 
 function normalizeMode(value: unknown): OfficialPolicyMode {
@@ -124,7 +134,8 @@ export function installOfficialPolicyGate(service: unknown, resolve: OfficialPol
         const mode = changedMode(id);
         if (mode !== undefined) changes.set(id, mode);
       }
-      commit(changes);
+      if (changes.size > 0) commit(changes);
+      else if (known.size > 0) notify();
     },
     forget(sessionId) {
       known.delete(sessionId);
