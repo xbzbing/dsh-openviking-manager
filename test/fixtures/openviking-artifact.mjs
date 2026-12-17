@@ -28,6 +28,10 @@ const ARTIFACTS = {
     url: "https://registry.npmjs.org/@openviking/dsh-memory-plugin/-/dsh-memory-plugin-1.0.2.tgz",
     integrity: "6Ps0nb62uqzLug3asZ8we/MoZnTy1VCXbP06dsgOTzCUIkzD/q9Rqn+cSI1tXdWrNHANfEfoaj4PKofEteh3rQ==",
   },
+  "1.0.8": {
+    url: "https://registry.npmjs.org/@openviking/dsh-memory-plugin/-/dsh-memory-plugin-1.0.8.tgz",
+    integrity: "fpJ2rV8s7mQ9IvyS8KPdTspER/kO3pNYBGhUlhCtIyqXGPlkkb1UJ7840p8b/MaF+kRKM0IE6POiDWnLI8aKSw==",
+  },
 };
 
 /** `OPENVIKING_FLOW_TGZ_<version with dots as underscores>` overrides the

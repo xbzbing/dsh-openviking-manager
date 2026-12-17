@@ -47,6 +47,11 @@ export class McpToolRestriction {
   private readonly disposers = new Map<string, () => void>();
   /** Normalized deny set currently installed per agent; absent means no layer. */
   private readonly appliedDeny = new Map<string, string>();
+  /** OpenViking names observed while this agent was restricted. `getAll()`
+   * excludes names hidden by an installed layer, so remember them across
+   * level changes; otherwise off -> read-only -> off would lose the read
+   * tools that only the first off snapshot could see. */
+  private readonly offDeny = new Map<string, Set<string>>();
   private readonly pending = new Set<string>();
   private readonly reported = new Set<string>();
 
@@ -64,6 +69,7 @@ export class McpToolRestriction {
     this.tracked.delete(id);
     this.disposers.delete(id);
     this.appliedDeny.delete(id);
+    this.offDeny.delete(id);
     this.reported.delete(id);
   }
 
@@ -85,6 +91,7 @@ export class McpToolRestriction {
     for (const agent of [...this.tracked.values()]) this.lift(agent);
     this.tracked.clear();
     this.appliedDeny.clear();
+    this.offDeny.clear();
     this.reported.clear();
   }
 
@@ -100,7 +107,15 @@ export class McpToolRestriction {
         // A failed snapshot must not lift a live `off` layer: keep it and
         // retry on the next sync instead of exposing the whole surface.
         if (available === undefined) return;
-        deny = openVikingDenyList(mode, available);
+        const accumulated = this.offDeny.get(agent.id) ?? new Set<string>();
+        // Seed from the currently installed layer before it is lifted: a
+        // read-only or no-remember layer already hid some names from getAll.
+        for (const name of (this.appliedDeny.get(agent.id) ?? "").split("\n")) {
+          if (name) accumulated.add(name);
+        }
+        for (const name of openVikingDenyList(mode, available)) accumulated.add(name);
+        this.offDeny.set(agent.id, accumulated);
+        deny = [...accumulated];
       } else if (mode !== "all") {
         deny = openVikingDenyList(mode);
       }

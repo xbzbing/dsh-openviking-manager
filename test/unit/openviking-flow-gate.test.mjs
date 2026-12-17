@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { wrapOpenVikingFlow } from "../../lib/openviking-flow-gate.js";
+import { sharedFlowPolicy, wrapOpenVikingFlow } from "../../lib/openviking-flow-gate.js";
 
 function fixture() {
   const live = new Map();
@@ -96,6 +96,22 @@ test("multiple owners share a wrapper and only the last owner restores it", () =
   assert.equal(f.host.read, f.original, "dispose is idempotent");
 });
 
+test("a manager reapply can join a delayed wrapper with its new policy", () => {
+  const host = { read(event, payload) { return { sessionId: payload.session_id }; } };
+  const live = () => true;
+  const step = () => true;
+  const firstPolicy = sharedFlowPolicy(host, () => "off");
+  const first = wrapOpenVikingFlow(host, live, step, firstPolicy);
+  const secondPolicy = sharedFlowPolicy(host, () => "full");
+  assert.equal(firstPolicy, secondPolicy, "the policy identity survives reapply");
+  const second = wrapOpenVikingFlow(host, live, step, secondPolicy);
+  assert.equal(host.read("agent/pre-step", { session_id: "s" }).skip, undefined);
+  first.dispose();
+  assert.equal(host.read("agent/pre-step", { session_id: "s" }).skip, undefined,
+    "the old delayed owner cannot remove the new owner's wrapper");
+  second.dispose();
+});
+
 test("external replacement is detected and cleanup never clobbers it", () => {
   const f = fixture();
   const replacement = () => ({});
@@ -103,4 +119,25 @@ test("external replacement is detected and cleanup never clobbers it", () => {
   assert.equal(f.gate.isInstalled(), false);
   f.gate.dispose();
   assert.equal(f.host.read, replacement);
+});
+
+test("noteSkipped mirrors the flow bookkeeping when official policy short-circuits before read", () => {
+  const f = fixture();
+  try {
+    f.live.set("s", false);
+    f.gate.noteSkipped("agent/created", "s");
+    f.live.set("s", true);
+    const afterStart = f.host.read("agent/pre-step", { session_id: "s" });
+    assert.equal(typeof afterStart.compaction, "string");
+
+    f.gate.noteSkipped("compaction/start", "s");
+    const afterCompact = f.host.read("agent/pre-step", { session_id: "s" });
+    assert.equal(typeof afterCompact.compaction, "string");
+    assert.notEqual(afterCompact.compaction, afterStart.compaction);
+
+    f.gate.noteSkipped("session/dispose", "s");
+    const afterDispose = f.host.read("agent/pre-step", { session_id: "s" });
+    assert.equal(typeof afterDispose.compaction, "string");
+    assert.notEqual(afterDispose.compaction, afterCompact.compaction);
+  } finally { f.gate.dispose(); }
 });

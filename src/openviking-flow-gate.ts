@@ -16,6 +16,11 @@ export interface FlowHost {
 export interface FlowGate {
   isInstalled(): boolean;
   dispose(): void;
+  /** Record the context bookkeeping a skipped flow event would have done.
+   * When the official 1.0.8+ policy service short-circuits before `host.read`,
+   * the wrapper never sees that event; the manager mirrors the few state
+   * updates needed so a later admitted prompt still refreshes the profile. */
+  noteSkipped(event: string, sessionId: string): void;
 }
 
 export interface FlowPolicy {
@@ -31,10 +36,34 @@ interface SharedGate {
   live: GateSessionEnabled;
   step: GateSessionEnabled;
   policy: FlowPolicy | undefined;
+  contexts: Map<string, string | null>;
   owners: number;
 }
 
 const installed = new WeakMap<FlowHost, SharedGate>();
+interface SharedPolicy {
+  modeForEvent?: FlowPolicy["modeForEvent"];
+  policy?: FlowPolicy;
+}
+const sharedPolicies = new WeakMap<FlowHost, SharedPolicy>();
+
+/** The manager fiber may be reapplied while an official provider is still
+ * unloading and its delayed flow gate still owns the wrapper. A stable policy
+ * object lets the new manager join that wrapper instead of treating the
+ * reapply as a conflicting owner. */
+export function sharedFlowPolicy(host: FlowHost, resolve: FlowPolicy["modeForEvent"]): FlowPolicy {
+  let state = sharedPolicies.get(host);
+  if (!state) {
+    state = {};
+    sharedPolicies.set(host, state);
+  }
+  state.modeForEvent = resolve;
+  state.policy ??= {
+    modeForEvent: (sessionId, event, payload) => state.modeForEvent?.(sessionId, event, payload) ?? "full",
+  };
+  return state.policy;
+}
+
 
 /** Snapshot policy before the flow takes a lock or queues a request. A refresh
  * token is only an input to the official flow: it owns profile construction,
@@ -82,7 +111,7 @@ export function wrapOpenVikingFlow(
       return refresh ? { ...read, compaction: refresh } : read;
     };
     host.read = wrapper;
-    shared = { original, wrapper, live: isEnabled, step: isEnabledForStep, policy, owners: 0 };
+    shared = { original, wrapper, live: isEnabled, step: isEnabledForStep, policy, contexts, owners: 0 };
     installed.set(host, shared);
   }
   shared.owners += 1;
@@ -90,6 +119,14 @@ export function wrapOpenVikingFlow(
   let disposed = false;
   return {
     isInstalled: () => !disposed && host.read === owned.wrapper,
+    noteSkipped(event, sessionId) {
+      if (!sessionId) return;
+      // Same bookkeeping the wrapper's skipped branches perform. A skipped
+      // compaction or start leaves an outstanding refresh for the next
+      // admitted prompt; a skipped dispose releases the session's state.
+      if (event === "agent/created" || event === "compaction/start") owned.contexts.set(sessionId, randomUUID());
+      else if (event === "session/dispose") owned.contexts.delete(sessionId);
+    },
     dispose() {
       if (disposed) return;
       disposed = true;

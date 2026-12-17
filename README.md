@@ -48,8 +48,8 @@ dsh plugin --profile web add https://github.com/xbzbing/dsh-openviking-manager/r
 - **连接配置**：读取、导入并原子更新 `ovcli.conf`，验证 `/health`、`/ready` 与用户身份；已有 `user_key` 只显示掩码，不回传明文。
 - **配置诊断**：检查 JSON 格式与文件权限，可一键修复；读取本机 `ov.conf` 的认证模式等非敏感状态，`ovcli.conf` 始终优先。
 - **账号恢复**：临时用 `root_api_key` 调用官方 Admin API 列出账号/用户、创建账号或用户、重新生成用户 Key，用完即清空，不写入任何文件。
-- **会话记忆模式**：输入框左侧一个「OpenViking」胶囊，形状表示模式（实心圆=读写、灰色短横=关闭、虚线环=未知），点开是二选一菜单。普通会话、项目子代理与已确认自动化批次默认都是读写；可在「受限会话」里把子代理或自动化改成关闭。父会话关闭时子代理一并关闭。显式关闭持久保存，选择读写是恢复自动规则。历史 `read-only` 偏好在升级后按读写处理（会重新允许写入与提交），如需继续禁止写入请选择关闭。
-- **关闭边界**：关闭档让官方 flow 在该会话的启动、prompt、捕获与压缩阶段都收到 `read.skip`，不再读取或写入记忆；旧 runtime 则整体短路。已发出的在途或排队请求不会撤回。MCP 工具另有四档，不随会话开关自动改变。
+- **会话记忆模式**：输入框左侧一个「OpenViking」胶囊，形状表示模式（实心圆=读写、灰色短横=关闭、虚线环=未知），点开是二选一菜单。普通会话、项目子代理与已确认自动化批次默认都是读写；可在「受限会话」里把子代理或自动化改成关闭。父会话关闭时子代理一并关闭；1.0.8+ 官方策略服务在场时也沿 `parentSession` 对 fork 生效。显式关闭持久保存，选择读写是恢复自动规则。历史 `read-only` 偏好在升级后按读写处理（会重新允许写入与提交），如需继续禁止写入请选择关闭。
+- **关闭边界**：关闭档会让官方流程在该会话的启动、prompt、捕获与压缩阶段停止读取或写入记忆：1.0.8+ 在 live 与 step 判定都为关闭时交给官方 `openvikingMemory` 策略服务按 `off` 原生短路（同时屏蔽 OpenViking 工具、skills 与 URI 提示）；两者分歧或旧版本上继续由本插件的事件感知门（`read.skip` 或旧 runtime 整体短路）处理。已发出的在途或排队请求不会撤回。MCP 工具另有四档，不随会话开关自动改变。
 - **MCP 工具四档**：全开 / 摘除 remember（默认）/ 只读 / 全关，从每个会话的模型可见工具列表移除，而不是调用后拒绝。只读档摘除本版已知写工具（remember、write、edit、forget、add_resource、add_skill、set_acl、privacy_upsert、cancel_watch、invoke_mcp_tool），服务端以后新增的写工具需发版补齐。四档都只影响模型手动调用——**长期记忆不依赖 MCP**：捕获、提交与召回都是 HTTP。
 - **项目记忆隔离**：开关写 `plugin.dsh.recallPeerScope`，打开时只召回本项目；关闭写 `all`，回到官方的本项目优先、跨项目降权。peer 由官方按会话所在 workspace 的 git 身份（远端优先、无远端用仓库根）推导，同一项目跨 agent、跨机器、跨 clone/worktree 共享，不同项目互相隔离。
 - **项目隔离规则**：在「Memory isolation rule」卡片选择哪些目录算同一项目，默认「仓库优先，其次目录」，也可切回官方 `git` 预设。仓库自己声明了 `peer.source` 时卡片只读并标明来源。
@@ -72,15 +72,18 @@ dsh plugin --profile web add https://github.com/xbzbing/dsh-openviking-manager/r
 
 | 官方架构 | 适配方式 | 能力边界 |
 | --- | --- | --- |
-| shared-flow（真实 1.0.0 / 1.0.1 / 1.0.2 已验证） | 最小非执行契约 + 实例身份 | 通过核验即可用 full / off |
+| shared-flow 1.0.8+（真实 1.0.8 已验证） | 官方 `openvikingMemory` 会话策略服务 + 原契约兜底 | full / off；官方原生 `off` 同时屏蔽工具、skills 与 URI 提示 |
+| shared-flow 1.0.0–1.0.7（真实 1.0.0 / 1.0.1 / 1.0.2 已验证） | 最小非执行契约 + 实例身份 | 通过核验即可用 full / off |
 | 旧 runtime 0.5.29–0.5.44 | 完整 runtime 接口门 | full 正常、off 全关 |
 | 其他架构或不匹配产物 | 拒绝接纳 | 显示不可用，PUT 409 且不落模式状态 |
 
-会话门是已批准的内部兼容缝隙，不是官方公开 API。契约只核验三件事：官方入口 `index.mjs` 仍通过 `runStage` 派发事件且不绕开 skip join，`host.mjs` 的默认导出带 `read` 函数，`shared/flow/index.mjs` 调用 `host.read(...)` 且 `read.skip` 会挡住后续 stage；不读版本号、不做版本白名单。契约或 Cordis 回调身份失配时会话门报告不可用、PUT 返回 409，但配置页与 MCP 四档仍然可用；焦点返回时重新核对。
+1.0.8 起，官方提供正式的 `openvikingMemory` 会话策略服务；管理器只在提供该服务的活 fiber 属于已审计的官方适配器时通过可选服务注入接入，注册持久化 resolver 把 full / off 分别映射为 `normal` / `off`，并在 step 快照、设置保存和服务替换时通过再次注册同一 resolver 触发官方重算，不写入共享的 override 表。官方策略是会话级且先于 flow 执行：只有当实时准入（启动/结束）与当前 step 快照都关闭时才下发 `off`；两者分歧时官方保持 `normal`，由事件感知的契约门按事件决定，从而保留 live/snapshot 语义。服务在场时，管理器准入也按官方规则沿任意 `parentSession` 继承 off（包括 fork）；旧版本以及服务缺席时仍按原 subagent lineage 规则，契约门也继续保留为兜底。会话档位仍是 full / off，不开放官方额外的 `read-only` 档。
 
-启动与结束按实时准入；prompt、捕获与压缩使用当前 step 快照，中途切换不改变已获准的 step，也不撤销旧队列。官方 flow 自己负责 profile 构建、hook-state 与失败重试，本插件只包一层 `read`。
+对于没有该服务的旧版本，会话门仍是已批准的内部兼容缝隙，不是官方公开 API。契约只核验三件事：官方入口 `index.mjs` 仍通过 `runStage` 派发事件且不绕开 skip join，`host.mjs` 的默认导出带 `read` 函数，`shared/flow/index.mjs` 调用 `host.read(...)` 且 `read.skip` 会挡住后续 stage；不读版本号、不做版本白名单。契约或 Cordis 回调身份失配时会话门报告不可用、PUT 返回 409，但配置页与 MCP 四档仍然可用；焦点返回时重新核对。
 
-隔离测试使用真实官方 flow/entry 与临时状态目录，1.0.0 / 1.0.1 / 1.0.2 与 legacy tarball 均校验 SHA-512；测试通过不代表当前 profile 已升级。架构理由见 [ADR-0001](docs/decisions/0001-openviking-memory-cost-controls.md)。
+启动与结束按实时准入；prompt、捕获与压缩使用当前 step 快照，中途切换不改变已获准的 step，也不撤销旧队列。官方 flow 自己负责 profile 构建、hook-state 与失败重试，本插件只在旧版本包一层 `read`。
+
+隔离测试使用真实官方 flow/entry 与临时状态目录，1.0.0 / 1.0.1 / 1.0.2 / 1.0.8 与 legacy tarball 均校验 SHA-512；测试通过不代表当前 profile 已升级。架构理由见 [ADR-0001](docs/decisions/0001-openviking-memory-cost-controls.md)。
 
 ## 安全边界
 
@@ -96,7 +99,7 @@ dsh plugin --profile web add https://github.com/xbzbing/dsh-openviking-manager/r
 - Node.js `>= 22`
 - DSH `>= 0.2.2-rc.1`（不设上限）
 - 一个可访问的 OpenViking 服务
-- 官方 `@openviking/dsh-memory-plugin`：shared-flow 按架构契约选择，不钉死补丁版本；隔离基线覆盖 SHA-512 校验的 `1.0.0`、`1.0.1`、`1.0.2` 与旧 runtime `0.5.44`。官方插件自身的 DSH 版本要求仍需满足。
+- 官方 `@openviking/dsh-memory-plugin`：1.0.8+ 通过 `openvikingMemory` 策略服务接入；更早的 shared-flow 按架构契约接纳，不钉死补丁版本。隔离基线覆盖 SHA-512 校验的 `1.0.0`、`1.0.1`、`1.0.2`、`1.0.8` 与旧 runtime `0.5.44`。官方插件自身的 DSH 版本要求仍需满足。
 
 ## 开发
 

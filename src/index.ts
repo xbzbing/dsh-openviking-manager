@@ -14,13 +14,20 @@ import { installOpenVikingSessionGate, resolvedOpenVikingAdapter } from "./openv
 import { restartOfficialOpenViking, type RegistryLike } from "./openviking-restart.js";
 import { registerSessionGateStatus } from "./session-gate-status.js";
 import {
+  installOfficialPolicyGate,
+  findAuditedPolicyFiber,
+  type AuditedPolicyFiber,
+  type OfficialPolicyGate,
+  type OfficialPolicyMode,
+} from "./official-policy-service.js";
+import {
   McpToolRestriction,
   type McpToolAgent,
 } from "./mcp-tool-restriction.js";
 import type { McpToolsMode } from "./mcp-tool-policy.js";
 import { loadUiPreferencesSync, resolveUiPreferencesPath } from "./ui-preferences.js";
 import { SessionAdmissionRegistry, reloadSessionModesAfterSave, type AdmissionSession } from "./session-admission-state.js";
-import type { FlowPolicy } from "./openviking-flow-gate.js";
+import { sharedFlowPolicy, type FlowPolicy } from "./openviking-flow-gate.js";
 import { officialConfigBinding } from "./openviking-config-bindings.js";
 import { loadSessionModesSync, saveSessionMode } from "./session-mode-preferences.js";
 import type { MemoryAdmission, MemoryMode } from "./session-admission.js";
@@ -53,6 +60,10 @@ type HostContext = {
     listener: (session: AdmissionSession, event: { type?: string; data?: unknown }) => void,
   ): () => void;
   on(event: "agent/created", listener: (payload: { agent: AgentLike; source?: string; signal?: AbortSignal }) => void | Promise<void>, options?: { prepend: true }): () => void;
+  on(
+    event: "agent/inbox/claimed",
+    listener: (payload: { agent: AgentLike; message?: Decision["messages"][number]; turn: number }) => void,
+  ): () => void;
   on(event: "session/created", listener: (session: AdmissionSession) => void): () => void;
   on(event: "session/disposed", listener: (session: AdmissionSession) => void): () => void;
   on(event: "internal/status", listener: (fiber: PublicFiber, oldState: number) => void): () => void;
@@ -66,6 +77,9 @@ type HostContext = {
    * workspace registry to load would disappear entirely on a host that does
    * not provide one. */
   reflect?: { get?: (name: string, strict?: boolean) => unknown };
+  /** Cordis's optional-service dependency: the callback runs only while the
+   * named service is provided and is re-run when that provider changes. */
+  inject?(deps: readonly string[], callback: (scope: HostContext) => void | (() => void)): unknown;
   tools: { guard(guard: (exec: { name: string; arguments?: unknown; agent?: AgentLike }) => string | undefined): () => void };
 };
 
@@ -151,8 +165,24 @@ export function apply(ctx: Context): void {
   const configuredModes = new Map<string, MemoryMode>();
   let preferenceError = false;
   const failedPreferencePolicy: MemoryAdmission = { mode: "off", reason: "preferences-unavailable", canRead: false, canWrite: false };
+  let officialPolicy: OfficialPolicyGate | undefined;
+  let activeOfficialProviderFiber: AuditedPolicyFiber | undefined;
+  let unloadingOfficialProviderFiber: (AuditedPolicyFiber & { inertia?: Promise<unknown> }) | undefined;
+  const retiringOfficialFibers = new Set<AuditedPolicyFiber>();
+  const officialLineageActive = () => {
+    if (unloadingOfficialProviderFiber && unloadingOfficialProviderFiber.state !== 5) unloadingOfficialProviderFiber = undefined;
+    for (const fiber of retiringOfficialFibers) if (fiber.state !== 5) retiringOfficialFibers.delete(fiber);
+    return [...retiringOfficialFibers].some((fiber) => fiber.state === 5);
+  };
+  const markOfficialProviderUnloading = (fiber: AuditedPolicyFiber | undefined) => {
+    if (fiber?.state === 5) {
+      retiringOfficialFibers.add(fiber);
+      unloadingOfficialProviderFiber = fiber as AuditedPolicyFiber & { inertia?: Promise<unknown> };
+    }
+  };
   const admission = new SessionAdmissionRegistry(isSessionOpenVikingEnabled, id => configuredModes.get(id),
-    () => preferenceError ? failedPreferencePolicy : undefined, () => restricted);
+    () => preferenceError ? failedPreferencePolicy : undefined, () => restricted,
+    () => officialPolicy?.isInstalled() === true || officialLineageActive());
   try {
     for (const [id, mode] of Object.entries(loadSessionModesSync(preferencesPath))) configuredModes.set(id, mode);
   } catch (error) {
@@ -188,8 +218,39 @@ export function apply(ctx: Context): void {
       return active.length === 1 ? active[0] : undefined;
     } catch { return undefined; }
   };
-  const flowPolicy: FlowPolicy = {
-    modeForEvent: (id, event, payload) => policyFor(id, event, payload.subagent === true).mode,
+  const flowPolicy: FlowPolicy = resolvedOpenVikingAdapter.kind === "flow"
+    ? sharedFlowPolicy(resolvedOpenVikingAdapter.host, (id, event, payload) => policyFor(id, event, payload.subagent === true).mode)
+    : { modeForEvent: (id, event, payload) => policyFor(id, event, payload.subagent === true).mode };
+  // Official 1.0.8 added a public per-session policy service. When it is
+  // present the manager supplies the choice through its resolver and asks the
+  // official store to re-evaluate live agents after a decision changes. The
+  // old contract gate stays installed as a compatibility fallback (and as an
+  // extra guard for the event-scoped edge cases the service does not model).
+  const officialMode = (id: string, session?: unknown): OfficialPolicyMode => {
+    const subagent = (session as { header?: { origin?: string } } | undefined)?.header?.origin === "subagent";
+    // The official policy is one mode per session and is consulted before
+    // runStage, so it must not pre-empt the event-scoped flow gate. Off only
+    // when both the live decision (start/end) and the active-step decision
+    // (prompt/capture/compact) are off; when they disagree the contract gate
+    // decides per event and official policy stays normal.
+    const live = policyFor(id, "agent/created", subagent).mode;
+    const step = policyFor(id, "agent/pre-step", subagent).mode;
+    return live === "off" && step === "off" ? "off" : "normal";
+  };
+  const syncOfficialPolicy = (sessionId: string | undefined) => {
+    if (sessionId && officialPolicy?.isInstalled()) officialPolicy.sync(sessionId);
+  };
+  const syncAllOfficialPolicy = () => {
+    if (!officialPolicy?.isInstalled()) return;
+    officialPolicy.syncAll(rememberAgentsOf(host).map(agent => agent.id));
+  };
+  let noteSkippedFlow: ((event: string, sessionId: string) => void) | undefined;
+  const noteOfficialSkip = (event: string, sessionId: string | undefined) => {
+    if (!sessionId || !officialPolicy?.isInstalled()) return;
+    // The official policy short-circuits before host.read for an off session.
+    // Mirror the wrapper's context bookkeeping so re-enabling still refreshes
+    // the profile after a skipped start or compaction.
+    if (officialMode(sessionId) === "off") noteSkippedFlow?.(event, sessionId);
   };
   const observeSession = (session: AgentLike["session"]) => {
     if (!session?.id) return;
@@ -201,7 +262,7 @@ export function apply(ctx: Context): void {
       hydrated.add(session.id);
     }
   };
-  host.effect(() => () => { admission.clear(); configuredModes.clear(); hydrated.clear(); }, "openviking-manager: release derived admission policies");
+  host.effect(() => () => { configuredModes.clear(); hydrated.clear(); }, "openviking-manager: release derived admission policies");
   host.effect(() => {
     const legacy = resolvedOpenVikingAdapter.kind === "legacy";
     const gate = installOpenVikingSessionGate(
@@ -210,6 +271,7 @@ export function apply(ctx: Context): void {
       legacy ? id => legacyCanWriteFor(id, "session/event") : isOpenVikingEnabledForActiveStep,
       resolvedOpenVikingAdapter, flowPolicy,
     );
+    noteSkippedFlow = (event, sessionId) => gate.noteSkipped(event, sessionId);
     let warned = false;
     const removeStatus = registerSessionGateStatus(() => {
       const status = gate.status();
@@ -223,9 +285,29 @@ export function apply(ctx: Context): void {
           resolvedOpenVikingAdapter.version ?? "unknown",
         );
       }
-      return status;
+      return status.available && officialPolicy?.isInstalled() ? { available: true, kind: "policy" } : status;
     });
-    return () => { removeStatus(); gate.dispose(); };
+    const disposeGate = () => {
+      noteSkippedFlow = undefined;
+      gate.dispose();
+    };
+    return () => {
+      removeStatus();
+      const provider = unloadingOfficialProviderFiber ?? activeOfficialProviderFiber as (AuditedPolicyFiber & { inertia?: Promise<unknown> }) | undefined;
+      if (provider?.state === 5 && provider.inertia && typeof provider.inertia.then === "function") {
+        // Cordis waits for this dependent manager fiber before the official
+        // provider runs its final session/dispose effects. Do not await here:
+        // retain the wrapper until that unload completes without deadlocking
+        // the provider's dependency wait.
+        provider.inertia.finally(() => {
+          if (unloadingOfficialProviderFiber === provider) unloadingOfficialProviderFiber = undefined;
+          retiringOfficialFibers.delete(provider);
+          disposeGate();
+        }).catch(() => {});
+        return;
+      }
+      disposeGate();
+    };
   }, "openviking-manager: version-checked OpenViking session gate");
   host.effect(() => {
     // A resumed child need not emit session/created, and the official
@@ -234,7 +316,11 @@ export function apply(ctx: Context): void {
     // official startup admission sees an off parent under both adapters,
     // including when the official plugin was mounted first. observeSession is
     // idempotent and never touches the official instance.
-    return host.on("agent/created", ({ agent }) => { observeSession(agent.session); }, { prepend: true });
+    return host.on("agent/created", ({ agent }) => {
+      observeSession(agent.session);
+      syncOfficialPolicy(agent.session?.id);
+      noteOfficialSkip("agent/created", agent.session?.id);
+    }, { prepend: true });
   }, "openviking-manager: hydrate startup admission from the agent header");
   // The tool guard is synchronous, so the MCP tools level is loaded once here
   // and kept current by the preferences route after a save. A malformed or
@@ -297,7 +383,9 @@ export function apply(ctx: Context): void {
         // Apply/lift on the current sessions before the response returns, so a
         // save is visible in the next step's tool list.
         mcpRestriction.sync();
+        syncAllOfficialPolicy();
       },
+      onSessionModeChanged: () => syncAllOfficialPolicy(),
     }).map((route) => host.webServer.register(route));
     return () => {
       for (const dispose of disposers) dispose();
@@ -305,7 +393,10 @@ export function apply(ctx: Context): void {
   }, "openviking-manager: API routes");
 
   host.effect(() => {
-    const offSessionCreated = host.on("session/created", session => admission.observeSession(session));
+    const offSessionCreated = host.on("session/created", session => {
+      admission.observeSession(session);
+      syncOfficialPolicy(session.id);
+    });
     const offCreated = host.on("agent/created", ({ agent }) => {
       observeSession(agent.session);
       const target = rememberAgentOf(agent);
@@ -313,14 +404,18 @@ export function apply(ctx: Context): void {
     });
     const offSessionDisposed = host.on("session/disposed", session => {
       if (!session.id) return;
+      noteOfficialSkip("session/dispose", session.id);
       admission.forget(session.id);
+      officialPolicy?.forget(session.id);
       hydrated.delete(session.id);
     });
     const offDisposed = host.on("agent/disposed", ({ agent }) => {
       const id = agentSessionId(agent);
       if (id !== undefined) {
+        noteOfficialSkip("session/dispose", id);
         mcpRestriction.forget(id);
         admission.forget(id);
+        officialPolicy?.forget(id);
         hydrated.delete(id);
       }
     });
@@ -349,6 +444,54 @@ export function apply(ctx: Context): void {
   );
 
   host.effect(() => {
+    if (typeof host.inject !== "function") return;
+    let fiber: { dispose?(): unknown } | undefined;
+    try {
+      fiber = host.inject(["openvikingMemory"], (scope) => {
+        const service = scope.reflect?.get?.("openvikingMemory", true)
+          ?? scope.reflect?.get?.("openvikingMemory", false);
+        if (resolvedOpenVikingAdapter.kind !== "flow") return;
+        const providerFiber = findAuditedPolicyFiber(host.registry, resolvedOpenVikingAdapter.plugin, service);
+        if (!providerFiber) return;
+        const gate = installOfficialPolicyGate(service, officialMode);
+        if (!gate) return;
+        if (unloadingOfficialProviderFiber !== providerFiber) unloadingOfficialProviderFiber = undefined;
+        officialPolicy = gate;
+        activeOfficialProviderFiber = providerFiber;
+        const offProviderStatus = host.on("internal/status", (fiber) => {
+          if (fiber === providerFiber) markOfficialProviderUnloading(providerFiber);
+        });
+        syncAllOfficialPolicy();
+        return () => {
+          offProviderStatus();
+          markOfficialProviderUnloading(providerFiber);
+          if (activeOfficialProviderFiber === providerFiber) activeOfficialProviderFiber = undefined;
+          if (officialPolicy === gate) officialPolicy = undefined;
+          const unloading = providerFiber as AuditedPolicyFiber & { state?: number; inertia?: Promise<unknown> };
+          if (unloading.state === 5 && unloading.inertia && typeof unloading.inertia.then === "function") {
+            // Cordis has already detached this dependent. Let the provider's
+            // own end-session effect run before removing the flow wrapper.
+            unloading.inertia.finally(() => {
+              if (unloadingOfficialProviderFiber === providerFiber) unloadingOfficialProviderFiber = undefined;
+              retiringOfficialFibers.delete(providerFiber);
+              gate.dispose();
+            }).catch(() => {});
+          } else {
+            gate.dispose();
+          }
+        };
+      }) as { dispose?(): unknown } | undefined;
+    } catch { /* Optional service: older official plugins have no policy API. */ }
+    return () => {
+      try { fiber?.dispose?.(); } catch { /* already disposed with its parent */ }
+      if (officialPolicy) {
+        officialPolicy.dispose();
+        officialPolicy = undefined;
+      }
+    };
+  }, "openviking-manager: official 1.0.8 per-session policy service");
+
+  host.effect(() => {
     const dispose = host.on(
       "agent/pre-step",
       async (payload, next) => {
@@ -357,6 +500,7 @@ export function apply(ctx: Context): void {
         if (sessionId) {
           admission.observeSession(payload.agent.session ?? { id: sessionId });
           admission.beginStep(sessionId, payload.messages ?? [], payload.turn);
+          syncOfficialPolicy(sessionId);
         }
         const decision = await next();
         if (decision.kind !== "enter") return decision;
@@ -370,11 +514,30 @@ export function apply(ctx: Context): void {
   }, "openviking-manager: snapshot OpenViking step policy");
 
   host.effect(() => {
+    const dispose = host.on("agent/inbox/claimed", ({ agent, message, turn }) => {
+      const sessionId = agentSessionId(agent);
+      if (!sessionId || !message) return;
+      admission.observeSession(agent.session ?? { id: sessionId });
+      // DSH captures the model's tool list before emitting agent/pre-step.
+      // The inbox claim is emitted just before that capture, so establish the
+      // step snapshot here as well: a scheduled off step can then remove the
+      // native OpenViking tools before the model sees them.
+      admission.beginStep(sessionId, [message], turn);
+      syncOfficialPolicy(sessionId);
+    });
+    return () => dispose();
+  }, "openviking-manager: synchronize policy before the host captures tools");
+
+  host.effect(() => {
     const dispose = host.on("session/event", (session, event) => {
       if (session.id) admission.observeEvent(session.id, event);
+      if (event.type === "compaction/start") noteOfficialSkip("compaction/start", session.id);
       if (event.type === "turn/end") {
         endOpenVikingStep(session.id);
-        if (session.id) admission.endStep(session.id);
+        if (session.id) {
+          admission.endStep(session.id);
+          syncOfficialPolicy(session.id);
+        }
       }
     });
     return () => dispose();

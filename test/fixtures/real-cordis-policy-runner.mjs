@@ -1,0 +1,310 @@
+import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+
+const root = process.env.OPENVIKING_INTEGRATION_ROOT;
+const repo = process.env.REPO_ROOT;
+assert.ok(root && resolve(root) === root);
+assert.ok(repo && resolve(repo) === repo);
+assert.equal(homedir(), root, "the runner must use an isolated HOME");
+assert.equal(process.cwd(), join(root, "workspace"));
+for (const key of ["DSH_HOME", "OPENVIKING_HOME", "OPENVIKING_CLI_CONFIG_FILE", "OPENVIKING_CONFIG_FILE"]) {
+  assert.ok(process.env[key]?.startsWith(`${root}/`), `${key} must be disposable`);
+}
+
+const scenario = process.argv[2];
+const requests = [];
+const server = createServer(async (req, res) => {
+  const chunks = [];
+  for await (const chunk of req) chunks.push(chunk);
+  const url = new URL(req.url, "http://127.0.0.1");
+  let body;
+  try { body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : undefined; } catch { body = undefined; }
+  requests.push({ method: req.method, path: url.pathname, body });
+  const json = (status, result) => {
+    res.writeHead(status, { "content-type": "application/json" });
+    res.end(JSON.stringify(status === 200 ? { status: "success", result } : { status: "error", error: { message: "isolated fixture rejection" } }));
+  };
+  if (req.method === "GET" && url.pathname === "/api/v1/system/status") return json(200, { user: "fixture" });
+  if (req.method === "GET" && url.pathname === "/api/v1/fs/ls") return json(200, []);
+  if (req.method === "GET" && url.pathname === "/api/v1/content/read") return json(200, "# isolated profile");
+  if (req.method === "POST" && url.pathname === "/api/v1/search/search") return json(200, { rendered: "isolated recall", entries: [], stats: {} });
+  if (req.method === "POST" && /\/sessions\/[^/]+\/messages(?:\/batch)?$/.test(url.pathname)) return json(200, { message_id: `message-${requests.length}` });
+  if (req.method === "PATCH" && /\/sessions\/[^/]+\/config$/.test(url.pathname)) return json(200, body ?? {});
+  if (req.method === "POST" && /\/sessions\/[^/]+\/commit$/.test(url.pathname)) return json(200, { status: "committed" });
+  return json(500, {});
+});
+await new Promise(done => server.listen(0, "127.0.0.1", done));
+const endpoint = `http://127.0.0.1:${server.address().port}`;
+const networkFetch = globalThis.fetch;
+globalThis.fetch = async (input, init) => {
+  const url = new URL(typeof input === "string" || input instanceof URL ? input : input.url);
+  assert.equal(url.origin, endpoint, "all network must target the fixture server");
+  return networkFetch(input, { ...init, redirect: "error" });
+};
+
+await mkdir(process.env.OPENVIKING_HOME, { recursive: true });
+await writeFile(process.env.OPENVIKING_CLI_CONFIG_FILE, JSON.stringify({ url: endpoint, api_key: "fixture-key" }));
+await writeFile(process.env.OPENVIKING_CONFIG_FILE, "{}");
+const preferencesPath = join(process.env.DSH_HOME, "plugin-data", "dsh-openviking-manager", "preferences.json");
+await mkdir(join(process.env.DSH_HOME, "plugin-data", "dsh-openviking-manager"), { recursive: true });
+await writeFile(preferencesPath, JSON.stringify({ sessionModes: {}, subagentMode: "full", automationMode: "full", mcpTools: "no-remember" }));
+
+const cordis = await import(pathToFileURL(join(repo, "node_modules/cordis-4-2-1/lib/index.js")).href);
+const { Context } = cordis;
+const official = await import(pathToFileURL(join(repo, "node_modules/@openviking/dsh-memory-plugin/index.mjs")).href);
+const { default: flowHost } = await import(pathToFileURL(join(repo, "node_modules/@openviking/dsh-memory-plugin/host.mjs")).href);
+const hostReadBeforeManager = flowHost.read;
+let hostReadReplaced = false;
+const manager = await import(pathToFileURL(join(repo, "lib/index.js")).href);
+const { restartOfficialOpenViking } = await import(pathToFileURL(join(repo, "lib/openviking-restart.js")).href);
+const { getSessionGateStatus } = await import(pathToFileURL(join(repo, "lib/session-gate-status.js")).href);
+const { setOpenVikingEnabled, isSessionOpenVikingEnabled, isOpenVikingEnabledForActiveStep } = await import(pathToFileURL(join(repo, "lib/session-toggle.js")).href);
+
+const routes = new Map();
+const agents = [];
+const sessions = new Map();
+const rootGuards = [];
+const tools = {
+  getAll: () => [],
+  guard(fn) {
+    rootGuards.push(fn);
+    return () => { const index = rootGuards.indexOf(fn); if (index >= 0) rootGuards.splice(index, 1); };
+  },
+  restrict: () => () => {},
+};
+const webServer = {
+  register(route) { routes.set(route.path, route.handler); return () => routes.delete(route.path); },
+  getOrigin: () => endpoint,
+};
+const app = new Context();
+const fixtureServices = { name: "fixture-services", apply(ctx) {
+  ctx.provide("agents", { list: () => agents });
+  ctx.provide("sessions", sessions);
+  ctx.provide("tools", tools);
+  ctx.provide("webServer", webServer);
+} };
+const providers = app.plugin(fixtureServices);
+await providers;
+const officialFiber = app.plugin(official, { endpoint, apiKey: "fixture-key", mcpEnabled: false, autoCapture: true, autoRecall: true, workspacePeer: false, peerSource: "none", skillCatalog: false, recallCompress: "off", recallQueryExpansion: "off", recallLedger: false, timeoutMs: 3000 });
+await officialFiber;
+const managerFiber = app.plugin(manager);
+await managerFiber;
+
+function makeAgent(id, header = {}) {
+  const session = { id, header: { cwd: process.cwd(), ...header }, ownEvents: () => [] };
+  sessions.set(id, session);
+  const agentRestrictions = [];
+  const agentGuards = [];
+  const agentTools = {
+    getAll: () => [],
+    restrict(filter) {
+      agentRestrictions.push(filter);
+      return () => { const index = agentRestrictions.indexOf(filter); if (index >= 0) agentRestrictions.splice(index, 1); };
+    },
+    guard(fn) {
+      agentGuards.push(fn);
+      return () => { const index = agentGuards.indexOf(fn); if (index >= 0) agentGuards.splice(index, 1); };
+    },
+  };
+  const agent = {
+    id, session, status: "idle", injections: [], restrictions: agentRestrictions, guards: agentGuards,
+    ctx: { tools: agentTools, effect(setup) { const cleanup = setup(); return typeof cleanup === "function" ? cleanup : () => {}; } },
+    inject(value) { this.injections.push(value); },
+  };
+  agents.push(agent);
+  return agent;
+}
+async function serial(event, ...args) { return app.serial(event, ...args); }
+async function enterStep(agent, turn = 1) {
+  const decision = await app.waterfall("agent/pre-step", {
+    agent,
+    signal: new AbortController().signal,
+    turn,
+    step: 1,
+  }, () => ({
+    kind: "enter",
+    startsRequestSeries: true,
+    messages: [{ id: `prompt-${agent.id}-${turn}`, source: { kind: "user" }, role: "user", content: [{ type: "text", text: `fixture prompt ${agent.id}` }] }],
+  }));
+  assert.equal(decision.kind, "enter");
+  assert.equal(isOpenVikingEnabledForActiveStep(agent.id), true, `the real pre-step waterfall must snapshot ${agent.id} as full`);
+  return decision;
+}
+function officialService() {
+  const fibers = [...app.registry.get(official).fibers];
+  const provision = fibers.flatMap(fiber => [...(fiber.provisions ?? [])]).find(item => item.name === "openvikingMemory");
+  assert.ok(provision, "the active official fiber must provide openvikingMemory");
+  return provision.value;
+}
+async function callRoute(path, method, body) {
+  const handler = routes.get(path);
+  assert.ok(handler, `route ${path} is registered`);
+  const chunks = [];
+  const response = {
+    statusCode: 200,
+    setHeader() {},
+    writeHead(status) { this.statusCode = status; },
+    end(value) { chunks.push(value ?? ""); this.finished = true; },
+  };
+  const request = {
+    method,
+    url: path,
+    headers: { host: "127.0.0.1" },
+    on(event, fn) {
+      if (event === "data" && body !== undefined) fn(Buffer.from(JSON.stringify(body)));
+      if (event === "end") fn();
+    },
+    once(event, fn) { this.on(event, fn); },
+    async *[Symbol.asyncIterator]() {
+      if (body !== undefined) yield Buffer.from(JSON.stringify(body));
+    },
+  };
+  await handler(request, response);
+  await new Promise((resolve, reject) => {
+    if (response.finished) return resolve();
+    response.end = value => { chunks.push(value ?? ""); response.finished = true; resolve(); };
+    const timer = setTimeout(() => reject(new Error(`route ${path} did not finish`)), 5000);
+    timer.unref?.();
+  });
+  return { status: response.statusCode, body: JSON.parse(chunks.join("")) };
+}
+function countWrites() { return requests.filter(item => /\/sessions\/[^/]+\/(messages|messages\/batch|commit|config)$/.test(item.path)).length; }
+function countCommits() { return requests.filter(item => /\/sessions\/[^/]+\/commit$/.test(item.path)).length; }
+
+try {
+  if (scenario === "restart-no-commit") {
+    const parent = makeAgent("restart-parent");
+    const fork = makeAgent("restart-fork", { origin: "side", parentSession: parent.id });
+    await serial("session/created", parent.session);
+    await serial("session/created", fork.session);
+    await serial("agent/created", { agent: parent, source: "new" });
+    await serial("agent/created", { agent: fork, source: "new" });
+    await enterStep(parent);
+    await enterStep(fork);
+    await serial("session/event", fork.session, { type: "user/message", data: { role: "user", content: [{ type: "text", text: "capture before parent off" }] } });
+    await serial("session/flush", fork.session);
+    assert.ok(requests.some(item => /\/messages(?:\/batch)?$/.test(item.path)), "capture must reach the isolated service before restart");
+    await callRoute("/plugins/dsh-openviking-manager/api/session-toggle", "PUT", { sessionId: parent.id, mode: "off" });
+    const before = countCommits();
+    assert.equal(getSessionGateStatus().kind, "policy");
+    const policyBeforeRestart = [...app.registry.get(official).fibers][0].provisions;
+    const serviceBeforeRestart = [...policyBeforeRestart].find(item => item.name === "openvikingMemory")?.value;
+    assert.equal(serviceBeforeRestart?.getSessionPolicy(fork.id, fork.session), "off");
+    const restart = await restartOfficialOpenViking(app);
+    assert.equal(restart.restarted, true);
+    assert.equal(countCommits(), before, "Fiber.restart must not create a new commit");
+  } else if (scenario === "read-replaced") {
+    const status = getSessionGateStatus();
+    assert.equal(status.available, true);
+    assert.equal(status.kind, "policy");
+    const live = makeAgent("replaced-live");
+    await serial("session/created", live.session);
+    await enterStep(live);
+    setOpenVikingEnabled(live.id, false);
+    assert.equal(isSessionOpenVikingEnabled(live.id), false);
+    assert.equal(isOpenVikingEnabledForActiveStep(live.id), true);
+    assert.equal(typeof flowHost.read, "function");
+    assert.notEqual(flowHost.read, hostReadBeforeManager, "manager must have installed the flow gate");
+    const managerStatus = getSessionGateStatus();
+    assert.equal(managerStatus.available, true);
+    flowHost.read = () => ({ });
+    hostReadReplaced = true;
+    const unavailable = getSessionGateStatus();
+    assert.equal(unavailable.available, false);
+    assert.equal(unavailable.kind, "unavailable");
+    assert.equal(unavailable.reason, "adapter-replaced");
+    const response = await callRoute("/plugins/dsh-openviking-manager/api/session-toggle", "PUT", { sessionId: live.id, mode: "off" });
+    assert.equal(response.status, 409, JSON.stringify(response.body));
+    const saved = JSON.parse(await readFile(preferencesPath, "utf8"));
+    assert.equal(saved.sessionModes?.[live.id], undefined);
+  } else if (scenario === "parent-broadcast") {
+    const parent = makeAgent("broadcast-parent");
+    const fork = makeAgent("broadcast-fork", { origin: "side", parentSession: parent.id });
+    const sub = makeAgent("broadcast-sub", { origin: "subagent", parentSession: parent.id });
+    await serial("session/created", parent.session);
+    await serial("session/created", fork.session);
+    await serial("session/created", sub.session);
+    await serial("agent/created", { agent: parent, source: "new" });
+    await serial("agent/created", { agent: fork, source: "new" });
+    await serial("agent/created", { agent: sub, source: "new" });
+    await enterStep(parent);
+    await enterStep(fork);
+    await enterStep(sub);
+    assert.equal(getSessionGateStatus().kind, "policy");
+    const policy = officialService();
+    let changes = 0;
+    const stopObserving = policy.onPolicyChange(() => { changes += 1; });
+    try {
+      const result = await callRoute("/plugins/dsh-openviking-manager/api/session-toggle", "PUT", { sessionId: parent.id, mode: "off" });
+      assert.equal(result.status, 200, JSON.stringify(result.body));
+      assert.ok(changes > 0, "official policy change must notify live agents");
+      assert.equal(policy.getSessionPolicy(fork.id, fork.session), "off");
+      assert.equal(policy.getSessionPolicy(sub.id, sub.session), "off");
+      assert.ok(fork.restrictions.some(filter => filter.deny.some(name => name.startsWith("mcp__openviking__"))), "fork tool restrictions must be installed");
+      const skillGuard = fork.guards.map(fn => fn({ name: "skill", arguments: { name: "openviking-memory" }, agent: fork })).find(Boolean);
+      assert.match(skillGuard?.reason ?? "", /OpenViking skill/);
+      const mcpGuard = fork.guards.map(fn => fn({ name: "mcp__openviking__search", arguments: {}, agent: fork })).find(Boolean);
+      assert.match(mcpGuard?.reason ?? "", /all OpenViking tools are disabled/);
+    } finally { stopObserving(); }
+  } else if (scenario === "policy-lifecycle") {
+    const parent = makeAgent("lifecycle-parent");
+    const fork = makeAgent("lifecycle-fork", { origin: "side", parentSession: parent.id });
+    await serial("session/created", parent.session);
+    await serial("session/created", fork.session);
+    await serial("agent/created", { agent: parent, source: "new" });
+    await serial("agent/created", { agent: fork, source: "new" });
+    await enterStep(parent);
+    await enterStep(fork);
+    const service = officialService();
+    const result = await callRoute("/plugins/dsh-openviking-manager/api/session-toggle", "PUT", { sessionId: parent.id, mode: "off" });
+    assert.equal(result.status, 200, JSON.stringify(result.body));
+    assert.equal(service.getSessionPolicy(fork.id, fork.session), "off");
+
+    app.registry.delete(manager);
+    await managerFiber;
+    assert.equal(app.registry.get(manager), undefined);
+    assert.equal(officialService(), service, "official policy survives manager retirement");
+    assert.equal(service.getSessionPolicy(fork.id, fork.session), "normal", "manager retirement must unregister its resolver");
+
+    const remountedManager = app.plugin(manager);
+    await remountedManager;
+    for (let attempt = 0; attempt < 100 && officialService().getSessionPolicy(fork.id, fork.session) !== "off"; attempt += 1) {
+      await new Promise(done => setImmediate(done));
+    }
+    assert.equal(service, officialService(), "remount must bind the still-live official service");
+    assert.equal(service.getSessionPolicy(fork.id, fork.session), "off", "remount must re-register the persisted parent policy");
+
+    const retainedOfficial = [...app.registry.get(official).fibers];
+    app.registry.delete(manager);
+    app.registry.delete(official);
+    await Promise.all(retainedOfficial.map(fiber => fiber.await()));
+    assert.equal(app.registry.get(manager), undefined);
+    assert.equal(app.registry.get(official), undefined);
+    assert.equal(app.reflect.get("openvikingMemory", false), undefined, "disposing official must retract the old service");
+  } else {
+    throw new Error(`unknown scenario ${scenario}`);
+  }
+  process.stdout.write(JSON.stringify({ scenario, requests: requests.length, writes: countWrites(), commits: countCommits(), status: getSessionGateStatus() }));
+} finally {
+  const runtimes = [manager, official].map(plugin => app.registry.get(plugin));
+  const fibers = runtimes.flatMap(runtime => [...(runtime?.fibers ?? [])]);
+  try {
+    app.registry.delete(manager);
+    app.registry.delete(official);
+    app.registry.delete(fixtureServices);
+    await Promise.all(fibers.map(fiber => fiber.await()));
+    await Promise.all([providers, managerFiber, officialFiber]);
+  } finally {
+    if (hostReadReplaced) {
+      assert.notEqual(flowHost.read, hostReadBeforeManager, "the fixture check must observe the replaced read");
+      flowHost.read = hostReadBeforeManager;
+    }
+    server.closeAllConnections();
+    await new Promise(done => server.close(done));
+  }
+  assert.equal(flowHost.read, hostReadBeforeManager, "the official flow host.read adapter must be restored");
+}

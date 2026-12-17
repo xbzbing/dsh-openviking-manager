@@ -167,7 +167,7 @@ export function installOpenVikingSessionGate(
   isEnabledForStep: GateSessionEnabled = isEnabled,
   adapter: Adapter = resolvedOpenVikingAdapter,
   flowPolicy?: FlowPolicy,
-): { status(): SessionGateStatus; dispose(): void } {
+): { status(): SessionGateStatus; dispose(): void; noteSkipped(event: string, sessionId: string): void } {
   // An unresolvable adapter never reaches the wrapping path: its reason is the
   // whole status, so `failure` only ever describes a failed wrap below.
   if (adapter.kind === "unavailable") {
@@ -179,17 +179,20 @@ export function installOpenVikingSessionGate(
         return { available: false, kind: "unavailable", reason };
       },
       dispose() { disposed = true; },
+      noteSkipped() {},
     };
   }
   const kind = adapter.kind;
   let disposed = false;
   let release = () => {};
   let matches = () => false;
+  let noteSkipped: (event: string, sessionId: string) => void = () => {};
   let failure: SessionGateReason | undefined;
   try {
     if (adapter.kind === "flow") {
       const gate = wrapOpenVikingFlow(adapter.host, isEnabled, isEnabledForStep, flowPolicy);
       release = gate.dispose;
+      noteSkipped = (event, sessionId) => gate.noteSkipped(event, sessionId);
       matches = () => {
         try { return gate.isInstalled(); }
         catch { return false; }
@@ -220,5 +223,6 @@ export function installOpenVikingSessionGate(
       return { available: true, kind };
     },
     dispose() { if (!disposed) { disposed = true; release(); } },
+    noteSkipped(event, sessionId) { if (!disposed) noteSkipped(event, sessionId); },
   };
 }

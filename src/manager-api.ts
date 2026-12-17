@@ -105,6 +105,9 @@ export interface ManagerApiOptions {
   /** Live adapter health, injected by isolated fixtures instead of assuming
    * that an installed package means a working per-session gate. */
   sessionGateStatus?: () => SessionGateStatus;
+  /** Called after a per-session choice is in both the durable and runtime
+   * tables, so an optional official policy service can re-evaluate it. */
+  onSessionModeChanged?: (sessionId: string) => void;
   sessionAdmission?: {
     get(sessionId: string): MemoryAdmission;
     setMode(sessionId: string, mode: MemoryMode): Promise<void>;
@@ -569,6 +572,7 @@ export function makeManagerRoutes(options: ManagerApiOptions = {}): WebRoute[] {
             }
           }
           setOpenVikingEnabled(sessionId, nextMode !== "off");
+          try { options.onSessionModeChanged?.(sessionId); } catch { /* best-effort live policy notification */ }
           writeJson(res, 200, { ok: true, value: sessionValue(sessionId) });
         } catch (error) {
           writeJson(res, 400, { ok: false, error: error instanceof Error ? error.message : "Unable to update the session toggle" });

@@ -18,7 +18,7 @@ const mismatch = { kind: "unavailable", reason: "contract-mismatch" };
 
 const root = await realpath(await mkdtemp(join(tmpdir(), "ovm-architectures-")));
 const sources = {};
-for (const version of ["1.0.0", "1.0.1", "1.0.2"]) {
+for (const version of ["1.0.0", "1.0.1", "1.0.2", "1.0.8"]) {
   const directory = await extractFlowArtifact(root, version);
   sources[version] = {
     directory,
@@ -31,7 +31,7 @@ after(async () => {
   await rm(root, { recursive: true, force: true });
 });
 
-for (const version of ["1.0.0", "1.0.1", "1.0.2"]) {
+for (const version of ["1.0.0", "1.0.1", "1.0.2", "1.0.8"]) {
   test(`pinned ${version} matches the minimal seam in the source view`, () => {
     assert.deepEqual(verifySharedFlowSources(sources[version].files), compatible);
   });

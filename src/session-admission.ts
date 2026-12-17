@@ -24,6 +24,10 @@ export interface SessionAdmissionInput {
   requestedMode?: MemoryMode;
   origin?: string;
   parentMode?: MemoryMode;
+  /** Official 1.0.8's policy service propagates a parent off to every child
+   * sharing parentSession (including forks). Older versions keep the
+   * manager's subagent-only lineage rule. */
+  inheritParentOff?: boolean;
   automation?: boolean;
 }
 
@@ -45,7 +49,7 @@ export function resolveMemoryAdmission(
   defaults: RestrictedSessionDefaults = DEFAULT_RESTRICTED_SESSION_DEFAULTS,
 ): MemoryAdmission {
   if (input.enabled === false || input.requestedMode === "off") return admission("off", "user");
-  if (input.origin === "subagent" && input.parentMode === "off") return admission("off", "parent-task");
+  if (input.parentMode === "off" && (input.origin === "subagent" || input.inheritParentOff)) return admission("off", "parent-task");
   if (input.origin === "subagent") return admission(defaults.subagent, "subagent");
   if (input.automation) return admission(defaults.automation, "schedule-task");
   return admission("full", "default");
