@@ -5,7 +5,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { makeManagerRoutes } from "../../lib/manager-api.js";
-import { isSessionOpenVikingEnabled } from "../../lib/session-toggle.js";
+import { isSessionOpenVikingEnabled, setOpenVikingEnabled } from "../../lib/session-toggle.js";
 import { SessionModeRuntimeUnconfirmedError } from "../../lib/session-admission-state.js";
 
 const ADMIN_PATH = "/plugins/dsh-openviking-manager/api/admin";
@@ -255,4 +255,26 @@ test("accepts an explicitly allowed authority and refuses a cross-site fetch", a
 
   const crossSite = await fetch(`${base}${VERSION_PATH}`, { headers: { "sec-fetch-site": "cross-site" } });
   assert.equal(crossSite.status, 403);
+});
+
+test("a session mode save notifies the host after the live flag changes", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "dsh-ovm-manager-api-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const sessionId = `unit-session-policy-notify-${process.pid}-${Date.now()}`;
+  setOpenVikingEnabled(sessionId, true);
+  const seen = [];
+  const base = await withRoutes(t, join(directory, "ovcli.conf"), {
+    onSessionModeChanged: id => seen.push({ id, enabled: isSessionOpenVikingEnabled(id) }),
+  });
+  try {
+    const response = await fetch(`${base}${SESSION_TOGGLE_PATH}`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ sessionId, enabled: false }),
+    });
+    assert.equal(response.status, 200);
+    assert.deepEqual(seen, [{ id: sessionId, enabled: false }]);
+  } finally {
+    setOpenVikingEnabled(sessionId, true);
+  }
 });

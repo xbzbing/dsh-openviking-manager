@@ -15,11 +15,16 @@ const cases = [
   ["lifecycle", "official flow restores disabled start/compact/end context, deduplicates profiles and retries failures"],
   ["capture", "official flow snapshots queued captures and gates end commits independently of the active step"],
   ["deferred", "official flow recovers deferred starts and already-existing agents without a fabricated start"],
+  ["live-events", "live start and dispose override a stale disabled step snapshot through the manager"],
   ["official-first", "real official + manager apply work in official-first order through dispose/reapply"],
   ["manager-first", "real official + manager apply work in manager-first order through dispose/reapply"],
 ];
 
-for (const version of ["1.0.0", "1.0.1", "1.0.2"]) for (const [scenario, title] of cases) {
+for (const version of ["1.0.0", "1.0.1", "1.0.2", "1.0.8"]) {
+  const versionCases = version === "1.0.8"
+    ? [...cases, ["inherited-off", "official policy inheritance tightens an active fork and subagent step when the parent goes off"]]
+    : cases;
+  for (const [scenario, title] of versionCases) {
   test(`${version}: ${title}`, { timeout: 120_000 }, async context => {
     const root = await realpath(await mkdtemp(join(tmpdir(), "ovm-real-flow-")));
     const cwd = join(root, "workspace");
@@ -77,6 +82,7 @@ for (const version of ["1.0.0", "1.0.1", "1.0.2"]) for (const [scenario, title] 
       await rm(root, { recursive: true, force: true });
     }
   });
+  }
 }
 
 test("a resumed child of an off parent is admitted before official startup", { timeout: 30_000 }, async () => {

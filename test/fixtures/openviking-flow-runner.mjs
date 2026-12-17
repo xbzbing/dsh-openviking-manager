@@ -123,6 +123,7 @@ const { wrapOpenVikingFlow } = await import("../../lib/openviking-flow-gate.js")
 const toggle = await import("../../lib/session-toggle.js");
 const manager = await import("../../lib/index.js");
 const { resolvedOpenVikingAdapter } = await import("../../lib/openviking-gate.js");
+const { getSessionGateStatus } = await import("../../lib/session-gate-status.js");
 assert.equal(resolvedOpenVikingAdapter.kind, "flow", "real official adapter must resolve, not skip missing peers");
 assert.equal(resolvedOpenVikingAdapter.host, host);
 
@@ -280,6 +281,125 @@ async function captures() {
   } finally { release.resolve(); gate.dispose(); finish(id); enabled(id, true); }
 }
 
+async function policyLiveEvents() {
+  const harness = createCordisHarness();
+  let officialScope;
+  let managerScope;
+  const loadOfficial = () => {
+    officialScope = harness.scope();
+    harness.registry.set(official, { name: official.name, fibers: new Set([officialScope.fiber]) });
+    official.apply(officialScope.ctx, input);
+  };
+  const loadManager = () => { managerScope = harness.scope(); manager.apply(managerScope.ctx); };
+  const id = "policy-live-events";
+  const signal = new AbortController().signal;
+  const agent = harness.createAgent(id);
+  let turn = 0;
+  const prompt = value => harness.waterfall("agent/pre-step", { agent, signal, turn: ++turn, step: 1 }, {
+    kind: "enter", startsRequestSeries: true, messages: [user(value)],
+  });
+  const flush = () => harness.serial("session/flush", agent.session);
+  try {
+    loadManager();
+    loadOfficial();
+    enabled(id, false);
+    const disabledStep = await prompt("disabled snapshot before live start");
+    assert.equal(disabledStep.messages.length, 1);
+    enabled(id, true);
+    if (process.env.OPENVIKING_FLOW_TEST_VERSION === "1.0.8") {
+      assert.equal(harness.service("openvikingMemory").getSessionPolicy(id, agent.session), "normal",
+        "an old disabled step snapshot must not pre-empt live agent/created");
+    }
+    await harness.serial("agent/created", { agent, source: "new", signal });
+    assert.match(JSON.stringify(agent.injections), /PROFILE_SENTINEL/,
+      "live admission starts the session and injects the profile even with a stale disabled step");
+    mark("live agent/created is admitted even with a stale disabled step snapshot");
+    await harness.serial("session/event", agent.session, { type: "turn/end" });
+
+    const fullStep = await prompt("full step before capture");
+    assert.equal(fullStep.messages.length, 2);
+    assert.match(text(fullStep.messages.at(-1)), /RECALL_SENTINEL/);
+    const messagesBefore = messageRequests().length;
+    await harness.serial("session/event", agent.session, { type: "user/message", time: 1000, data: user("captured before disable") });
+    await flush();
+    assert.equal(messageRequests().length, messagesBefore + 1);
+    const commitsBefore = count("/commit");
+    enabled(id, false);
+    const offStep = await prompt("disabled snapshot before dispose");
+    assert.equal(offStep.messages.length, 1);
+    enabled(id, true);
+    if (process.env.OPENVIKING_FLOW_TEST_VERSION === "1.0.8") {
+      assert.equal(harness.service("openvikingMemory").getSessionPolicy(id, agent.session), "normal",
+        "an old disabled step snapshot must not pre-empt live session/dispose");
+    }
+    await agent.dispose();
+    assert.equal(count("/commit"), commitsBefore + 1,
+      "live admission commits previously captured work even with a stale disabled step");
+    mark("live session/dispose commits previously captured work despite a disabled step snapshot");
+  } finally {
+    enabled(id, true); finish(id);
+    await agent.dispose();
+    await harness.dispose();
+  }
+}
+
+async function inheritedOff() {
+  const harness = createCordisHarness();
+  let officialScope;
+  let managerScope;
+  const loadOfficial = () => {
+    officialScope = harness.scope();
+    harness.registry.set(official, { name: official.name, fibers: new Set([officialScope.fiber]) });
+    official.apply(officialScope.ctx, input);
+  };
+  const loadManager = () => { managerScope = harness.scope(); manager.apply(managerScope.ctx); };
+  loadManager();
+  loadOfficial();
+  const signal = new AbortController().signal;
+  const parent = harness.createAgent("inherit-parent");
+  const fork = harness.createAgent("inherit-fork");
+  fork.session.header = { cwd: process.cwd(), origin: "side", parentSession: parent.id };
+  const sub = harness.createAgent("inherit-subagent");
+  sub.session.header = { cwd: process.cwd(), origin: "subagent", parentSession: parent.id };
+  const forkOwn = harness.createAgent("inherit-fork-own");
+  forkOwn.session.header = { cwd: process.cwd(), origin: "side", parentSession: parent.id };
+  const prompt = (agent, turn) => harness.waterfall("agent/pre-step", { agent, signal, turn, step: 1 }, {
+    kind: "enter", startsRequestSeries: true, messages: [user("inherited parent off step")],
+  });
+  try {
+    for (const agent of [parent, fork, sub, forkOwn]) await harness.serial("session/created", agent.session);
+    await prompt(fork, 1);
+    await prompt(sub, 1);
+    await prompt(forkOwn, 1);
+    const policyService = harness.service("openvikingMemory");
+    assert.equal(policyService.getSessionPolicy(fork.id, fork.session), "normal");
+    assert.equal(policyService.getSessionPolicy(sub.id, sub.session), "normal");
+    assert.equal(policyService.getSessionPolicy(forkOwn.id, forkOwn.session), "normal");
+    enabled(forkOwn.id, false);
+
+    enabled(parent.id, false);
+    await harness.serial("session/event", parent.session, { type: "turn/end" });
+
+    assert.equal(policyService.getSessionPolicy(fork.id, fork.session), "off",
+      "a fork's active full step is tightened when its parent goes off");
+    assert.equal(policyService.getSessionPolicy(sub.id, sub.session), "off",
+      "a subagent's active full step follows live parent off even without the payload flag");
+    assert.match(harness.guardDenial(fork) || "", /OpenViking is disabled for this session/,
+      "the manager guard follows the tightened fork policy");
+    assert.match(harness.guardDenial(sub) || "", /OpenViking is disabled for this session/);
+    assert.equal(policyService.getSessionPolicy(forkOwn.id, forkOwn.session), "off",
+      "the fork's own earlier off must not hide the parent off it still inherits");
+    assert.match(harness.guardDenial(forkOwn) || "", /OpenViking is disabled for this session/,
+      "an explicit fork off that preceded the parent off must not leave the manager guard at the full step");
+    mark("official policy inheritance tightens active fork and subagent steps when the parent goes off");
+  } finally {
+    enabled(parent.id, true);
+    enabled(forkOwn.id, true);
+    finish(fork.id); finish(sub.id); finish(forkOwn.id); finish(parent.id);
+    await harness.dispose();
+  }
+}
+
 async function deferredStarts() {
   const gate = wrapOpenVikingFlow(host, live, step);
   try {
@@ -309,18 +429,78 @@ function createCordisHarness() {
   const listeners = new Map();
   const registry = new Map();
   const agents = [];
+  const toolGuards = [];
   const ownerScopes = [];
+  const services = new Map();
+  const injectors = new Set();
+  const sessions = new Map();
   function scope() {
     const cleanups = [];
     const own = cleanup => { if (typeof cleanup === "function") cleanups.push(cleanup); return cleanup; };
+    const fiber = { state: 2, provisions: new Set() };
     const ctx = {
       registry,
-      agents: { list: () => agents }, sessions: {},
+      agents: { list: () => agents }, sessions,
       logger: { debug() {}, warn() {} },
-      reflect: { get: name => name === "agents" ? { list: () => agents } : undefined },
+      reflect: { get: name => name === "agents" ? { list: () => agents } : services.get(name) },
       webServer: { getOrigin: () => endpoint, register: () => () => {} },
-      tools: { guard: () => () => {}, restrict: () => () => {} },
+      tools: {
+        guard(fn) {
+          toolGuards.push(fn);
+          return () => {
+            const index = toolGuards.indexOf(fn);
+            if (index !== -1) toolGuards.splice(index, 1);
+          };
+        },
+        restrict: () => () => {},
+      },
       effect: setup => { own(setup()); },
+      provide(name, value) {
+        if (services.has(name)) throw new Error(`service ${name} already provided`);
+        services.set(name, value);
+        const provision = { name, value };
+        fiber.provisions.add(provision);
+        const cleanup = own(() => {
+          fiber.provisions.delete(provision);
+          if (services.get(name) !== value) return;
+          services.delete(name);
+          flushInjectors();
+        });
+        flushInjectors();
+        return cleanup;
+      },
+      inject(deps, callback) {
+        const entry = { deps, callback, active: false, cleanup: undefined, disposed: false };
+        const stop = () => {
+          if (entry.disposed) return;
+          entry.disposed = true;
+          injectors.delete(entry);
+          if (entry.active) {
+            entry.active = false;
+            const cleanup = entry.cleanup;
+            entry.cleanup = undefined;
+            if (typeof cleanup === "function") cleanup();
+          }
+        };
+        injectors.add(entry);
+        const start = () => {
+          if (entry.disposed) return;
+          const ready = entry.deps.every(dep => services.has(dep));
+          if (ready && !entry.active) {
+            entry.active = true;
+            entry.cleanup = callback(ctx);
+          } else if (!ready && entry.active) {
+            entry.active = false;
+            const cleanup = entry.cleanup;
+            entry.cleanup = undefined;
+            if (typeof cleanup === "function") cleanup();
+          }
+        };
+        entry.start = start;
+        const dispose = own(stop);
+        start();
+        return { dispose };
+      },
       on(event, listener, options = {}) {
         const rows = listeners.get(event) || [];
         const row = { listener };
@@ -335,12 +515,16 @@ function createCordisHarness() {
         });
       },
     };
-    const value = { ctx, async dispose() { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); } };
+    const value = { ctx, fiber, async dispose() { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); } };
     ownerScopes.push(value);
     return value;
   }
+  function flushInjectors() {
+    for (const entry of [...injectors]) entry.start?.();
+  }
   return {
     scope, registry,
+    service: name => services.get(name),
     async serial(event, ...args) {
       for (const { listener } of [...(listeners.get(event) || [])]) {
         const value = await listener(...args);
@@ -353,14 +537,45 @@ function createCordisHarness() {
       return next(0);
     },
     listenerCount: event => (listeners.get(event) || []).length,
+    guardDenial(agent, name = "mcp__openviking__search") {
+      for (const guard of [...toolGuards]) {
+        const reason = guard({ name, arguments: {}, agent });
+        if (reason) return reason;
+      }
+      return undefined;
+    },
     createAgent(id) {
       const effects = [];
+      const session = { id, header: { cwd: process.cwd() } };
+      const restrictions = [];
       const agent = {
-        id, session: { id, header: { cwd: process.cwd() } }, status: "idle", injections: [],
-        ctx: { effect: setup => { effects.push(setup()); }, tools: { restrict: () => () => {} } },
+        restrictions,
+        id, session, status: "idle", injections: [],
+        ctx: {
+          effect(setup) {
+            const cleanup = setup();
+            if (typeof cleanup === "function") effects.push(cleanup);
+            let done = false;
+            return () => {
+              if (done) return;
+              done = true;
+              const index = effects.indexOf(cleanup);
+              if (index !== -1) effects.splice(index, 1);
+              if (typeof cleanup === "function") cleanup();
+            };
+          },
+          tools: {
+            restrict(filter) {
+              const entry = { filter, active: true };
+              restrictions.push(entry);
+              return () => { entry.active = false; };
+            },
+          },
+        },
         inject: message => { agent.injections.push(message); },
         async dispose() { for (const dispose of effects.splice(0).reverse()) if (typeof dispose === "function") await dispose(); },
       };
+      sessions.set(id, session);
       agents.push(agent);
       return agent;
     },
@@ -375,7 +590,7 @@ async function applied(order) {
   const originalRead = host.read;
   const loadOfficial = () => {
     officialScope = harness.scope();
-    harness.registry.set(official, { name: official.name });
+    harness.registry.set(official, { name: official.name, fibers: new Set([officialScope.fiber]) });
     official.apply(officialScope.ctx, input);
   };
   const loadManager = () => { managerScope = harness.scope(); manager.apply(managerScope.ctx); };
@@ -392,6 +607,15 @@ async function applied(order) {
     if (order === "official-first") { loadOfficial(); loadManager(); }
     else { loadManager(); loadOfficial(); }
     assert.equal(harness.listenerCount("agent/pre-step"), 2);
+    if (process.env.OPENVIKING_FLOW_TEST_VERSION === "1.0.8") {
+      assert.deepEqual(getSessionGateStatus(), { available: true, kind: "policy" });
+      const policyService = harness.service("openvikingMemory");
+      assert.equal(typeof policyService.getSessionPolicy, "function");
+      assert.equal(policyService.getSessionPolicy(id, agent.session), "normal");
+    } else {
+      assert.deepEqual(getSessionGateStatus(), { available: true, kind: "flow" });
+      assert.equal(harness.service("openvikingMemory"), undefined);
+    }
     // The manager registers a separate prepend agent/created observer so an
     // unannounced resumed child reaches admission before official startup;
     // the second manager registration remains the normal startup listener.
@@ -399,6 +623,12 @@ async function applied(order) {
     assert.equal(harness.listenerCount("session/event"), 2);
     enabled(id, false);
     await harness.serial("agent/created", { agent, source: "new", signal });
+    if (process.env.OPENVIKING_FLOW_TEST_VERSION === "1.0.8") {
+      assert.equal(harness.service("openvikingMemory").getSessionPolicy(id, agent.session), "off");
+      const native = agent.restrictions.find(entry => entry.filter.deny.includes("mcp__openviking__search"));
+      assert.ok(native, "the official off policy installs its native tool restriction");
+      assert.equal(native.active, true);
+    }
     assert.equal(agent.injections.length, 0);
     assert.equal(requests.length, 0);
     assert.deepEqual(await hookFiles(), {});
@@ -407,6 +637,12 @@ async function applied(order) {
     assert.equal(disabled.startsRequestSeries, true);
     enabled(id, true);
     const restored = await prompt("first restored apply prompt");
+    if (process.env.OPENVIKING_FLOW_TEST_VERSION === "1.0.8") {
+      assert.equal(harness.service("openvikingMemory").getSessionPolicy(id, agent.session), "normal");
+      const native = agent.restrictions.find(entry => entry.filter.deny.includes("mcp__openviking__search"));
+      assert.equal(native.active, false, "the official native restriction is lifted when the manager re-enables the session");
+      mark("official 1.0.8 policy state follows the manager, and its native tool restriction is installed then lifted");
+    }
     assert.equal(restored.startsRequestSeries, true);
     assert.equal(restored.messages.length, 3);
     assert.match(text(restored.messages.at(-1)), /PROFILE_SENTINEL/);
@@ -435,10 +671,16 @@ async function applied(order) {
     await officialScope.dispose();
     harness.registry.delete(official);
     assert.equal(host.read, wrapped);
+    if (process.env.OPENVIKING_FLOW_TEST_VERSION === "1.0.8") {
+      assert.deepEqual(getSessionGateStatus(), { available: false, kind: "unavailable", reason: "plugin-unavailable" });
+    }
     assert.equal(count("/commit"), 1);
     assert.equal(harness.listenerCount("agent/pre-step"), 1);
     loadOfficial();
     assert.equal(harness.listenerCount("agent/pre-step"), 2);
+    if (process.env.OPENVIKING_FLOW_TEST_VERSION === "1.0.8") {
+      assert.deepEqual(getSessionGateStatus(), { available: true, kind: "policy" });
+    }
     const afterReload = await prompt("existing prompt after official reload");
     assert.match(text(afterReload.messages.at(-1)), /PROFILE_SENTINEL/);
     assert.equal(profiles(), n + 1);
@@ -477,6 +719,8 @@ try {
   if (scenario === "lifecycle") await lifecycle();
   else if (scenario === "capture") await captures();
   else if (scenario === "deferred") await deferredStarts();
+  else if (scenario === "live-events") await policyLiveEvents();
+  else if (scenario === "inherited-off") await inheritedOff();
   else if (scenario === "official-first" || scenario === "manager-first") await applied(scenario);
   else throw new Error(`unknown integration scenario: ${scenario}`);
   assert.deepEqual(forbidden, [], "unexpected outbound requests must fail, including errors swallowed by official flow");

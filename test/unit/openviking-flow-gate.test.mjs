@@ -104,3 +104,24 @@ test("external replacement is detected and cleanup never clobbers it", () => {
   f.gate.dispose();
   assert.equal(f.host.read, replacement);
 });
+
+test("noteSkipped mirrors the flow bookkeeping when official policy short-circuits before read", () => {
+  const f = fixture();
+  try {
+    f.live.set("s", false);
+    f.gate.noteSkipped("agent/created", "s");
+    f.live.set("s", true);
+    const afterStart = f.host.read("agent/pre-step", { session_id: "s" });
+    assert.equal(typeof afterStart.compaction, "string");
+
+    f.gate.noteSkipped("compaction/start", "s");
+    const afterCompact = f.host.read("agent/pre-step", { session_id: "s" });
+    assert.equal(typeof afterCompact.compaction, "string");
+    assert.notEqual(afterCompact.compaction, afterStart.compaction);
+
+    f.gate.noteSkipped("session/dispose", "s");
+    const afterDispose = f.host.read("agent/pre-step", { session_id: "s" });
+    assert.equal(typeof afterDispose.compaction, "string");
+    assert.notEqual(afterDispose.compaction, afterCompact.compaction);
+  } finally { f.gate.dispose(); }
+});

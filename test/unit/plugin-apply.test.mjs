@@ -23,6 +23,7 @@ function createHost() {
   const cleanups = [];
   const handlers = new Map();
   const routes = [];
+  const injections = [];
   let guard;
   const host = {
     webServer: {
@@ -47,8 +48,67 @@ function createHost() {
         };
       },
     },
+    inject(deps, callback) {
+      const entry = { deps, callback, active: false, cleanup: undefined };
+      injections.push(entry);
+      return {
+        dispose() {
+          if (!entry.active) return;
+          entry.active = false;
+          const cleanup = entry.cleanup;
+          entry.cleanup = undefined;
+          if (typeof cleanup === "function") cleanup();
+        },
+      };
+    },
   };
-  return { host, handlers, routes, guard: () => guard, dispose: () => cleanups.reverse().forEach((cleanup) => cleanup()) };
+  return {
+    host, handlers, routes, injections,
+    guard: () => guard,
+    activateService(name, service) {
+      const entry = injections.find(candidate => candidate.deps.includes(name));
+      assert.ok(entry, `no injection registered for ${name}`);
+      entry.active = true;
+      entry.cleanup = entry.callback({ reflect: { get: key => (key === name ? service : undefined) } });
+      return entry;
+    },
+    dispose: () => cleanups.reverse().forEach((cleanup) => cleanup()),
+  };
+}
+
+function policyService() {
+  const resolvers = new Set();
+  const calls = [];
+  let overrides = new Map();
+  const service = {
+    calls,
+    resolvers,
+    registrations: 0,
+    registerPolicyResolver(resolver) {
+      resolvers.add(resolver);
+      this.registrations += 1;
+      calls.push(["register"]);
+      return () => { resolvers.delete(resolver); calls.push(["unregister"]); };
+    },
+    setSessionPolicy(id, mode) {
+      overrides.set(id, mode);
+      calls.push(["set", id, mode]);
+    },
+    clearSessionPolicy(id) {
+      overrides.delete(id);
+      calls.push(["clear", id]);
+    },
+    getSessionPolicy(id, session) {
+      if (overrides.has(id)) return overrides.get(id);
+      let mode = "normal";
+      for (const resolver of resolvers) {
+        const result = resolver(id, session);
+        if (result === "off") mode = "off";
+      }
+      return mode;
+    },
+  };
+  return service;
 }
 
 test("the installed official 1.0.0 adapter is resolvable; missing peers must fail", () => {
@@ -413,6 +473,92 @@ test("a policy toggle affects the next pre-step rather than an active step", asy
       async () => ({ kind: "enter", messages: [openVikingMessage()] }),
     );
     assert.equal(next.messages.length, 0);
+  } finally {
+    fixture.dispose();
+    setOpenVikingEnabled(id, true);
+  }
+});
+
+test("the 1.0.8 policy service receives manager admission and becomes the gate", async () => {
+  const id = "apply-policy-service";
+  setOpenVikingEnabled(id, true);
+  const fixture = createHost();
+  const service = policyService();
+  try {
+    const officialFiber = { state: 2, provisions: new Set([{ name: "openvikingMemory", value: service }]) };
+    const runtime = { name: "openviking-memory", fibers: new Set([officialFiber]) };
+    fixture.host.registry = {
+      get: key => (key === resolvedOpenVikingAdapter.plugin ? runtime : undefined),
+      forEach: visit => visit(runtime),
+    };
+    apply(fixture.host);
+    assert.ok(fixture.injections.some(entry => entry.deps.includes("openvikingMemory")));
+    fixture.activateService("openvikingMemory", service);
+    assert.deepEqual(getSessionGateStatus(), { available: true, kind: "policy" });
+    assert.equal(service.resolvers.size, 1);
+    assert.equal(service.calls.filter(([kind]) => kind === "set" || kind === "clear").length, 0);
+    const [resolver] = [...service.resolvers];
+    assert.equal(resolver(id), "normal");
+
+    // Official 1.0.8 also propagates an off parent along parentSession to a
+    // fork (origin "side"). While the policy service is active the manager's
+    // own admission must agree, or the UI would show full for an off fork.
+    const parentId = `${id}-parent`;
+    const forkId = `${id}-fork`;
+    setOpenVikingEnabled(parentId, false);
+    fixture.handlers.get("session/created")({ id: forkId, header: { origin: "side", parentSession: parentId } });
+    assert.equal(resolver(forkId), "off");
+    setOpenVikingEnabled(parentId, true);
+    assert.equal(resolver(forkId), "normal");
+
+    const preStep = fixture.handlers.get("agent/pre-step");
+    const active = await preStep(
+      { agent: { id, session: { id } }, turn: 1, step: 1 },
+      async () => {
+        // The choice changes after this step was admitted.
+        setOpenVikingEnabled(id, false);
+        return { kind: "enter", messages: [openVikingMessage()] };
+      },
+    );
+    assert.equal(active.messages.length, 1);
+    assert.equal(resolver(id), "normal", "the official resolver sees the active step snapshot");
+
+    const disabled = await preStep(
+      { agent: { id, session: { id } }, turn: 2, step: 1 },
+      async () => ({ kind: "enter", messages: [openVikingMessage()] }),
+    );
+    assert.equal(disabled.messages.length, 0);
+    assert.equal(resolver(id), "off");
+
+    setOpenVikingEnabled(id, true);
+    fixture.handlers.get("session/event")({ id }, { type: "turn/end" });
+    assert.equal(resolver(id), "normal");
+    assert.equal(service.calls.filter(([kind]) => kind === "set" || kind === "clear").length, 0,
+      "notification never writes the shared override table");
+  } finally {
+    fixture.dispose();
+    setOpenVikingEnabled(id, true);
+  }
+  assert.equal(service.resolvers.size, 0, "leaving the scope unregisters the policy resolver");
+  assert.equal(service.calls.some(([kind]) => kind === "unregister"), true);
+});
+
+test("a same-shaped service that is not provided by the official fiber is ignored", async () => {
+  const id = "apply-policy-foreign-service";
+  setOpenVikingEnabled(id, true);
+  const fixture = createHost();
+  const service = policyService();
+  try {
+    fixture.host.registry = {
+      get: key => (key === resolvedOpenVikingAdapter.plugin
+        ? { name: "openviking-memory", fibers: new Set([{ state: 2, provisions: new Set() }]) }
+        : undefined),
+      forEach: () => {},
+    };
+    apply(fixture.host);
+    fixture.activateService("openvikingMemory", service);
+    assert.notEqual(getSessionGateStatus().kind, "policy");
+    assert.equal(service.resolvers.size, 0, "a foreign provider must not install its resolver");
   } finally {
     fixture.dispose();
     setOpenVikingEnabled(id, true);

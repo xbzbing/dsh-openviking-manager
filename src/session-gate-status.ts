@@ -4,7 +4,7 @@ export type SessionGateReason = "plugin-unavailable" | "unsupported-version" | "
   | "fingerprint-mismatch" | "contract-mismatch" | "module-mismatch" | "adapter-replaced";
 
 export type SessionGateStatus =
-  | { available: true; kind: "legacy" | "flow" }
+  | { available: true; kind: "legacy" | "flow" | "policy" }
   | { available: false; kind: "unavailable"; reason: SessionGateReason };
 
 const readers = new Map<symbol, () => SessionGateStatus>();

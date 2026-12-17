@@ -60,6 +60,12 @@ export class SessionAdmissionRegistry {
     private readonly selected: (id: string) => MemoryMode | undefined = () => undefined,
     private readonly fallback: () => MemoryAdmission | undefined = () => undefined,
     private readonly restricted: () => RestrictedSessionDefaults = () => DEFAULT_RESTRICTED_SESSION_DEFAULTS,
+    // Official 1.0.8 inherits the strictest policy along every parentSession,
+    // including forks whose origin is not "subagent". When its policy service
+    // is active the manager follows the same inheritance so the UI and the
+    // enforced policy cannot disagree; older versions keep the subagent-only
+    // lineage rule.
+    private readonly inheritAcrossParentSessions: () => boolean = () => false,
   ) {}
 
   private state(id: string): SessionState {
@@ -157,6 +163,7 @@ export class SessionAdmissionRegistry {
       requestedMode: state?.requested ?? this.selected(id),
       origin: subagent ? "subagent" : state?.origin,
       parentMode: this.parentIsOff(id, subagent) ? "off" : undefined,
+      inheritParentOff: this.inheritAcrossParentSessions(),
       automation: state?.automation,
     }, this.restricted());
     const fallback = this.fallback();
@@ -167,7 +174,8 @@ export class SessionAdmissionRegistry {
     const visited = new Set<string>();
     let current = this.states.get(id);
     let currentId = id;
-    while (current && (subagent || current.origin === "subagent") && current.parent) {
+    const inherits = () => subagent || current?.origin === "subagent" || this.inheritAcrossParentSessions();
+    while (current && inherits() && current.parent) {
       if (visited.has(currentId)) return true;
       visited.add(currentId);
       const parent = current.parent;
@@ -184,11 +192,19 @@ export class SessionAdmissionRegistry {
     if (event === "agent/created" || event === "session/dispose") return live;
     const step = this.steps.get(id);
     // The authoritative flow payload can identify a subagent after the step was
-    // computed from a session header that did not say so. Tighten toward off and
-    // never the other way: a snapshot taken without that fact must not outvote a
-    // user who closed subagents, while a live answer must not reopen a closed
-    // step either.
-    if (step && subagent && step.mode !== "off" && live.mode === "off") return live;
+    // computed from a session header that did not say so. A parent's off (also
+    // inherited by forks under the official 1.0.8 policy service) must likewise
+    // tighten an already-admitted step because the official store propagates
+    // it independently of this manager's snapshot. Tighten toward off and never
+    // the other way: a snapshot taken without that fact must not outvote a user
+    // who closed subagents or a parent, while a live answer must not reopen a
+    // closed step either.
+    // `live.reason` is a first-cause category: an explicit off on the fork
+    // itself reports "user" even when a parent is also off, so asking whether
+    // the parent chain is closed must be independent of that reason.
+    const closedParent = this.parentIsOff(id, subagent || this.states.get(id)?.origin === "subagent");
+    const tightenedByLineage = subagent || this.states.get(id)?.origin === "subagent" || closedParent;
+    if (step && tightenedByLineage && step.mode !== "off" && live.mode === "off") return live;
     return step ?? live;
   }
 
@@ -200,8 +216,10 @@ export class SessionAdmissionRegistry {
   private hasLiveChild(id: string, visited = new Set<string>()): boolean {
     if (visited.has(id)) return false;
     visited.add(id);
+    const inherits = this.inheritAcrossParentSessions();
     for (const [childId, child] of this.states) {
-      if (child.origin === "subagent" && child.parent === id && (!child.released || this.hasLiveChild(childId, visited))) return true;
+      if (child.parent !== id) continue;
+      if ((child.origin === "subagent" || inherits) && (!child.released || this.hasLiveChild(childId, visited))) return true;
     }
     return false;
   }
