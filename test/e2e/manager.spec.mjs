@@ -199,7 +199,7 @@ test("disables an unavailable session gate without claiming the stored off state
     showInputToggle: true,
     sessionGateStatus: () => available
       ? { available: true, kind: "flow" }
-      : { available: false, kind: "unavailable", reason: "unsupported-version" },
+      : { available: false, kind: "unavailable", reason: "adapter-unavailable" },
   });
   try {
     const pin = await fetch(`${fixture.url}/plugins/dsh-openviking-manager/api/session-toggle`, {
@@ -219,7 +219,7 @@ test("disables an unavailable session gate without claiming the stored off state
     await expect(toggle).toHaveAttribute("data-ovm-tip", /cannot confirm/);
     await expect(toggle).not.toHaveAttribute("title");
     const state = await page.request.get(`${fixture.url}/plugins/dsh-openviking-manager/api/session-toggle?sessionId=standalone-session`);
-    expect(await state.json()).toMatchObject({ ok: true, value: { enabled: false, available: false, reason: "unsupported-version" } });
+    expect(await state.json()).toMatchObject({ ok: true, value: { enabled: false, available: false, reason: "adapter-unavailable" } });
     await page.setViewportSize({ width: 320, height: 820 });
     await expect(toggle).toBeVisible();
     expect(await describedReason(toggle)).toMatch(/unavailable/);
@@ -248,7 +248,7 @@ test("keeps the last confirmed state while a PUT is pending and never shows off 
     showInputToggle: true,
     sessionGateStatus: () => available
       ? { available: true, kind: "flow" }
-      : { available: false, kind: "unavailable", reason: "unsupported-version" },
+      : { available: false, kind: "unavailable", reason: "adapter-unavailable" },
   });
   let releasePut;
   const pendingPut = new Promise((resolve) => { releasePut = resolve; });
@@ -384,7 +384,7 @@ test("explains an unavailable gate in Chinese without claiming memory is off", a
   });
   const fixture = await startManagerFixture({
     showInputToggle: true,
-    sessionGateStatus: () => ({ available: false, kind: "unavailable", reason: "unsupported-version" }),
+    sessionGateStatus: () => ({ available: false, kind: "unavailable", reason: "adapter-unavailable" }),
   });
   try {
     await page.goto(fixture.url);
@@ -405,7 +405,7 @@ test("rechecks availability on window focus and visibility, then confirms the cu
     showInputToggle: true,
     sessionGateStatus: () => available
       ? { available: true, kind: "flow" }
-      : { available: false, kind: "unavailable", reason: "unsupported-version" },
+      : { available: false, kind: "unavailable", reason: "adapter-unavailable" },
   });
   try {
     await page.goto(fixture.url);

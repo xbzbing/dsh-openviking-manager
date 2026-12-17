@@ -23,8 +23,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # package.json engines: >=22
-        node: ['22.x', '24.x']
+        # package.json engines: >=24.9.0
+        node: ['24.x', '26.x']
     steps:
       - uses: actions/checkout@v7
 

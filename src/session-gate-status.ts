@@ -1,10 +1,10 @@
 /** Safe, bounded capability data returned by the existing session-toggle API.
  * No package paths, import errors or secrets cross into the browser. */
-export type SessionGateReason = "plugin-unavailable" | "unsupported-version" | "adapter-unavailable"
-  | "fingerprint-mismatch" | "contract-mismatch" | "module-mismatch" | "adapter-replaced";
+export type SessionGateReason = "plugin-unavailable" | "adapter-unavailable"
+  | "contract-mismatch" | "module-mismatch" | "adapter-replaced";
 
 export type SessionGateStatus =
-  | { available: true; kind: "legacy" | "flow" | "policy" }
+  | { available: true; kind: "flow" | "policy" }
   | { available: false; kind: "unavailable"; reason: SessionGateReason };
 
 const readers = new Map<symbol, () => SessionGateStatus>();

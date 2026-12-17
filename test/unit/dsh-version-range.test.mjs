@@ -176,7 +176,7 @@ test("the declared range starts at the supported floor and stays open-ended", as
   const range = pkg.engines.dsh;
   const { min, max } = parseRange(range);
 
-  assert.equal(min, "0.2.2-rc.1", `"${range}" must start at the supported floor 0.2.2-rc.1`);
+  assert.equal(min, "0.2.2-rc.5", `"${range}" must start at the supported floor 0.2.2-rc.5`);
   assert.equal(
     max,
     undefined,
@@ -186,7 +186,7 @@ test("the declared range starts at the supported floor and stays open-ended", as
   // Every runtime above the floor is claimed, prereleases included; DSH matches
   // with includePrerelease, so 0.3.0-alpha.1 must satisfy the range.
   for (const version of [
-    "0.2.2-rc.1",
+    "0.2.2-rc.5",
     "0.2.2",
     "0.2.3-alpha.4",
     "0.3.0-alpha.1",
@@ -200,11 +200,44 @@ test("the declared range starts at the supported floor and stays open-ended", as
     );
   }
 
-  for (const version of ["0.2.2-alpha.1", "0.2.1", "0.1.6-alpha.2"]) {
+  for (const version of ["0.2.2-rc.4", "0.2.2-alpha.1", "0.2.1", "0.1.6-alpha.2"]) {
     assert.equal(
       satisfies(version, range),
       false,
       `"${range}" must not claim ${version}: it is below the supported floor`,
     );
   }
+});
+
+function nodeMatrix(text) {
+  const line = /^\s*node:\s*\[([^\]]*)\]\s*$/m.exec(text);
+  assert.ok(line, "the CI workflow must declare a node matrix");
+  const entries = [...line[1].matchAll(/['"]([^'"]+)['"]/g)].map(match => match[1]);
+  assert.ok(entries.length > 0, "the node matrix must not be empty");
+  return entries;
+}
+
+function nodeMajor(entry) {
+  const match = /^(\d+)\.x$/.exec(entry);
+  assert.ok(match, `node matrix entry "${entry}" must be a major line like 24.x`);
+  return Number(match[1]);
+}
+
+test("Node floor and CI matrix cover the supported runtimes", async () => {
+  const pkg = await manifest();
+  assert.equal(pkg.engines.node, ">=24.9.0");
+  const floor = parseVersion(pkg.engines.node.slice(2));
+  const ci = await readFile(join(root, ".github/workflows/ci.yml"), "utf8");
+  const majors = nodeMatrix(ci).map(nodeMajor);
+  assert.ok(majors.includes(floor.core[0]), `the CI matrix must include the floor major ${floor.core[0]}.x`);
+  assert.ok(majors.includes(26), "the CI matrix must keep the current major 26.x covered");
+  for (const major of majors) {
+    assert.ok(major >= floor.core[0], `the CI matrix major ${major}.x is below engines.node ${pkg.engines.node}`);
+  }
+  const release = await readFile(join(root, ".github/workflows/release.yml"), "utf8");
+  const releaseNode = /node-version:\s*['"](\d+\.x)['"]/.exec(release)?.[1];
+  assert.ok(releaseNode, "the release workflow must pin a node major");
+  const releaseMajor = nodeMajor(releaseNode);
+  assert.ok(releaseMajor >= floor.core[0], "the release workflow node major is below engines.node");
+  assert.ok(majors.includes(releaseMajor), "the release workflow node major must be covered by the CI matrix");
 });
