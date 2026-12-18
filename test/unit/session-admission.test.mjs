@@ -43,9 +43,53 @@ test("manual off and a confirmed parent off are still stricter than any default"
   assert.equal(resolveMemoryAdmission({ origin: "subagent", parentMode: "off" }, { subagent: "full", automation: "full" }).mode, "off");
 });
 
-test("only two memory modes are accepted", () => {
+test("full, read-only and off are the accepted memory modes", () => {
   assert.equal(isMemoryMode("full"), true);
   assert.equal(isMemoryMode("off"), true);
-  assert.equal(isMemoryMode("read-only"), false);
+  assert.equal(isMemoryMode("read-only"), true);
   assert.equal(isMemoryMode(undefined), false);
+  assert.equal(isMemoryMode("readonly"), false);
+});
+
+test("read-only keeps reads, blocks writes and propagates the strictest parent mode", () => {
+  assert.deepEqual(resolveMemoryAdmission({ requestedMode: "read-only" }), {
+    mode: "read-only", reason: "user", canRead: true, canWrite: false,
+  });
+  assert.deepEqual(resolveMemoryAdmission({ origin: "subagent", parentMode: "read-only" }), {
+    mode: "read-only", reason: "parent-task", canRead: true, canWrite: false,
+  });
+  assert.deepEqual(resolveMemoryAdmission({ origin: "side", parentMode: "read-only", inheritParentOff: true }), {
+    mode: "read-only", reason: "parent-task", canRead: true, canWrite: false,
+  });
+  assert.equal(resolveMemoryAdmission({ origin: "side", parentMode: "read-only" }).mode, "full",
+    "older versions keep the subagent-only lineage rule");
+  assert.equal(resolveMemoryAdmission({ requestedMode: "read-only", parentMode: "off", inheritParentOff: true }).mode, "off");
+});
+
+test("restricted defaults can choose read-only without overriding parent off", () => {
+  const defaults = { subagent: "read-only", automation: "read-only" };
+  assert.deepEqual(resolveMemoryAdmission({ origin: "subagent" }, defaults), {
+    mode: "read-only", reason: "subagent", canRead: true, canWrite: false,
+  });
+  assert.deepEqual(resolveMemoryAdmission({ automation: true }, defaults), {
+    mode: "read-only", reason: "schedule-task", canRead: true, canWrite: false,
+  });
+  assert.equal(resolveMemoryAdmission({ origin: "subagent", parentMode: "off" }, defaults).mode, "off");
+});
+
+test("an explicit read-only choice cannot reopen restricted defaults that are off", () => {
+  const closed = { subagent: "off", automation: "off" };
+  assert.deepEqual(resolveMemoryAdmission({ requestedMode: "read-only", origin: "subagent" }, closed), {
+    mode: "off", reason: "subagent", canRead: false, canWrite: false,
+  });
+  assert.deepEqual(resolveMemoryAdmission({ requestedMode: "read-only", automation: true }, closed), {
+    mode: "off", reason: "schedule-task", canRead: false, canWrite: false,
+  });
+  assert.deepEqual(resolveMemoryAdmission({ origin: "subagent", parentMode: "read-only" }, closed), {
+    mode: "off", reason: "subagent", canRead: false, canWrite: false,
+  });
+  assert.deepEqual(resolveMemoryAdmission({ requestedMode: "read-only", origin: "subagent", parentMode: "read-only" },
+    { subagent: "full", automation: "full" }), {
+    mode: "read-only", reason: "parent-task", canRead: true, canWrite: false,
+  });
 });

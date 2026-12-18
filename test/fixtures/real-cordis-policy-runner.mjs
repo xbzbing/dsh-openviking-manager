@@ -119,7 +119,7 @@ function makeAgent(id, header = {}) {
   return agent;
 }
 async function serial(event, ...args) { return app.serial(event, ...args); }
-async function enterStep(agent, turn = 1) {
+async function enterStep(agent, turn = 1, promptText = `fixture prompt ${agent.id}`) {
   const decision = await app.waterfall("agent/pre-step", {
     agent,
     signal: new AbortController().signal,
@@ -128,7 +128,7 @@ async function enterStep(agent, turn = 1) {
   }, () => ({
     kind: "enter",
     startsRequestSeries: true,
-    messages: [{ id: `prompt-${agent.id}-${turn}`, source: { kind: "user" }, role: "user", content: [{ type: "text", text: `fixture prompt ${agent.id}` }] }],
+    messages: [{ id: `prompt-${agent.id}-${turn}`, source: { kind: "user" }, role: "user", content: [{ type: "text", text: promptText }] }],
   }));
   assert.equal(decision.kind, "enter");
   assert.equal(isOpenVikingEnabledForActiveStep(agent.id), true, `the real pre-step waterfall must snapshot ${agent.id} as full`);
@@ -285,6 +285,62 @@ try {
     assert.equal(app.registry.get(manager), undefined);
     assert.equal(app.registry.get(official), undefined);
     assert.equal(app.reflect.get("openvikingMemory", false), undefined, "disposing official must retract the old service");
+  } else if (scenario === "read-only") {
+    const messageWrites = () => requests.filter(item => /\/sessions\/[^/]+\/messages(?:\/batch)?$/.test(item.path)).length;
+    const searches = () => requests.filter(item => item.path === "/api/v1/search/search").length;
+    const denyReason = value => typeof value === "string" ? value : value?.reason;
+    const reader = makeAgent("read-only-reader");
+    await serial("session/created", reader.session);
+    await serial("agent/created", { agent: reader, source: "new" });
+    await enterStep(reader, 1);
+    const messagesBefore = messageWrites();
+    await serial("session/event", reader.session, {
+      type: "user/message", data: { role: "user", content: [{ type: "text", text: "capture while full" }] },
+    });
+    await serial("session/flush", reader.session);
+    assert.ok(messageWrites() > messagesBefore, "a full step captures through the official flow");
+
+    const readOnly = await callRoute("/plugins/dsh-openviking-manager/api/session-toggle", "PUT", { sessionId: reader.id, mode: "read-only" });
+    assert.equal(readOnly.status, 200, JSON.stringify(readOnly.body));
+    assert.equal(readOnly.body.value.mode, "read-only");
+    assert.deepEqual(readOnly.body.value.modes, ["full", "read-only", "off"]);
+    const policy = officialService();
+    assert.equal(policy.getSessionPolicy(reader.id, reader.session), "normal",
+      "the current full step keeps its snapshot while live switches to read-only");
+    assert.equal(rootGuards.map(fn => fn({ name: "mcp__openviking__write", arguments: {}, agent: reader })).find(Boolean), undefined,
+      "the active full step still allows writes");
+    const messagesAfterSwitch = messageWrites();
+    await serial("session/event", reader.session, {
+      type: "user/message", data: { role: "user", content: [{ type: "text", text: "finish the active full step" }] },
+    });
+    await serial("session/flush", reader.session);
+    assert.ok(messageWrites() > messagesAfterSwitch, "snapshot capture continues to the end of its step");
+
+    await serial("session/event", reader.session, { type: "turn/end" });
+    assert.equal(policy.getSessionPolicy(reader.id, reader.session), "read-only");
+    assert.ok(reader.restrictions.some(filter => filter.deny?.includes("mcp__openviking__write")),
+      "official read-only installs its native write-tool restriction");
+    const managerDeny = rootGuards.map(fn => fn({ name: "mcp__openviking__write", arguments: {}, agent: reader })).find(Boolean);
+    assert.match(denyReason(managerDeny) ?? "", /read-only/i, "the manager fallback guard agrees");
+    assert.equal(rootGuards.map(fn => fn({ name: "mcp__openviking__search", arguments: {}, agent: reader })).find(Boolean), undefined,
+      "manager read-only keeps search");
+    const officialDeny = reader.guards.map(fn => fn({ name: "mcp__openviking__write", arguments: {}, agent: reader })).find(Boolean);
+    assert.match(denyReason(officialDeny) ?? "", /read-only/i, "the official guard denies writes");
+
+    const searchesBefore = searches();
+    const decision = await enterStep(reader, 2, "read-only recall prompt");
+    assert.ok(searches() > searchesBefore, "read-only keeps automatic recall reads");
+    assert.ok(decision.messages.length > 1, "recall context still reaches the model");
+    const writesBeforeReadOnlyCapture = countWrites();
+    const messagesBeforeReadOnlyCapture = messageWrites();
+    await serial("session/event", reader.session, {
+      type: "user/message", data: { role: "user", content: [{ type: "text", text: "must not be captured" }] },
+    });
+    await serial("session/flush", reader.session);
+    assert.equal(messageWrites(), messagesBeforeReadOnlyCapture, "read-only blocks capture messages");
+    assert.equal(countWrites(), writesBeforeReadOnlyCapture, "read-only blocks capture and commit writes");
+    await serial("session/event", reader.session, { type: "compaction/start" });
+    assert.equal(countWrites(), writesBeforeReadOnlyCapture, "read-only compaction stays read-only");
   } else {
     throw new Error(`unknown scenario ${scenario}`);
   }

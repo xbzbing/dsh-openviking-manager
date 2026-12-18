@@ -11,6 +11,7 @@ import { InputPillCard } from "./input-pill-card.js";
 import { ManagerHeader, type VersionView } from "./manager-header.js";
 import { McpToolsCard, mcpToolsLevelOf, type McpToolsLevel } from "./mcp-tools-card.js";
 import { RestrictedSessionsCard, restrictedModeOf, type RestrictedModes } from "./restricted-sessions-card.js";
+import { sessionModesFromResponse, type MemoryMode } from "./session-mode.js";
 import { setShowInputToggle } from "./ui-preferences.js";
 
 export interface ConfigView { url: string; account: string; user: string; apiKeySet: boolean; apiKeyMasked: string; }
@@ -139,6 +140,7 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
   /** Defaults for sessions the host classified (subagents, schedule tasks).
    * undefined hides the card on hosts that do not serve the preference yet. */
   const [restricted, setRestricted] = useState<RestrictedModes>();
+  const [restrictedModes, setRestrictedModes] = useState<readonly MemoryMode[]>(["off", "full"]);
   const [restrictedBusy, setRestrictedBusy] = useState(false);
   const [restrictedStatus, setRestrictedStatus] = useState("");
   // The first-load pass pins product defaults and may reload the official
@@ -216,12 +218,16 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
         mcpTools?: unknown;
         subagentMode?: unknown;
         automationMode?: unknown;
+        modes?: unknown;
       };
       setInputPill(typeof value.showInputToggle === "boolean" ? value.showInputToggle : undefined);
       setMcpTools(mcpToolsLevelOf(value.mcpTools));
+      const modes = sessionModesFromResponse(value.modes);
       const subagentMode = restrictedModeOf(value.subagentMode);
       const automationMode = restrictedModeOf(value.automationMode);
-      setRestricted(subagentMode && automationMode ? { subagentMode, automationMode } : undefined);
+      setRestrictedModes(modes);
+      setRestricted(subagentMode && automationMode && modes.includes(subagentMode) && modes.includes(automationMode)
+        ? { subagentMode, automationMode } : undefined);
     } catch {
       setInputPill(undefined);
       setMcpTools(undefined);
@@ -268,17 +274,29 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
   };
   const saveRestricted = async (next: RestrictedModes) => {
     const previous = restricted;
+    if (!previous) return;
+    // GET projects an unenforceable stored read-only default to its effective
+    // off value. Send only the field the user changed so saving another field
+    // cannot overwrite that hidden read-only choice on disk.
+    const patch: Partial<RestrictedModes> = {};
+    if (next.subagentMode !== previous.subagentMode) patch.subagentMode = next.subagentMode;
+    if (next.automationMode !== previous.automationMode) patch.automationMode = next.automationMode;
+    if (Object.keys(patch).length === 0) return;
     setRestricted(next);
     setRestrictedBusy(true);
     try {
       const value = (await responseJson(await fetchFn(`${apiPrefix}/ui-preferences`, {
         method: "PUT",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify(next),
-      }))).value as { subagentMode?: unknown; automationMode?: unknown };
+        body: JSON.stringify(patch),
+      }))).value as { subagentMode?: unknown; automationMode?: unknown; modes?: unknown };
+      const modes = sessionModesFromResponse(value.modes);
       const subagentMode = restrictedModeOf(value.subagentMode);
       const automationMode = restrictedModeOf(value.automationMode);
-      if (!subagentMode || !automationMode) throw new Error("invalid preferences response");
+      if (!subagentMode || !automationMode || !modes.includes(subagentMode) || !modes.includes(automationMode)) {
+        throw new Error("invalid preferences response");
+      }
+      setRestrictedModes(modes);
       setRestricted({ subagentMode, automationMode });
       setRestrictedStatus(t("restrictedSaved"));
     } catch {
@@ -833,6 +851,7 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
     {restricted === undefined ? null : (
       <RestrictedSessionsCard
         value={restricted}
+        modes={restrictedModes}
         busy={restrictedBusy}
         status={restrictedStatus}
         onChange={(next) => void saveRestricted(next)}

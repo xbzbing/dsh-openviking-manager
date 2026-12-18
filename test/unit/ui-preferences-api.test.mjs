@@ -45,7 +45,9 @@ test("defaults hide the composer pill and block MCP remember", async (t) => {
   const response = await fetch(`${base}${PREFERENCES_PATH}`);
   assert.equal(response.status, 200);
   assert.equal(response.headers.get("cache-control"), "no-store");
-  assert.deepEqual(await response.json(), { ok: true, value: { showInputToggle: false, mcpTools: "no-remember", subagentMode: "full", automationMode: "full" } });
+  assert.deepEqual(await response.json(), { ok: true, value: {
+    showInputToggle: false, mcpTools: "no-remember", subagentMode: "full", automationMode: "full", modes: ["full", "off"],
+  } });
 });
 
 test("saving the pill preference writes the plugin's own file and leaves ovcli.conf alone", async (t) => {
@@ -56,7 +58,9 @@ test("saving the pill preference writes the plugin's own file and leaves ovcli.c
   const saved = await put(base, { showInputToggle: true });
   assert.equal(saved.status, 200);
   assert.equal(saved.cache, "no-store");
-  assert.deepEqual(saved.json, { ok: true, value: { showInputToggle: true, mcpTools: "no-remember", subagentMode: "full", automationMode: "full" } });
+  assert.deepEqual(saved.json, { ok: true, value: {
+    showInputToggle: true, mcpTools: "no-remember", subagentMode: "full", automationMode: "full", modes: ["full", "off"],
+  } });
   assert.deepEqual(JSON.parse(await readFile(preferencesPath, "utf8")), { showInputToggle: true });
   assert.equal(await readFile(ovcliPath, "utf8"), before);
 
@@ -68,7 +72,9 @@ test("a partial patch can allow explicit MCP remember again", async (t) => {
   const { base, preferencesPath } = await withRoutes(t);
   const saved = await put(base, { mcpTools: "all" });
   assert.equal(saved.status, 200);
-  assert.deepEqual(saved.json, { ok: true, value: { showInputToggle: false, mcpTools: "all", subagentMode: "full", automationMode: "full" } });
+  assert.deepEqual(saved.json, { ok: true, value: {
+    showInputToggle: false, mcpTools: "all", subagentMode: "full", automationMode: "full", modes: ["full", "off"],
+  } });
   assert.deepEqual(JSON.parse(await readFile(preferencesPath, "utf8")), { mcpTools: "all" });
 
   const read = await (await fetch(`${base}${PREFERENCES_PATH}`)).json();
@@ -109,12 +115,74 @@ test("the restricted-session defaults are saved and validated like the other pre
   assert.equal(saved.status, 200);
   assert.deepEqual(saved.json, { ok: true, value: {
     showInputToggle: false, mcpTools: "no-remember", subagentMode: "off", automationMode: "full",
+    modes: ["full", "off"],
   } });
   assert.deepEqual(JSON.parse(await readFile(preferencesPath, "utf8")), { subagentMode: "off", automationMode: "full" });
 
   const read = await (await fetch(`${base}${PREFERENCES_PATH}`)).json();
   assert.equal(read.value.subagentMode, "off");
   assert.equal(read.value.automationMode, "full");
+});
+
+test("read-only restricted defaults require the official policy service", async (t) => {
+  const { base, preferencesPath } = await withRoutes(t, {
+    sessionGateStatus: () => ({ available: true, kind: "flow" }),
+  });
+  const read = await (await fetch(`${base}${PREFERENCES_PATH}`)).json();
+  assert.deepEqual(read.value.modes, ["full", "off"]);
+  const rejected = await put(base, { subagentMode: "read-only" });
+  assert.equal(rejected.status, 409);
+  assert.equal(rejected.json.code, "session-mode-unsupported");
+  await assert.rejects(readFile(preferencesPath, "utf8"), { code: "ENOENT" });
+});
+
+test("the policy service exposes and saves read-only restricted defaults", async (t) => {
+  const { base, preferencesPath } = await withRoutes(t, {
+    sessionGateStatus: () => ({ available: true, kind: "policy" }),
+  });
+  const read = await (await fetch(`${base}${PREFERENCES_PATH}`)).json();
+  assert.deepEqual(read.value.modes, ["full", "read-only", "off"]);
+  const saved = await put(base, { subagentMode: "read-only", automationMode: "off" });
+  assert.equal(saved.status, 200);
+  assert.deepEqual(saved.json.value, {
+    showInputToggle: false, mcpTools: "no-remember", subagentMode: "read-only", automationMode: "off",
+    modes: ["full", "read-only", "off"],
+  });
+  assert.deepEqual(JSON.parse(await readFile(preferencesPath, "utf8")), {
+    subagentMode: "read-only", automationMode: "off",
+  });
+});
+
+test("a stored read-only default on a runtime without the service is projected fail-closed", async (t) => {
+  const { base, preferencesPath } = await withRoutes(t, {
+    sessionGateStatus: () => ({ available: true, kind: "flow" }),
+  });
+  await mkdir(dirname(preferencesPath), { recursive: true });
+  const stored = { subagentMode: "read-only", automationMode: "read-only", futureRoot: { keep: 1 } };
+  await writeFile(preferencesPath, JSON.stringify(stored), "utf8");
+  const read = await (await fetch(`${base}${PREFERENCES_PATH}`)).json();
+  assert.deepEqual(read.value, {
+    showInputToggle: false, mcpTools: "no-remember", subagentMode: "off", automationMode: "off",
+    modes: ["full", "off"],
+  });
+  assert.deepEqual(JSON.parse(await readFile(preferencesPath, "utf8")), stored, "the file is not rewritten");
+});
+
+test("saving one restricted field preserves the other hidden read-only default", async (t) => {
+  const { base, preferencesPath } = await withRoutes(t, {
+    sessionGateStatus: () => ({ available: true, kind: "flow" }),
+  });
+  await mkdir(dirname(preferencesPath), { recursive: true });
+  await writeFile(preferencesPath, JSON.stringify({ subagentMode: "read-only", automationMode: "full" }), "utf8");
+  const saved = await put(base, { automationMode: "off" });
+  assert.equal(saved.status, 200);
+  assert.deepEqual(saved.json.value, {
+    showInputToggle: false, mcpTools: "no-remember", subagentMode: "off", automationMode: "off",
+    modes: ["full", "off"],
+  });
+  assert.deepEqual(JSON.parse(await readFile(preferencesPath, "utf8")), {
+    subagentMode: "read-only", automationMode: "off",
+  });
 });
 
 test("the boolean this replaced migrates to the level and is retired on the next save", async (t) => {
@@ -190,8 +258,8 @@ test("a save keeps stored session modes and unknown root keys", async (t) => {
   assert.equal(saved.status, 200);
   assert.deepEqual(JSON.parse(await readFile(preferencesPath, "utf8")), {
     showInputToggle: false,
-    // A full-file save retires the removed read-only session level.
-    sessionModes: { "session-a": "off", "session-b": "full" },
+    // A full-file save preserves the stored read-only session level.
+    sessionModes: { "session-a": "off", "session-b": "read-only" },
     futureRoot: stored.futureRoot,
     // Not touched by this patch: only writing mcpTools retires the boolean.
     disableMcpRemember: false,

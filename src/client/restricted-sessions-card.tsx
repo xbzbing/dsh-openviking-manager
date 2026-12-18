@@ -1,20 +1,29 @@
 import type { Translation } from "./i18n.js";
 import { MenuSelect } from "./menu-select.js";
+import { isMemoryMode, SESSION_MODE_ORDER, type MemoryMode } from "./session-mode.js";
 
-/** The two admission modes a session can have. Subagents and automation tasks
- * are sessions the host classified, so their default is a preference here
- * rather than an explicit per-session choice. */
-export type RestrictedMode = "full" | "off";
+/** The admission modes a session can have. Subagents and automation tasks are
+ * sessions the host classified, so their default is a preference here rather
+ * than an explicit per-session choice. The server reports whether read-only is
+ * enforceable; older official plugins keep only full/off. */
+export type RestrictedMode = MemoryMode;
 
 /** Parse a persisted mode; anything else means the card stays hidden. */
 export function restrictedModeOf(value: unknown): RestrictedMode | undefined {
-  return value === "full" || value === "off" ? value : undefined;
+  return isMemoryMode(value) ? value : undefined;
 }
 
-const RESTRICTED_MODE_OPTIONS = (t: Translation) => [
-  { value: "off", label: t("restrictedOff") },
-  { value: "full", label: t("restrictedFull") },
-] as const;
+const RESTRICTED_MODE_LABEL_KEYS = {
+  off: "restrictedOff",
+  "read-only": "restrictedReadOnly",
+  full: "restrictedFull",
+} as const;
+
+const RESTRICTED_MODE_OPTIONS = (t: Translation, modes: readonly RestrictedMode[]) =>
+  SESSION_MODE_ORDER.filter((mode) => modes.includes(mode)).map((mode) => ({
+    value: mode,
+    label: t(RESTRICTED_MODE_LABEL_KEYS[mode]),
+  }));
 
 /** Defaults for the session kinds the host classified. */
 export interface RestrictedModes {
@@ -30,8 +39,9 @@ export function RestrictedSessionsCard(props: {
   status: string;
   onChange: (next: RestrictedModes) => void;
   t: Translation;
+  modes: readonly RestrictedMode[];
 }) {
-  const { value, busy, status, onChange, t } = props;
+  const { value, busy, status, onChange, t, modes } = props;
   return <section className="ovm-card" aria-label={t("restrictedTitle")}>
     <h2>{t("restrictedTitle")}</h2>
     <div className="ovm-restricted">
@@ -43,10 +53,10 @@ export function RestrictedSessionsCard(props: {
           describedBy="ovm-restricted-subagent-hint"
           value={value.subagentMode}
           disabled={busy}
-          options={RESTRICTED_MODE_OPTIONS(t)}
+          options={RESTRICTED_MODE_OPTIONS(t, modes)}
           onChange={(next) => {
             const mode = restrictedModeOf(next);
-            if (mode) onChange({ ...value, subagentMode: mode });
+            if (mode && modes.includes(mode)) onChange({ ...value, subagentMode: mode });
           }}
         />
         <p className="ovm-hint" id="ovm-restricted-subagent-hint">{t("restrictedSubagentHint")}</p>
@@ -59,10 +69,10 @@ export function RestrictedSessionsCard(props: {
           describedBy="ovm-restricted-automation-hint"
           value={value.automationMode}
           disabled={busy}
-          options={RESTRICTED_MODE_OPTIONS(t)}
+          options={RESTRICTED_MODE_OPTIONS(t, modes)}
           onChange={(next) => {
             const mode = restrictedModeOf(next);
-            if (mode) onChange({ ...value, automationMode: mode });
+            if (mode && modes.includes(mode)) onChange({ ...value, automationMode: mode });
           }}
         />
         <p className="ovm-hint" id="ovm-restricted-automation-hint">{t("restrictedAutomationHint")}</p>

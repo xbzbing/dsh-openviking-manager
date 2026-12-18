@@ -66,6 +66,32 @@ const RESTART_TIMEOUT_MS = 30_000;
 /** Each workspace costs one git identity resolution plus a workspace-layer
  * read, so the list is bounded rather than unbounded work per request. */
 const MAX_WORKSPACES = 64;
+const SESSION_MODES: readonly MemoryMode[] = ["full", "read-only", "off"];
+const TWO_SESSION_MODES: readonly MemoryMode[] = ["full", "off"];
+
+/** Read-only needs the official 1.0.8+ policy service: older versions have no
+ * enforcement path that keeps reads while blocking writes. */
+function supportsReadOnly(status: SessionGateStatus): boolean {
+  return status.available && status.kind === "policy";
+}
+
+function sessionModesFor(status: SessionGateStatus): readonly MemoryMode[] {
+  return supportsReadOnly(status) ? SESSION_MODES : TWO_SESSION_MODES;
+}
+
+/** A stored read-only default on a runtime that cannot enforce it is shown as
+ * its fail-closed effective mode; the file itself is not rewritten. */
+function uiPreferencesValue(preferences: UiPreferences, status: SessionGateStatus) {
+  const modes = sessionModesFor(status);
+  return {
+    ...preferences,
+    ...(modes.includes("read-only") ? {} : {
+      subagentMode: preferences.subagentMode === "read-only" ? "off" as const : preferences.subagentMode,
+      automationMode: preferences.automationMode === "read-only" ? "off" as const : preferences.automationMode,
+    }),
+    modes,
+  };
+}
 /** The directory the plugin process resolved its config for, i.e. the project
  * whose workspace layers the applied plugin actually loaded. */
 const HOST_CWD = process.cwd();
@@ -352,9 +378,11 @@ export function makeManagerRoutes(options: ManagerApiOptions = {}): WebRoute[] {
   const sessionValue = (sessionId: string) => {
     const status = (options.sessionGateStatus ?? getSessionGateStatus)();
     const policy = options.sessionAdmission?.get(sessionId);
+    const modes = sessionModesFor(status);
     return {
       sessionId, enabled: policy ? policy.mode !== "off" : isSessionOpenVikingEnabled(sessionId),
       available: status.available,
+      modes,
       ...(policy ? { mode: policy.mode, reason: policy.reason, canRead: policy.canRead, canWrite: policy.canWrite } : {}),
       ...(!status.available ? { reason: status.reason } : {}),
     };
@@ -545,15 +573,19 @@ export function makeManagerRoutes(options: ManagerApiOptions = {}): WebRoute[] {
             return;
           }
           const nextMode = mode === undefined && typeof input.enabled === "boolean" ? (input.enabled ? "full" : "off") : mode;
-          if (nextMode !== "full" && nextMode !== "off") {
-            writeJson(res, 400, { ok: false, error: "Provide enabled boolean or full/off mode" });
+          if (nextMode !== "full" && nextMode !== "read-only" && nextMode !== "off") {
+            writeJson(res, 400, { ok: false, error: "Provide enabled boolean or full/read-only/off mode" });
             return;
           }
           const status = (options.sessionGateStatus ?? getSessionGateStatus)();
           if (!status.available) {
             writeJson(res, 409, { ok: false, code: "session-gate-unavailable", error: "The OpenViking session gate is unavailable", value: {
-              sessionId, enabled: isSessionOpenVikingEnabled(sessionId), available: false, reason: status.reason,
+              sessionId, enabled: isSessionOpenVikingEnabled(sessionId), available: false, modes: sessionModesFor(status), reason: status.reason,
             } });
+            return;
+          }
+          if (nextMode === "read-only" && !supportsReadOnly(status)) {
+            writeJson(res, 409, { ok: false, code: "session-mode-unsupported", error: "Read-only mode requires the official OpenViking 1.0.8+ policy service", value: sessionValue(sessionId) });
             return;
           }
           if (options.sessionAdmission) {
@@ -586,7 +618,8 @@ export function makeManagerRoutes(options: ManagerApiOptions = {}): WebRoute[] {
         if (rejectCrossOrigin(req, res, allowedHosts)) return;
         if (req.method === "GET") {
           try {
-            writeJson(res, 200, { ok: true, value: await loadUiPreferences(preferencesPath) });
+            const status = (options.sessionGateStatus ?? getSessionGateStatus)();
+            writeJson(res, 200, { ok: true, value: uiPreferencesValue(await loadUiPreferences(preferencesPath), status) });
           } catch (error) {
             // A file that exists but cannot be read is reported, not replaced by
             // the defaults: the route must never look like the user chose them.
@@ -605,6 +638,11 @@ export function makeManagerRoutes(options: ManagerApiOptions = {}): WebRoute[] {
           writeJson(res, 400, { ok: false, error: error instanceof Error ? error.message : "Invalid preferences" });
           return;
         }
+        const status = (options.sessionGateStatus ?? getSessionGateStatus)();
+        if ((patch.subagentMode === "read-only" || patch.automationMode === "read-only") && !supportsReadOnly(status)) {
+          writeJson(res, 409, { ok: false, code: "session-mode-unsupported", error: "Read-only restricted defaults require the official OpenViking 1.0.8+ policy service" });
+          return;
+        }
         try {
           const saved = await saveUiPreferences(preferencesPath, patch);
           try {
@@ -614,7 +652,7 @@ export function makeManagerRoutes(options: ManagerApiOptions = {}): WebRoute[] {
             // turn a successful save into a 500. The next save or restart
             // re-applies the value.
           }
-          writeJson(res, 200, { ok: true, value: saved });
+          writeJson(res, 200, { ok: true, value: uiPreferencesValue(saved, status) });
         } catch (error) {
           writeJson(res, 500, { ok: false, error: error instanceof Error ? error.message : "Unable to save preferences" });
         }

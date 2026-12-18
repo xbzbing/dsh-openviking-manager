@@ -2,34 +2,31 @@ import { useEffect, useId, useRef, useState } from "react";
 import type { Translate } from "@deepseek-ai/dsh-client-ui-slots";
 import { IconChevronDownOutlineRegular, Menu, type MenuItem } from "@deepseek-ai/dsh-client-ui-primitives";
 import type { TranslationKey } from "./i18n.js";
+import { isMemoryMode, parseSessionModes, SESSION_MODE_ORDER, type MemoryMode } from "./session-mode.js";
 import { useShowInputToggle } from "./ui-preferences.js";
 
 export const DEFAULT_TOGGLE_API_PREFIX = "/plugins/dsh-openviking-manager/api";
 
 interface ToggleEnvelope {
   ok?: boolean;
-  value?: { sessionId?: unknown; enabled?: unknown; available?: unknown; mode?: unknown; canRead?: unknown; canWrite?: unknown };
+  value?: { sessionId?: unknown; enabled?: unknown; available?: unknown; mode?: unknown; canRead?: unknown; canWrite?: unknown; modes?: unknown };
   code?: string;
 }
 
-type MemoryMode = "full" | "off";
-type ToggleResult = { kind: "available"; enabled: boolean; mode: MemoryMode } | { kind: "unavailable" } | { kind: "unconfirmed" } | { kind: "failed" };
+type ToggleResult = { kind: "available"; enabled: boolean; mode: MemoryMode; modes: readonly MemoryMode[] } | { kind: "unavailable" } | { kind: "unconfirmed" } | { kind: "failed" };
 
 /** Least privilege first: the same ordering the platform's permission menu
  * uses, so "off" is the first row rather than a separate switch. */
-const MODE_ORDER: readonly MemoryMode[] = ["off", "full"];
 const MODE_LABEL_KEYS: Record<MemoryMode, TranslationKey> = {
   off: "toggleModeOff",
+  "read-only": "toggleModeReadOnly",
   full: "toggleModeFull",
 };
 const MODE_CLASS: Record<MemoryMode, string> = {
   off: " ovm-ovToggleOff",
+  "read-only": " ovm-ovToggleReadOnly",
   full: " ovm-ovToggleFull",
 };
-
-function isMemoryMode(mode: unknown): mode is MemoryMode {
-  return mode === "full" || mode === "off";
-}
 
 export interface OpenVikingToggleProps {
   sessionId: string;
@@ -66,15 +63,20 @@ async function requestToggle(
   // Older servers have only the boolean. An explicit unknown mode must not
   // silently degrade to it, nor may inconsistent capabilities confirm a mode.
   const mode = json.value.mode === undefined ? (enabled ? "full" : "off") : json.value.mode;
+  const modes = json.value.modes === undefined ? ["off", "full"] as const : parseSessionModes(json.value.modes);
+  if (!modes || !modes.includes(mode as MemoryMode)) return { kind: "failed" };
   if (!isMemoryMode(mode) || enabled !== (mode !== "off")
     || (canRead !== undefined && canRead !== (mode !== "off"))
     || (canWrite !== undefined && canWrite !== (mode === "full"))) return { kind: "failed" };
-  return { kind: "available", enabled, mode };
+  return { kind: "available", enabled, mode, modes };
 }
 
 export function OpenVikingToggle({ sessionId, t, apiPrefix = DEFAULT_TOGGLE_API_PREFIX, fetchFn = fetch }: OpenVikingToggleProps) {
   const scope = { sessionId, apiPrefix, fetchFn };
-  const [state, setState] = useState({ ...scope, enabled: true, mode: "full" as MemoryMode, available: false, restricted: false });
+  const [state, setState] = useState({
+    ...scope, enabled: true, mode: "full" as MemoryMode, available: false, restricted: false,
+    modes: ["off", "full"] as readonly MemoryMode[],
+  });
   const [busy, setBusy] = useState(true);
   const [failed, setFailed] = useState(false);
   /** A saved mode whose runtime admission could not be confirmed yet. */
@@ -90,7 +92,7 @@ export function OpenVikingToggle({ sessionId, t, apiPrefix = DEFAULT_TOGGLE_API_
   useEffect(() => {
     mutationGeneration.current = undefined;
     setUnconfirmed(false);
-    setState({ ...scope, enabled: true, mode: "full", available: false, restricted: false });
+    setState({ ...scope, enabled: true, mode: "full", available: false, restricted: false, modes: ["off", "full"] });
     const load = () => {
       // A focus change must not race a write already in flight.
       if (mutationGeneration.current !== undefined) return;
@@ -108,7 +110,7 @@ export function OpenVikingToggle({ sessionId, t, apiPrefix = DEFAULT_TOGGLE_API_
             signal: controller.signal,
           });
           if (generation.current !== current) return;
-          if (value.kind === "available") setState({ ...scope, enabled: value.enabled, mode: value.mode, available: true, restricted: false });
+          if (value.kind === "available") setState({ ...scope, enabled: value.enabled, mode: value.mode, available: true, restricted: false, modes: value.modes });
           // A read failure is retryable, but it must not masquerade as the
           // capability being gone; focus/visibilitychange re-reads clear it.
           else if (value.kind === "failed") setFailed(true);
@@ -136,7 +138,7 @@ export function OpenVikingToggle({ sessionId, t, apiPrefix = DEFAULT_TOGGLE_API_
   }, [apiPrefix, fetchFn, sessionId]);
 
   const changeMode = async (mode: MemoryMode): Promise<void> => {
-    if (pending || !available || mutationGeneration.current !== undefined) return;
+    if (pending || !available || !state.modes.includes(mode) || mutationGeneration.current !== undefined) return;
     setMenuOpen(false);
     const current = ++generation.current;
     mutationGeneration.current = current;
@@ -167,9 +169,10 @@ export function OpenVikingToggle({ sessionId, t, apiPrefix = DEFAULT_TOGGLE_API_
       }
       if (value.kind === "failed") throw new Error("toggle rejected");
       // Effective policy can be stricter than the user's choice (e.g. a
-      // subagent requesting full). Only the server response confirms state.
-      const requestedFull = mode === "full";
-      setState({ ...scope, enabled: value.enabled, mode: value.mode, available: true, restricted: requestedFull && value.mode !== "full" });
+      // subagent requesting full, or an off parent when requesting
+      // read-only). Only the server response confirms state.
+      const restricted = SESSION_MODE_ORDER.indexOf(value.mode) < SESSION_MODE_ORDER.indexOf(mode);
+      setState({ ...scope, enabled: value.enabled, mode: value.mode, available: true, restricted, modes: value.modes });
       setFailed(false);
     } catch {
       if (generation.current === current) setFailed(true);
@@ -186,7 +189,7 @@ export function OpenVikingToggle({ sessionId, t, apiPrefix = DEFAULT_TOGGLE_API_
     ? t("toggleLoading")
     : failed ? t(available ? "toggleFailed" : "toggleReadFailed")
       : !available ? t("toggleUnavailable")
-        : t(state.mode === "full" ? "toggleModeFullHint" : "toggleModeOffHint");
+        : t(state.mode === "full" ? "toggleModeFullHint" : state.mode === "read-only" ? "toggleModeReadOnlyHint" : "toggleModeOffHint");
   const reasons = [
     unconfirmed ? t("toggleUnconfirmed") : "",
     state.restricted ? t("togglePolicyRestricted") : "",
@@ -197,7 +200,7 @@ export function OpenVikingToggle({ sessionId, t, apiPrefix = DEFAULT_TOGGLE_API_
   // aria-describedby on a visually hidden node, not `title`, which would stack a
   // second native tooltip on the styled bubble.
   const hintId = useId();
-  const menuItems: MenuItem[] = MODE_ORDER.map((mode) => ({
+  const menuItems: MenuItem[] = SESSION_MODE_ORDER.filter((mode) => state.modes.includes(mode)).map((mode) => ({
     id: mode,
     label: t(MODE_LABEL_KEYS[mode]),
     disabled: pending || !available,
@@ -208,8 +211,8 @@ export function OpenVikingToggle({ sessionId, t, apiPrefix = DEFAULT_TOGGLE_API_
     <div className="ovm-ovToggleControls">
       {/* One control: the dot carries the current mode by shape as well as
           colour (full = filled circle, off = short dash, unknown = dashed
-          ring), and the pill opens the same two-way choice the settings page
-          documents, instead of a switch plus a select saying it twice. The
+          ring), and the pill opens the choices the server reports as
+          available, instead of a switch plus a select saying it twice. The
           mode is named in the menu and in the described hint, never as text
           next to the plugin name. */}
       <Menu

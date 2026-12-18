@@ -251,3 +251,113 @@ test("an explicit parent off tightens a fork even while the parent step is full"
   enabled.delete("parent");
   assert.equal(policy.forEvent("fork", "agent/pre-step").mode, "off");
 });
+
+test("read-only keeps reads and the active step snapshot, then applies to the next step", () => {
+  const selected = new Map();
+  const policy = new SessionAdmissionRegistry(undefined, id => selected.get(id), undefined,
+    () => ({ subagent: "full", automation: "full" }), () => true, () => true);
+  policy.observeSession({ id: "reader", header: {} });
+  assert.equal(policy.beginStep("reader", [human("h")]).mode, "full");
+  selected.set("reader", "read-only");
+  assert.deepEqual(policy.live("reader"), {
+    mode: "read-only", reason: "user", canRead: true, canWrite: false,
+  });
+  // The step was admitted as full before the switch; its snapshot survives.
+  assert.equal(policy.forEvent("reader", "session/event").mode, "full");
+  assert.equal(policy.forEvent("reader", "agent/pre-step").mode, "full");
+  policy.endStep("reader");
+  assert.equal(policy.beginStep("reader", []).mode, "read-only");
+  assert.equal(policy.forEvent("reader", "session/event").mode, "read-only");
+  selected.set("reader", "full");
+  assert.equal(policy.forEvent("reader", "agent/pre-step").mode, "read-only",
+    "switching back to full also waits for the next step");
+  policy.endStep("reader");
+  assert.equal(policy.live("reader").mode, "full");
+});
+
+test("read-only without the official policy service fails closed to off", () => {
+  const selected = new Map([["reader", "read-only"]]);
+  const policy = new SessionAdmissionRegistry(undefined, id => selected.get(id), undefined,
+    () => ({ subagent: "full", automation: "full" }), () => false, () => false);
+  policy.observeSession({ id: "reader", header: {} });
+  assert.deepEqual(policy.live("reader"), {
+    mode: "off", reason: "read-only-unavailable", canRead: false, canWrite: false,
+  });
+  assert.equal(policy.beginStep("reader", [human("h")]).mode, "off");
+});
+
+test("restricted read-only defaults require the capability and stay stricter under parent off", () => {
+  const off = new Set();
+  const enabled = new SessionAdmissionRegistry(id => !off.has(id), undefined, undefined,
+    () => ({ subagent: "read-only", automation: "read-only" }), () => true, () => false);
+  assert.deepEqual(enabled.live("child", true), {
+    mode: "off", reason: "read-only-unavailable", canRead: false, canWrite: false,
+  });
+
+  const capable = new SessionAdmissionRegistry(undefined, undefined, undefined,
+    () => ({ subagent: "read-only", automation: "read-only" }), () => true, () => true);
+  capable.observeSession({ id: "parent", header: {} });
+  capable.observeSession({ id: "child", header: { origin: "subagent", parentSession: "parent" } });
+  assert.deepEqual(capable.live("child"), {
+    mode: "read-only", reason: "subagent", canRead: true, canWrite: false,
+  });
+  capable.setMode("parent", "off");
+  assert.deepEqual(capable.live("child"), {
+    mode: "off", reason: "parent-task", canRead: false, canWrite: false,
+  });
+  assert.equal(capable.live("scheduled", true).mode, "read-only");
+});
+
+test("a read-only parent tightens a fork's full step and old versions do not inherit read-only", () => {
+  const selected = new Map();
+  const capable = new SessionAdmissionRegistry(undefined, id => selected.get(id), undefined,
+    () => ({ subagent: "full", automation: "full" }), () => true, () => true);
+  capable.observeSession({ id: "parent", header: {} });
+  capable.observeSession({ id: "fork", header: { origin: "side", parentSession: "parent" } });
+  assert.equal(capable.beginStep("fork", [human("h")]).mode, "full");
+  selected.set("parent", "read-only");
+  assert.equal(capable.live("fork").mode, "read-only");
+  assert.equal(capable.live("fork").reason, "parent-task");
+  assert.equal(capable.forEvent("fork", "agent/pre-step").mode, "read-only");
+  assert.equal(capable.forEvent("fork", "session/event").mode, "read-only");
+  capable.setMode("fork", "full");
+  assert.equal(capable.forEvent("fork", "agent/pre-step").mode, "read-only",
+    "an explicit full cannot override the read-only parent");
+
+  const old = new SessionAdmissionRegistry(undefined, id => selected.get(id), undefined,
+    () => ({ subagent: "full", automation: "full" }), () => false, () => false);
+  old.observeSession({ id: "parent", header: {} });
+  old.observeSession({ id: "fork", header: { origin: "side", parentSession: "parent" } });
+  assert.equal(old.live("fork").mode, "full");
+  old.observeSession({ id: "child", header: { origin: "subagent", parentSession: "parent" } });
+  assert.equal(old.live("child").mode, "off", "old versions inherit a downgraded read-only parent as off");
+});
+
+test("a read-only parent still tightens an active full step while the fork's own off waits", () => {
+  const selected = new Map();
+  const policy = new SessionAdmissionRegistry(undefined, id => selected.get(id), undefined,
+    () => ({ subagent: "full", automation: "full" }), () => true, () => true);
+  policy.observeSession({ id: "parent", header: {} });
+  policy.observeSession({ id: "fork", header: { origin: "side", parentSession: "parent" } });
+  assert.equal(policy.beginStep("fork", [human("h")]).mode, "full");
+  selected.set("fork", "off");
+  assert.equal(policy.forEvent("fork", "agent/pre-step").mode, "full",
+    "the fork's own mid-step off does not change its active snapshot");
+  selected.set("parent", "read-only");
+  assert.equal(policy.live("fork").mode, "off", "the fork's own explicit off is still live");
+  assert.equal(policy.forEvent("fork", "agent/pre-step").mode, "read-only",
+    "the parent's read-only inheritance tightens the active step without promoting own off");
+  policy.endStep("fork");
+  assert.equal(policy.live("fork").mode, "off");
+});
+
+test("a late subagent payload applies a closed default over an explicit read-only step", () => {
+  const selected = new Map([["child", "read-only"]]);
+  const policy = new SessionAdmissionRegistry(undefined, id => selected.get(id), undefined,
+    () => ({ subagent: "off", automation: "full" }), () => false, () => true);
+  assert.equal(policy.beginStep("child", [human("h")]).mode, "read-only");
+  assert.equal(policy.forEvent("child", "agent/pre-step").mode, "read-only");
+  assert.deepEqual(policy.forEvent("child", "agent/pre-step", true), {
+    mode: "off", reason: "subagent", canRead: false, canWrite: false,
+  });
+});

@@ -392,7 +392,7 @@ test("explains an unavailable gate in Chinese without claiming memory is off", a
     await expect(toggle).toHaveAttribute("aria-busy", "false");
     await expect(toggle).toHaveAttribute("aria-disabled", "true");
     await expect(toggle).toHaveAttribute("data-mode", "unknown");
-    expect(await describedReason(toggle)).toMatch(/开关不可用，无法确认记忆已关闭/);
+    expect(await describedReason(toggle)).toMatch(/开关不可用，无法确认记忆模式/);
     await expect(toggle).toHaveAttribute("data-ovm-tip", /开关不可用/);
   } finally {
     await fixture.close();
@@ -613,15 +613,66 @@ test("restricted session defaults are editable, saved, and kept across a reload"
     await expect(automation).toHaveAttribute("data-value", "full");
 
     await subagent.click();
+    await expect(page.getByRole("menuitem", { name: "Read-only", exact: true })).toHaveCount(0);
     await page.getByRole("menuitem", { name: "Off", exact: true }).click();
     await expect(card.getByRole("status")).toHaveText("Restricted session setting saved.");
     await expect(subagent).toHaveAttribute("data-value", "off");
-    expect(JSON.parse(await readFile(fixture.preferencesPath, "utf8"))).toEqual({ subagentMode: "off", automationMode: "full" });
+    expect(JSON.parse(await readFile(fixture.preferencesPath, "utf8"))).toEqual({ subagentMode: "off" });
 
     await page.reload();
     const reloaded = page.getByRole("region", { name: "Restricted sessions" });
     await expect(reloaded.getByRole("button", { name: "Subagent sessions" })).toHaveAttribute("data-value", "off");
     await expect(reloaded.getByRole("button", { name: "Automation tasks" })).toHaveAttribute("data-value", "full");
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("restricted session defaults offer read-only only with the official policy service", async ({ page }) => {
+  const fixture = await startManagerFixture({
+    sessionGateStatus: () => ({ available: true, kind: "policy" }),
+  });
+  try {
+    await page.goto(fixture.url);
+    const card = page.getByRole("region", { name: "Restricted sessions" });
+    const subagent = card.getByRole("button", { name: "Subagent sessions" });
+    await expect(subagent).toHaveAttribute("data-value", "full");
+    await subagent.click();
+    await expect(page.getByRole("menuitem", { name: "Read-only", exact: true })).toBeVisible();
+    await page.getByRole("menuitem", { name: "Read-only", exact: true }).click();
+    await expect(card.getByRole("status")).toHaveText("Restricted session setting saved.");
+    await expect(subagent).toHaveAttribute("data-value", "read-only");
+    expect(JSON.parse(await readFile(fixture.preferencesPath, "utf8"))).toEqual({ subagentMode: "read-only" });
+
+    await page.reload();
+    const reloaded = page.getByRole("region", { name: "Restricted sessions" });
+    await expect(reloaded.getByRole("button", { name: "Subagent sessions" })).toHaveAttribute("data-value", "read-only");
+    await expect(reloaded.getByRole("button", { name: "Automation tasks" })).toHaveAttribute("data-value", "full");
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("saving one restricted field preserves another hidden read-only default", async ({ page }) => {
+  const fixture = await startManagerFixture();
+  await writeFile(fixture.preferencesPath, JSON.stringify({ subagentMode: "read-only", automationMode: "full" }), "utf8");
+  try {
+    await page.goto(fixture.url);
+    const card = page.getByRole("region", { name: "Restricted sessions" });
+    const subagent = card.getByRole("button", { name: "Subagent sessions" });
+    const automation = card.getByRole("button", { name: "Automation tasks" });
+    await expect(subagent).toHaveAttribute("data-value", "off");
+    await expect(automation).toHaveAttribute("data-value", "full");
+    await automation.click();
+    await page.getByRole("menuitem", { name: "Off", exact: true }).click();
+    await expect(card.getByRole("status")).toHaveText("Restricted session setting saved.");
+    expect(JSON.parse(await readFile(fixture.preferencesPath, "utf8"))).toEqual({
+      subagentMode: "read-only", automationMode: "off",
+    });
+    await page.reload();
+    const reloaded = page.getByRole("region", { name: "Restricted sessions" });
+    await expect(reloaded.getByRole("button", { name: "Subagent sessions" })).toHaveAttribute("data-value", "off");
+    await expect(reloaded.getByRole("button", { name: "Automation tasks" })).toHaveAttribute("data-value", "off");
   } finally {
     await fixture.close();
   }

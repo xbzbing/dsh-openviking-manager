@@ -91,8 +91,11 @@ export function wrapOpenVikingFlow(
       const enabled = LIVE_EVENTS.has(event) ? isEnabled(id) : isEnabledForStep(id);
       const mode = enabled ? (policy?.modeForEvent(id, event, payload) ?? "full") : "off";
       // Startup mixes reads with pending-write replay. Defer a closed session
-      // and let the next real prompt run the official profile path.
-      const skipped = mode === "off";
+      // and let the next real prompt run the official profile path. The
+      // manager fallback for read-only (live/step disagreement, or a retained
+      // wrapper after the policy service is gone) does the same for startup
+      // and write stages, while keeping the prompt path for reads.
+      const skipped = mode === "off" || (mode === "read-only" && event !== "agent/pre-step");
 
       if (event === "agent/created") {
         if (skipped || read.defer) contexts.set(id, randomUUID());
@@ -104,11 +107,17 @@ export function wrapOpenVikingFlow(
       } else if (event === "compaction/start" && skipped) {
         contexts.set(id, randomUUID());
       }
-      if (skipped) return { ...read, skip: read.skip || "openviking-manager-disabled" };
+      if (skipped) {
+        return {
+          ...read,
+          skip: read.skip || (mode === "read-only" ? "openviking-manager-read-only" : "openviking-manager-disabled"),
+        };
+      }
       if (event !== "agent/pre-step") return read;
       if (!contexts.has(id)) contexts.set(id, randomUUID());
       const refresh = contexts.get(id);
-      return refresh ? { ...read, compaction: refresh } : read;
+      const promptRead = mode === "read-only" ? { ...read, note: undefined } : read;
+      return refresh ? { ...promptRead, compaction: refresh } : promptRead;
     };
     host.read = wrapper;
     shared = { original, wrapper, live: isEnabled, step: isEnabledForStep, policy, contexts, owners: 0 };

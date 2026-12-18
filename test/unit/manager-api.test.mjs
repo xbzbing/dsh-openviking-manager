@@ -121,7 +121,9 @@ test("session-toggle reads the default and applies validated updates", async (t)
   const initial = await fetch(`${base}${SESSION_TOGGLE_PATH}${qs}`);
   assert.equal(initial.status, 200);
   assert.equal(initial.headers.get("cache-control"), "no-store");
-  assert.deepEqual(await initial.json(), { ok: true, value: { sessionId, enabled: true, available: true } });
+  assert.deepEqual(await initial.json(), { ok: true, value: {
+    sessionId, enabled: true, available: true, modes: ["full", "off"],
+  } });
 
   const disable = await fetch(`${base}${SESSION_TOGGLE_PATH}`, {
     method: "PUT",
@@ -129,7 +131,9 @@ test("session-toggle reads the default and applies validated updates", async (t)
     body: JSON.stringify({ sessionId, enabled: false }),
   });
   assert.equal(disable.status, 200);
-  assert.deepEqual(await disable.json(), { ok: true, value: { sessionId, enabled: false, available: true } });
+  assert.deepEqual(await disable.json(), { ok: true, value: {
+    sessionId, enabled: false, available: true, modes: ["full", "off"],
+  } });
 
   const afterDisable = await fetch(`${base}${SESSION_TOGGLE_PATH}${qs}`);
   assert.equal((await afterDisable.json()).value.enabled, false);
@@ -156,6 +160,53 @@ test("session-toggle reads the default and applies validated updates", async (t)
   assert.equal(oversized.status, 400);
 });
 
+test("read-only session mode is exposed and accepted only with the official policy service", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "dsh-ovm-manager-api-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const sessionId = `unit-session-read-only-${process.pid}-${Date.now()}`;
+  let selected = "full";
+  let policy = true;
+  const seen = [];
+  const base = await withRoutes(t, join(directory, "ovcli.conf"), {
+    sessionGateStatus: () => policy ? { available: true, kind: "policy" } : { available: true, kind: "flow" },
+    sessionAdmission: {
+      get: () => ({
+        mode: selected, reason: "user", canRead: selected !== "off", canWrite: selected === "full",
+      }),
+      setMode: async (_id, mode) => { seen.push(mode); selected = mode; },
+    },
+  });
+  const put = async (mode) => fetch(`${base}${SESSION_TOGGLE_PATH}`, {
+    method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ sessionId, mode }),
+  });
+  try {
+    const initial = await (await fetch(`${base}${SESSION_TOGGLE_PATH}?sessionId=${sessionId}`)).json();
+    assert.deepEqual(initial.value.modes, ["full", "read-only", "off"]);
+    assert.equal(initial.value.mode, "full");
+
+    const saved = await put("read-only");
+    assert.equal(saved.status, 200);
+    const value = (await saved.json()).value;
+    assert.equal(value.mode, "read-only");
+    assert.equal(value.enabled, true);
+    assert.equal(value.canRead, true);
+    assert.equal(value.canWrite, false);
+    assert.deepEqual(value.modes, ["full", "read-only", "off"]);
+    assert.deepEqual(seen, ["read-only"]);
+
+    assert.equal((await put("off")).status, 200);
+    policy = false;
+    const refused = await put("read-only");
+    assert.equal(refused.status, 409);
+    const refusedJson = await refused.json();
+    assert.equal(refusedJson.code, "session-mode-unsupported");
+    assert.deepEqual(refusedJson.value.modes, ["full", "off"]);
+    assert.deepEqual(seen, ["read-only", "off"], "the unsupported request never reached the runtime");
+  } finally {
+    setOpenVikingEnabled(sessionId, true);
+  }
+});
+
 test("an unavailable session gate reports capability and rejects PUT without changing state", async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "dsh-ovm-gate-unavailable-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
@@ -168,7 +219,9 @@ test("an unavailable session gate reports capability and rejects PUT without cha
   });
   const initial = await fetch(`${base}${SESSION_TOGGLE_PATH}?sessionId=${sessionId}`);
   assert.equal(initial.headers.get("cache-control"), "no-store");
-  assert.deepEqual((await initial.json()).value, { sessionId, enabled: true, available: false, reason: "adapter-unavailable" });
+  assert.deepEqual((await initial.json()).value, {
+    sessionId, enabled: true, available: false, modes: ["full", "off"], reason: "adapter-unavailable",
+  });
   const put = async (enabled) => fetch(`${base}${SESSION_TOGGLE_PATH}`, {
     method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ sessionId, enabled }),
   });
@@ -182,7 +235,9 @@ test("an unavailable session gate reports capability and rejects PUT without cha
   available = false;
   const lost = await put(true);
   assert.equal(lost.status, 409);
-  assert.deepEqual((await lost.json()).value, { sessionId, enabled: false, available: false, reason: "adapter-unavailable" });
+  assert.deepEqual((await lost.json()).value, {
+    sessionId, enabled: false, available: false, modes: ["full", "off"], reason: "adapter-unavailable",
+  });
   assert.equal(isSessionOpenVikingEnabled(sessionId), false);
   // Losing the capability does not rewrite the user's policy.
 });

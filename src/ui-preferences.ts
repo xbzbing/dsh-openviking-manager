@@ -3,7 +3,6 @@ import { join } from "node:path";
 import { DEFAULT_MCP_TOOLS_MODE, isMcpToolsMode, type McpToolsMode } from "./mcp-tool-policy.js";
 import {
   mergePreferences,
-  ownProperties,
   readPreferences,
   readPreferencesSync,
   writePreferences,
@@ -28,7 +27,7 @@ export interface UiPreferences {
    * never depend on this setting. */
   mcpTools: McpToolsMode;
   /** Admission for sessions the host created as subagents. Full by default,
-   * like ordinary sessions; a user may close them here. */
+   * like ordinary sessions; a user may make them read-only or close them. */
   subagentMode: MemoryMode;
   /** Admission for a turn whose input came from a confirmed schedule task.
    * Full by default for the same reason. */
@@ -103,11 +102,11 @@ export function parseUiPreferencesPatch(body: unknown): Partial<UiPreferences> {
     patch.mcpTools = record.mcpTools;
   }
   if ("subagentMode" in record) {
-    if (!isMemoryMode(record.subagentMode)) throw new Error("subagentMode must be full or off");
+    if (!isMemoryMode(record.subagentMode)) throw new Error("subagentMode must be full, read-only, or off");
     patch.subagentMode = record.subagentMode;
   }
   if ("automationMode" in record) {
-    if (!isMemoryMode(record.automationMode)) throw new Error("automationMode must be full or off");
+    if (!isMemoryMode(record.automationMode)) throw new Error("automationMode must be full, read-only, or off");
     patch.automationMode = record.automationMode;
   }
   if (Object.keys(patch).length === 0) throw new Error("at least one preference is required");
@@ -121,17 +120,6 @@ export function parseUiPreferencesPatch(body: unknown): Partial<UiPreferences> {
 export async function saveUiPreferences(path: string, patch: Partial<UiPreferences>): Promise<UiPreferences> {
   const next = mergePreferences(await readPreferences(path), patch);
   if (patch.mcpTools !== undefined) delete next.disableMcpRemember;
-  // A UI save is also a full-file write: retire the removed read-only session
-  // level there too, so a later session-mode save does not have to.
-  if (next.sessionModes && typeof next.sessionModes === "object" && !Array.isArray(next.sessionModes)) {
-    next.sessionModes = ownProperties(Object.entries(next.sessionModes)
-      .map(([id, value]) => [id, value === "read-only" ? "full" : value] as [string, unknown]));
-  }
-  // The two restricted defaults are memory modes too. They resolve to full
-  // when read, and the next full-file save retires the stored read-only value
-  // instead of leaving a level the current code no longer accepts.
-  if (next.subagentMode === "read-only") next.subagentMode = "full";
-  if (next.automationMode === "read-only") next.automationMode = "full";
   await writePreferences(path, next);
   return normalizePreferences(next);
 }

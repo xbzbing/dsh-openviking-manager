@@ -44,6 +44,10 @@ function value(sessionId = "A", mode = "full") {
   return { sessionId, mode, enabled: mode !== "off", available: true, canRead: mode !== "off", canWrite: mode === "full" };
 }
 
+function capableValue(sessionId = "A", mode = "full") {
+  return { ...value(sessionId, mode), modes: ["full", "read-only", "off"] };
+}
+
 async function harnessFixture() {
   const server = createServer((req, res) => {
     if (req.url === "/app.js") return res.writeHead(200, { "content-type": "application/javascript" }).end(harness);
@@ -66,7 +70,7 @@ async function describedReason(toggle) {
   });
 }
 
-const modeItems = { off: "Off", full: "Read and write" };
+const modeItems = { off: "Off", "read-only": "Read-only", full: "Read and write" };
 const pill = (page) => page.getByRole("button", { name: action });
 
 /** One control: the pill opens the platform menu and a row is the only thing
@@ -141,6 +145,46 @@ test("explicit mode choices send mode only and follow the server's effective pol
   } finally { release.resolve(); await f.close(); }
 });
 
+test("the policy service exposes three modes and saves read-only through the pill", async ({ page }) => {
+  const f = await harnessFixture(), writes = [];
+  let current = "full";
+  await page.route("**/session-toggle**", async (route) => {
+    if (route.request().method() === "PUT") {
+      const body = route.request().postDataJSON(); writes.push(body); current = body.mode;
+    }
+    await route.fulfill({ json: { ok: true, value: capableValue("A", current) } });
+  });
+  try {
+    await page.goto(f.url);
+    const toggle = pill(page);
+    await expect(toggle).toHaveAttribute("data-mode", "full");
+    await pill(page).click();
+    await expect(page.getByRole("menuitem", { name: "Off", exact: true })).toBeVisible();
+    await expect(page.getByRole("menuitem", { name: "Read-only", exact: true })).toBeVisible();
+    await expect(page.getByRole("menuitem", { name: "Read and write", exact: true })).toBeVisible();
+    await page.getByRole("menuitem", { name: "Read-only", exact: true }).click();
+    await expect(toggle).toHaveAttribute("data-mode", "read-only");
+    await expect(toggle).toHaveAttribute("aria-disabled", "false");
+    expect(writes).toEqual([{ sessionId: "A", mode: "read-only" }]);
+    expect(await describedReason(toggle)).toMatch(/read-only.*reading on, new writing off/i);
+    await chooseMode(page, "full");
+    await expect(toggle).toHaveAttribute("data-mode", "full");
+    expect(writes).toEqual([{ sessionId: "A", mode: "read-only" }, { sessionId: "A", mode: "full" }]);
+  } finally { await f.close(); }
+});
+
+test("a server without the policy capability keeps the two-mode menu", async ({ page }) => {
+  const f = await harnessFixture();
+  await page.route("**/session-toggle**", (route) => route.fulfill({ json: { ok: true, value: value() } }));
+  try {
+    await page.goto(f.url);
+    await pill(page).click();
+    await expect(page.getByRole("menuitem", { name: "Off", exact: true })).toBeVisible();
+    await expect(page.getByRole("menuitem", { name: "Read and write", exact: true })).toBeVisible();
+    await expect(page.getByRole("menuitem", { name: "Read-only", exact: true })).toHaveCount(0);
+  } finally { await f.close(); }
+});
+
 test("a refused off-to-full choice never confirms a mode update or retries the write", async ({ page }) => {
   const f = await harnessFixture(), writes = [];
   await page.route("**/session-toggle**", route => {
@@ -200,6 +244,8 @@ for (const [name, patch] of [
   ["null mode", { mode: null }],
   ["mode contradicts enabled", { mode: "off", enabled: true }],
   ["capabilities contradict mode", { canWrite: false }],
+  ["read-only without the capability list", { mode: "read-only", canRead: true, canWrite: false }],
+  ["malformed capability list", { modes: ["full", "read-only"] }],
   ["foreign session", { sessionId: "foreign" }],
 ]) {
   test(`${name} cannot confirm a readable or writable mode`, async ({ page }) => {
