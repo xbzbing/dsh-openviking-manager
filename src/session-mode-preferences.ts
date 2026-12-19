@@ -19,16 +19,7 @@ function validId(id: unknown): id is string {
 }
 
 function validMode(mode: unknown): mode is SessionMemoryMode {
-  return mode === "full" || mode === "off";
-}
-
-/** The removed read-only level was the only readable non-writable mode, so a
- * stored choice migrates to full rather than silently closing a feature the
- * user asked to keep reading. Migration is idempotent and never touches other
- * entries or unknown fields. */
-function migratedMode(value: unknown): SessionMemoryMode | undefined {
-  if (value === "read-only") return "full";
-  return validMode(value) ? value : undefined;
+  return mode === "full" || mode === "read-only" || mode === "off";
 }
 
 function modesFrom(root: Record<string, unknown>): Record<string, unknown> {
@@ -49,8 +40,7 @@ export function loadSessionModesSync(path: string): Record<string, SessionMemory
   const entries: Array<[string, SessionMemoryMode]> = [];
   for (const [id, raw] of Object.entries(modes)) {
     if (!validId(id)) continue;
-    const mode = migratedMode(raw);
-    if (mode !== undefined) entries.push([id, mode]);
+    if (validMode(raw)) entries.push([id, raw]);
   }
   return Object.fromEntries(entries);
 }
@@ -60,18 +50,16 @@ export function loadSessionModesSync(path: string): Record<string, SessionMemory
  * Serializes cooperating writers, not a cross-process compare-and-swap. */
 export async function saveSessionMode(path: string, id: string, mode: SessionMemoryMode): Promise<void> {
   if (!validId(id)) throw new PreferencesError("Session id must be a nonempty trimmed string of at most 512 characters");
-  if (!validMode(mode)) throw new PreferencesError("Session mode must be full or off");
+  if (!validMode(mode)) throw new PreferencesError("Session mode must be full, read-only, or off");
   const target = resolve(path);
   await withConfigMutation(target, async () => {
     const root = await readPreferences(target);
     const stored = modesFrom(root);
-    if (mode === "full" ? !Object.hasOwn(stored, id) : Object.hasOwn(stored, id) && migratedMode(stored[id]) === mode) return;
+    if (mode === "full" ? !Object.hasOwn(stored, id) : Object.hasOwn(stored, id) && stored[id] === mode) return;
     // Own data properties, including __proto__, instead of prototype setters.
-    // Unknown root/mode fields survive intact; a stored read-only choice is
-    // rewritten as full so the next write retires the removed level.
-    const entries = Object.entries(stored)
-      .filter(([key]) => key !== id)
-      .map(([key, value]) => [key, value === "read-only" ? "full" : value] as [string, unknown]);
+    // Unknown root/mode fields survive intact, including other sessions'
+    // read-only choices (the runtime decides whether their policy is available).
+    const entries = Object.entries(stored).filter(([key]) => key !== id);
     if (mode !== "full") entries.push([id, mode]);
     const next = ownProperties(Object.entries(root));
     next.sessionModes = ownProperties(entries);

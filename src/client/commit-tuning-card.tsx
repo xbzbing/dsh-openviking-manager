@@ -9,10 +9,10 @@ const HINTS = { commitTokenThreshold: "commitTuningLimitHelp", commitIdleSeconds
 const ERRORS = { commitTokenThreshold: "commitTuningTokenInvalid", commitIdleSeconds: "commitTuningIdleInvalid", autoCommitOnCompact: "commitTuningCompactInvalid" } as const;
 const SOURCES = { env: "commitTuningSourceEnv", workspace: "commitTuningSourceWorkspace", "plugin.dsh": "commitTuningSourceDsh", plugin: "commitTuningSourceShared", "ov.conf": "commitTuningSourceLegacy", host: "commitTuningSourceHost", default: "commitTuningSourceDefault" } as const;
 
-export function CommitTuningCard({ apiPrefix, fetchFn, t, disabled = false, cwd }: {
-  apiPrefix: string; fetchFn: typeof fetch; t: Translation; disabled?: boolean; cwd?: string;
+export function CommitTuningCard({ apiPrefix, fetchFn, t, disabled = false, cwd, onReloaded }: {
+  apiPrefix: string; fetchFn: typeof fetch; t: Translation; disabled?: boolean; cwd?: string; onReloaded?: () => void;
 }) {
-  const state = useCommitTuning(apiPrefix, fetchFn, cwd);
+  const state = useCommitTuning(apiPrefix, fetchFn, cwd, onReloaded);
   const { view, draft, dirty, status } = state;
   const blocked = disabled || state.blocked;
   const invalidKeys = invalidDraftKeys(draft);

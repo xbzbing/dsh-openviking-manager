@@ -30,8 +30,11 @@ async function startManagerFixture({
   openVikingUrl = "http://127.0.0.1:8008",
   sessionToggleGetDelayMs = 0,
   beforeSessionToggleGet,
+  beforePreferencesWrite,
   showInputToggle,
   sessionGateStatus = () => ({ available: true, kind: "flow" }),
+  restartMemoryPlugin,
+  initialPlugin = {},
 } = {}) {
   const directory = await mkdtemp(join(tmpdir(), "dsh-ov-manager-e2e-"));
   const configPath = join(directory, "ovcli.conf");
@@ -41,13 +44,16 @@ async function startManagerFixture({
     api_key: "keep-this-secret",
     account: "personal",
     user: "alice",
-    plugin: { dsh: { recallPeerScope: "actor", scoreThreshold: 0.5, recallQueryExpansion: "off", timeoutMs: 15000 } },
+    plugin: { dsh: { recallPeerScope: "actor", scoreThreshold: 0.5, recallQueryExpansion: "off", timeoutMs: 15000, ...initialPlugin } },
   }), "utf8");
   const preferencesPath = join(directory, "preferences.json");
   if (showInputToggle !== undefined) await writeFile(preferencesPath, JSON.stringify({ showInputToggle }), "utf8");
   const script = await readFile(join(root, "lib", "standalone.js"));
   const api = await import(join(root, "lib", "manager-api.js"));
-  const routes = new Map(api.makeManagerRoutes(managerFixtureOptions(directory, { ovcliPath: configPath, preferencesPath, sessionGateStatus })).map((route) => [route.path, route.handler]));
+  const routeOptions = { ovcliPath: configPath, preferencesPath, sessionGateStatus };
+  if (restartMemoryPlugin) routeOptions.restartMemoryPlugin = restartMemoryPlugin;
+  const routes = new Map(api.makeManagerRoutes(managerFixtureOptions(directory, routeOptions)).map((route) => [route.path, route.handler]));
+  let preferenceWrites = 0;
   const server = createServer(async (req, res) => {
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
     if (url.pathname === "/") {
@@ -63,6 +69,10 @@ async function startManagerFixture({
     bindFixtureCwd(req, url, directory);
     const handler = routes.get(url.pathname);
     if (handler) {
+      if (url.pathname.endsWith("/ui-preferences") && req.method === "PUT") {
+        preferenceWrites += 1;
+        if (beforePreferencesWrite) await beforePreferencesWrite(preferenceWrites);
+      }
       if (url.pathname.endsWith("/session-toggle") && req.method === "GET" && beforeSessionToggleGet) {
         await beforeSessionToggleGet();
       }
@@ -392,7 +402,7 @@ test("explains an unavailable gate in Chinese without claiming memory is off", a
     await expect(toggle).toHaveAttribute("aria-busy", "false");
     await expect(toggle).toHaveAttribute("aria-disabled", "true");
     await expect(toggle).toHaveAttribute("data-mode", "unknown");
-    expect(await describedReason(toggle)).toMatch(/开关不可用，无法确认记忆已关闭/);
+    expect(await describedReason(toggle)).toMatch(/开关不可用，无法确认记忆模式/);
     await expect(toggle).toHaveAttribute("data-ovm-tip", /开关不可用/);
   } finally {
     await fixture.close();
@@ -613,6 +623,83 @@ test("restricted session defaults are editable, saved, and kept across a reload"
     await expect(automation).toHaveAttribute("data-value", "full");
 
     await subagent.click();
+    await expect(page.getByRole("menuitem", { name: "Read-only", exact: true })).toHaveCount(0);
+    await page.getByRole("menuitem", { name: "Off", exact: true }).click();
+    await expect(card.getByRole("status")).toHaveText("Restricted session setting saved.");
+    await expect(subagent).toHaveAttribute("data-value", "off");
+    expect(JSON.parse(await readFile(fixture.preferencesPath, "utf8"))).toEqual({ subagentMode: "off" });
+
+    await page.reload();
+    const reloaded = page.getByRole("region", { name: "Restricted sessions" });
+    await expect(reloaded.getByRole("button", { name: "Subagent sessions" })).toHaveAttribute("data-value", "off");
+    await expect(reloaded.getByRole("button", { name: "Automation tasks" })).toHaveAttribute("data-value", "full");
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("restricted session defaults offer read-only only with the official policy service", async ({ page }) => {
+  const fixture = await startManagerFixture({
+    sessionGateStatus: () => ({ available: true, kind: "policy" }),
+  });
+  try {
+    await page.goto(fixture.url);
+    const card = page.getByRole("region", { name: "Restricted sessions" });
+    const subagent = card.getByRole("button", { name: "Subagent sessions" });
+    await expect(subagent).toHaveAttribute("data-value", "full");
+    await subagent.click();
+    await expect(page.getByRole("menuitem", { name: "Read-only", exact: true })).toBeVisible();
+    await page.getByRole("menuitem", { name: "Read-only", exact: true }).click();
+    await expect(card.getByRole("status")).toHaveText("Restricted session setting saved.");
+    await expect(subagent).toHaveAttribute("data-value", "read-only");
+    expect(JSON.parse(await readFile(fixture.preferencesPath, "utf8"))).toEqual({ subagentMode: "read-only" });
+
+    await page.reload();
+    const reloaded = page.getByRole("region", { name: "Restricted sessions" });
+    await expect(reloaded.getByRole("button", { name: "Subagent sessions" })).toHaveAttribute("data-value", "read-only");
+    await expect(reloaded.getByRole("button", { name: "Automation tasks" })).toHaveAttribute("data-value", "full");
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("saving one restricted field preserves another hidden read-only default", async ({ page }) => {
+  const fixture = await startManagerFixture();
+  await writeFile(fixture.preferencesPath, JSON.stringify({ subagentMode: "read-only", automationMode: "full" }), "utf8");
+  try {
+    await page.goto(fixture.url);
+    const card = page.getByRole("region", { name: "Restricted sessions" });
+    const subagent = card.getByRole("button", { name: "Subagent sessions" });
+    const automation = card.getByRole("button", { name: "Automation tasks" });
+    await expect(subagent).toHaveAttribute("data-value", "off");
+    await expect(automation).toHaveAttribute("data-value", "full");
+    await automation.click();
+    await page.getByRole("menuitem", { name: "Off", exact: true }).click();
+    await expect(card.getByRole("status")).toHaveText("Restricted session setting saved.");
+    expect(JSON.parse(await readFile(fixture.preferencesPath, "utf8"))).toEqual({
+      subagentMode: "read-only", automationMode: "off",
+    });
+    await page.reload();
+    const reloaded = page.getByRole("region", { name: "Restricted sessions" });
+    await expect(reloaded.getByRole("button", { name: "Subagent sessions" })).toHaveAttribute("data-value", "off");
+    await expect(reloaded.getByRole("button", { name: "Automation tasks" })).toHaveAttribute("data-value", "off");
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("explicitly choosing the displayed off replaces a saved read-only default after capability loss", async ({ page }) => {
+  const fixture = await startManagerFixture();
+  await writeFile(fixture.preferencesPath, JSON.stringify({ subagentMode: "read-only", automationMode: "full" }), "utf8");
+  try {
+    await page.goto(fixture.url);
+    const card = page.getByRole("region", { name: "Restricted sessions" });
+    const subagent = card.getByRole("button", { name: "Subagent sessions" });
+    await expect(subagent).toHaveAttribute("data-value", "off");
+    // The display is fail-closed off, but choosing it is still a change to the
+    // saved read-only choice and must not be treated as a same-value no-op.
+    await subagent.click();
+    await expect(page.getByRole("menuitem", { name: "Read-only", exact: true })).toHaveCount(0);
     await page.getByRole("menuitem", { name: "Off", exact: true }).click();
     await expect(card.getByRole("status")).toHaveText("Restricted session setting saved.");
     await expect(subagent).toHaveAttribute("data-value", "off");
@@ -621,7 +708,247 @@ test("restricted session defaults are editable, saved, and kept across a reload"
     await page.reload();
     const reloaded = page.getByRole("region", { name: "Restricted sessions" });
     await expect(reloaded.getByRole("button", { name: "Subagent sessions" })).toHaveAttribute("data-value", "off");
-    await expect(reloaded.getByRole("button", { name: "Automation tasks" })).toHaveAttribute("data-value", "full");
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("capability loss refreshes the restricted menu on focus and after a plugin reload", async ({ page }) => {
+  let capable = true;
+  let restarts = 0;
+  const pinned = {
+    peerSource: ["{git_remote}", "{git_root}", "{cwd}"],
+  };
+  const fixture = await startManagerFixture({
+    initialPlugin: pinned,
+    restartMemoryPlugin: async () => { restarts += 1; return { restarted: true, count: 1 }; },
+    sessionGateStatus: () => capable ? { available: true, kind: "policy" } : { available: true, kind: "flow" },
+  });
+  try {
+    await page.goto(fixture.url);
+    const card = page.getByRole("region", { name: "Restricted sessions" });
+    const subagent = card.getByRole("button", { name: "Subagent sessions" });
+    await expect(subagent).toHaveAttribute("data-value", "full");
+    await subagent.click();
+    await expect(page.getByRole("menuitem", { name: "Read-only", exact: true })).toBeVisible();
+    await page.keyboard.press("Escape");
+
+    capable = false;
+    const refresh = page.waitForResponse((response) => response.url().includes("/ui-preferences") && response.request().method() === "GET");
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await refresh;
+    await expect(subagent).toHaveAttribute("data-value", "full");
+    await subagent.click();
+    await expect(page.getByRole("menuitem", { name: "Read-only", exact: true })).toHaveCount(0);
+    await page.keyboard.press("Escape");
+
+    // The provider is back and saving a config card reloads the official
+    // plugin. This page was never remounted; the completed reload must refresh
+    // the restriction menu without another manual page reload.
+    capable = true;
+    const tuning = page.getByRole("region", { name: "Recall tuning" });
+    await tuning.locator("details summary").click();
+    await tuning.getByLabel("Recall score threshold").fill("0.55");
+    await tuning.getByRole("button", { name: "Save recall tuning" }).click();
+    await expect.poll(() => restarts).toBe(1);
+    await expect(subagent).toHaveAttribute("data-value", "full");
+    await subagent.click();
+    await expect(page.getByRole("menuitem", { name: "Read-only", exact: true })).toBeVisible();
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("a slower older preferences read cannot restore a revoked read-only option", async ({ page }) => {
+  const fixture = await startManagerFixture();
+  const prefs = (modes, subagentMode, effective) => ({
+    ok: true,
+    value: {
+      showInputToggle: false, mcpTools: "no-remember", subagentMode, automationMode: "full",
+      modes, effective: { subagentMode: effective, automationMode: "full" },
+    },
+  });
+  let releaseStale;
+  try {
+    await page.goto(fixture.url);
+    const card = page.getByRole("region", { name: "Restricted sessions" });
+    const subagent = card.getByRole("button", { name: "Subagent sessions" });
+    await expect(subagent).toHaveAttribute("data-value", "full");
+
+    const staleReleased = new Promise((resolve) => { releaseStale = resolve; });
+    let release;
+    const staleHeld = new Promise((resolve) => { release = resolve; });
+    let oldRequest;
+    const oldArrived = new Promise((resolve) => { oldRequest = resolve; });
+    let reads = 0;
+    await page.route("**/ui-preferences", async (route) => {
+      if (route.request().method() !== "GET") return route.continue();
+      reads += 1;
+      if (reads === 1) {
+        // This response still claims read-only capability. A newer focus read
+        // below is allowed to finish first; this old response must not publish.
+        oldRequest();
+        await staleReleased;
+        await route.fulfill({ json: prefs(["full", "read-only", "off"], "read-only", "read-only") });
+        return;
+      }
+      release();
+      await route.fulfill({ json: prefs(["full", "off"], "read-only", "off") });
+    });
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await oldArrived;
+    // While the old read is held, a newer read is issued and proves the
+    // capability is gone. Releasing the old read afterwards must not revert it.
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await expect(subagent).toHaveAttribute("data-value", "off");
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await page.waitForTimeout(50);
+    releaseStale();
+    await staleReleased;
+    await page.waitForTimeout(100);
+    await expect(subagent).toHaveAttribute("data-value", "off");
+    await subagent.click();
+    await expect(page.getByRole("menuitem", { name: "Read-only", exact: true })).toHaveCount(0);
+  } finally {
+    releaseStale?.();
+    await fixture.close();
+  }
+});
+
+test("a failed capability refresh keeps read-only out of the restricted menu", async ({ page }) => {
+  let fail = false;
+  const fixture = await startManagerFixture({
+    sessionGateStatus: () => ({ available: true, kind: "policy" }),
+  });
+  await writeFile(fixture.preferencesPath, JSON.stringify({ subagentMode: "read-only", automationMode: "full" }), "utf8");
+  await page.route("**/ui-preferences", (route) => {
+    if (fail && route.request().method() === "GET") return route.abort("failed");
+    return route.continue();
+  });
+  try {
+    await page.goto(fixture.url);
+    const card = page.getByRole("region", { name: "Restricted sessions" });
+    const subagent = card.getByRole("button", { name: "Subagent sessions" });
+    await expect(subagent).toHaveAttribute("data-value", "read-only");
+    await subagent.click();
+    await expect(page.getByRole("menuitem", { name: "Read-only", exact: true })).toBeVisible();
+    // Re-picking the current value closes the menu without writing.
+    await page.getByRole("menuitem", { name: "Read-only", exact: true }).click();
+    fail = true;
+    const failedRead = page.waitForEvent("requestfailed", { predicate: (request) => request.method() === "GET" && request.url().includes("/ui-preferences") });
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await failedRead;
+    // A failed capability read must not keep read-only available: show the
+    // fail-closed effective off while retaining the hidden saved choice.
+    await expect(subagent).toHaveAttribute("data-value", "off");
+    await subagent.click();
+    await expect(page.getByRole("menuitem", { name: "Off", exact: true })).toBeVisible();
+    await expect(page.getByRole("menuitem", { name: "Read-only", exact: true })).toHaveCount(0);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("saving an unrelated preference adopts the fresh two-mode capability", async ({ page }) => {
+  let capable = true;
+  const fixture = await startManagerFixture({
+    sessionGateStatus: () => capable ? { available: true, kind: "policy" } : { available: true, kind: "flow" },
+  });
+  await writeFile(fixture.preferencesPath, JSON.stringify({ subagentMode: "read-only", automationMode: "full" }), "utf8");
+  try {
+    await page.goto(fixture.url);
+    const card = page.getByRole("region", { name: "Restricted sessions" });
+    const subagent = card.getByRole("button", { name: "Subagent sessions" });
+    await expect(subagent).toHaveAttribute("data-value", "read-only");
+    capable = false;
+    await page.getByRole("region", { name: "MCP tools" }).getByRole("button", { name: /OpenViking MCP tools the model may call/ }).click();
+    const saved = page.waitForResponse((response) => response.request().method() === "PUT" && response.url().includes("/ui-preferences"));
+    await page.getByRole("menuitem", { name: "All", exact: true }).click();
+    expect((await (await saved).json()).value.modes).toEqual(["full", "off"]);
+    await expect(subagent).toHaveAttribute("data-value", "off");
+    await subagent.click();
+    await expect(page.getByRole("menuitem", { name: "Read-only", exact: true })).toHaveCount(0);
+    await page.keyboard.press("Escape");
+    expect(JSON.parse(await readFile(fixture.preferencesPath, "utf8"))).toEqual({ subagentMode: "read-only", automationMode: "full", mcpTools: "all" });
+  } finally { await fixture.close(); }
+});
+
+test("a successful commit-card reload re-samples the restricted-session capability", async ({ page }) => {
+  let capable = true;
+  let restarts = 0;
+  const fixture = await startManagerFixture({
+    initialPlugin: { peerSource: ["{git_remote}", "{git_root}", "{cwd}"] },
+    sessionGateStatus: () => capable ? { available: true, kind: "policy" } : { available: true, kind: "flow" },
+    restartMemoryPlugin: async () => { restarts += 1; capable = false; return { restarted: true, count: 1 }; },
+  });
+  await writeFile(fixture.preferencesPath, JSON.stringify({ subagentMode: "read-only", automationMode: "full" }), "utf8");
+  try {
+    await page.goto(fixture.url);
+    const card = page.getByRole("region", { name: "Restricted sessions" });
+    const subagent = card.getByRole("button", { name: "Subagent sessions" });
+    await expect(subagent).toHaveAttribute("data-value", "read-only");
+    const commit = page.getByRole("region", { name: "Capture and commit" });
+    await commit.locator("details summary").click();
+    await commit.getByLabel("Idle commit delay (seconds)", { exact: true }).fill("600");
+    const seen = page.waitForResponse((response) => response.request().method() === "GET" && response.url().includes("/ui-preferences") && response.status() === 200);
+    await commit.getByRole("button", { name: "Save commit settings" }).click();
+    await expect.poll(() => restarts).toBe(1);
+    const refreshed = await seen;
+    expect((await refreshed.json()).value.modes).toEqual(["full", "off"]);
+    await expect(subagent).toHaveAttribute("data-value", "off");
+    await subagent.click();
+    await expect(page.getByRole("menuitem", { name: "Read-only", exact: true })).toHaveCount(0);
+  } finally { await fixture.close(); }
+});
+
+test("malformed per-field effective permissions do not turn read-only back on", async ({ page }) => {
+  const fixture = await startManagerFixture();
+  await page.route("**/ui-preferences", async (route) => {
+    if (route.request().method() === "GET") return route.fulfill({ json: { ok: true, value: {
+      showInputToggle: false, mcpTools: "no-remember", subagentMode: "off", automationMode: "full",
+      modes: ["off", "full"], effective: { subagentMode: "full", automationMode: "full" },
+    } } });
+    return route.continue();
+  });
+  let requests = 0;
+  page.on("request", (request) => { if (request.method() === "GET" && request.url().includes("/ui-preferences")) requests += 1; });
+  try {
+    await page.goto(fixture.url);
+    const card = page.getByRole("region", { name: "Restricted sessions" });
+    // An impossible nonzero projection is rejected rather than trusted; it
+    // cannot enable read-only or show an effective mode outside the capability.
+    await expect(card).toHaveCount(0);
+    expect(requests).toBeGreaterThan(0);
+  } finally { await fixture.close(); }
+});
+
+test("a capability refusal clears the stale three-mode restricted menu", async ({ page }) => {
+  let capable = true;
+  let refuse = false;
+  const fixture = await startManagerFixture({
+    beforePreferencesWrite: () => { if (refuse) capable = false; },
+    sessionGateStatus: () => capable ? { available: true, kind: "policy" } : { available: true, kind: "flow" },
+  });
+  try {
+    await page.goto(fixture.url);
+    const card = page.getByRole("region", { name: "Restricted sessions" });
+    const automation = card.getByRole("button", { name: "Automation tasks" });
+    await automation.click();
+    await page.getByRole("menuitem", { name: "Read-only", exact: true }).click();
+    await expect(card.getByRole("status")).toHaveText("Restricted session setting saved.");
+    await expect(automation).toHaveAttribute("data-value", "read-only");
+
+    // The capability disappears after the menu was painted. The server refuses
+    // this read-only save and returns the authoritative two-mode state.
+    refuse = true;
+    const subagent = card.getByRole("button", { name: "Subagent sessions" });
+    await subagent.click();
+    await page.getByRole("menuitem", { name: "Read-only", exact: true }).click();
+    await expect(card.getByRole("status")).toHaveText("Unable to save the restricted session setting.");
+    await expect(subagent).toHaveAttribute("data-value", "full");
+    await expect(automation).toHaveAttribute("data-value", "off");
+    await subagent.click();
+    await expect(page.getByRole("menuitem", { name: "Read-only", exact: true })).toHaveCount(0);
   } finally {
     await fixture.close();
   }

@@ -217,7 +217,9 @@ test("real contract mismatch flows through GET and PUT 409 without changing sele
   const sessionId = `contract-mismatch-${process.pid}`;
   const get = await fetch(`${endpoint}?sessionId=${sessionId}`);
   assert.equal(get.headers.get("cache-control"), "no-store");
-  assert.deepEqual((await get.json()).value, { sessionId, enabled: true, available: false, reason: "contract-mismatch" });
+  assert.deepEqual((await get.json()).value, {
+    sessionId, enabled: true, available: false, modes: ["full", "off"], reason: "contract-mismatch",
+  });
   const put = await fetch(endpoint, { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ sessionId, enabled: false }) });
   assert.equal(put.status, 409);
   const result = await put.json();

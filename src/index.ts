@@ -8,7 +8,7 @@ import {
   isSessionOpenVikingEnabled,
 } from "./session-toggle.js";
 import { stripOpenVikingInjectedMessages } from "./ov-prestep.js";
-import { openVikingToolDenialReason } from "./ov-tool-guard.js";
+import { openVikingReadOnlyToolDenialReason, openVikingToolDenialReason } from "./ov-tool-guard.js";
 import { installOpenVikingSessionGate, resolvedOpenVikingAdapter } from "./openviking-gate.js";
 import { restartOfficialOpenViking, type RegistryLike } from "./openviking-restart.js";
 import { registerSessionGateStatus } from "./session-gate-status.js";
@@ -79,7 +79,7 @@ type HostContext = {
   /** Cordis's optional-service dependency: the callback runs only while the
    * named service is provided and is re-run when that provider changes. */
   inject?(deps: readonly string[], callback: (scope: HostContext) => void | (() => void)): unknown;
-  tools: { guard(guard: (exec: { name: string; arguments?: unknown; agent?: AgentLike }) => string | undefined): () => void };
+  tools: { guard(guard: (exec: { name: string; arguments?: unknown; agent?: AgentLike; definition?: unknown }) => string | undefined): () => void };
 };
 
 /** Absolute workspace directories the sidebar shows.
@@ -179,9 +179,10 @@ export function apply(ctx: Context): void {
       unloadingOfficialProviderFiber = fiber as AuditedPolicyFiber & { inertia?: Promise<unknown> };
     }
   };
+  const officialPolicyActive = () => officialPolicy?.isInstalled() === true || officialLineageActive();
   const admission = new SessionAdmissionRegistry(isSessionOpenVikingEnabled, id => configuredModes.get(id),
     () => preferenceError ? failedPreferencePolicy : undefined, () => restricted,
-    () => officialPolicy?.isInstalled() === true || officialLineageActive());
+    officialPolicyActive, officialPolicyActive);
   try {
     for (const [id, mode] of Object.entries(loadSessionModesSync(preferencesPath))) configuredModes.set(id, mode);
   } catch (error) {
@@ -209,16 +210,13 @@ export function apply(ctx: Context): void {
       return active.length === 1 ? active[0] : undefined;
     } catch { return undefined; }
   };
-  const flowPolicy: FlowPolicy = resolvedOpenVikingAdapter.kind === "flow"
-    ? sharedFlowPolicy(resolvedOpenVikingAdapter.host, (id, event, payload) => policyFor(id, event, payload.subagent === true).mode)
-    : { modeForEvent: (id, event, payload) => policyFor(id, event, payload.subagent === true).mode };
   // Official 1.0.8 added a public per-session policy service. When it is
   // present the manager supplies the choice through its resolver and asks the
   // official store to re-evaluate live agents after a decision changes. The
   // old contract gate stays installed as a compatibility fallback (and as an
   // extra guard for the event-scoped edge cases the service does not model).
-  const officialMode = (id: string, session?: unknown): OfficialPolicyMode => {
-    const subagent = (session as { header?: { origin?: string } } | undefined)?.header?.origin === "subagent";
+  const officialMode = (id: string, session?: unknown, subagentHint?: boolean): OfficialPolicyMode => {
+    const subagent = subagentHint ?? (session as { header?: { origin?: string } } | undefined)?.header?.origin === "subagent";
     // The official policy is one mode per session and is consulted before
     // runStage, so it must not pre-empt the event-scoped flow gate. Off only
     // when both the live decision (start/end) and the active-step decision
@@ -226,8 +224,30 @@ export function apply(ctx: Context): void {
     // decides per event and official policy stays normal.
     const live = policyFor(id, "agent/created", subagent).mode;
     const step = policyFor(id, "agent/pre-step", subagent).mode;
-    return live === "off" && step === "off" ? "off" : "normal";
+    if (live === "off" && step === "off") return "off";
+    // Read-only is the middle tier: only hand it to the session-wide official
+    // policy when live and the active-step snapshot agree. During a
+    // disagreement the flow gate and tool guard enforce the step's mode.
+    if (live === "read-only" && step === "read-only") return "read-only";
+    return "normal";
   };
+  const flowModeForEvent: FlowPolicy["modeForEvent"] = (id, event, payload) => {
+    const subagent = payload.subagent === true;
+    // The event gate owns the write boundary for read-only sessions. The
+    // official effective policy may be looser than the manager's resolver
+    // (another policy consumer can keep a wider shared runtime override), so
+    // handing read-only events back to it would silently permit new capture,
+    // compaction and commits. Prompts still run on read-only: the gate only
+    // removes their capture note and returns profile/recall reads unchanged.
+    // When the official policy short-circuits a write before this wrapper,
+    // that stricter path already enforces the same boundary.
+    return policyFor(id, event, subagent).mode;
+  };
+  // Reuse the stable policy object while an unloading provider's wrapper is
+  // still owned by a previous manager fiber.
+  const flowPolicy: FlowPolicy = resolvedOpenVikingAdapter.kind === "flow"
+    ? sharedFlowPolicy(resolvedOpenVikingAdapter.host, flowModeForEvent)
+    : { modeForEvent: flowModeForEvent };
   const syncOfficialPolicy = (sessionId: string | undefined) => {
     if (sessionId && officialPolicy?.isInstalled()) officialPolicy.sync(sessionId);
   };
@@ -241,7 +261,10 @@ export function apply(ctx: Context): void {
     // The official policy short-circuits before host.read for an off session.
     // Mirror the wrapper's context bookkeeping so re-enabling still refreshes
     // the profile after a skipped start or compaction.
-    if (officialMode(sessionId) === "off") noteSkippedFlow?.(event, sessionId);
+    const mode = officialMode(sessionId);
+    if (mode === "off" || (mode === "read-only" && event !== "agent/created")) {
+      noteSkippedFlow?.(event, sessionId);
+    }
   };
   const observeSession = (session: AgentLike["session"]) => {
     if (!session?.id) return;
@@ -352,6 +375,7 @@ export function apply(ctx: Context): void {
       },
       sessionAdmission: {
         get: id => policyFor(id, "agent/created"),
+        requestedMode: id => admission.requestedMode(id),
         setMode: async (id, mode) => {
           await saveSessionMode(preferencesPath, id, mode);
           try {
@@ -543,6 +567,10 @@ export function apply(ctx: Context): void {
     if (!enabled || policy?.mode === "off") return openVikingToolDenialReason(exec.name, false, mcpPolicy.mode);
     if (mcpPolicy.mode === "off") return openVikingToolDenialReason(exec.name, true, "off");
     if (!id) return undefined;
+    if (policy?.mode === "read-only") {
+      const denied = openVikingReadOnlyToolDenialReason(exec.name, exec.definition);
+      if (denied) return denied;
+    }
     return openVikingToolDenialReason(exec.name, true, mcpPolicy.mode);
   }), "openviking-manager: gate OpenViking MCP tools");
 }

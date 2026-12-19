@@ -100,10 +100,11 @@ function policyService() {
     },
     getSessionPolicy(id, session) {
       if (overrides.has(id)) return overrides.get(id);
+      const rank = { normal: 0, "read-only": 1, off: 2 };
       let mode = "normal";
       for (const resolver of resolvers) {
         const result = resolver(id, session);
-        if (result === "off") mode = "off";
+        if (rank[result] > rank[mode]) mode = result;
       }
       return mode;
     },
@@ -571,6 +572,67 @@ test("a same-shaped service that is not provided by the official fiber is ignore
   } finally {
     fixture.dispose();
     setOpenVikingEnabled(id, true);
+  }
+});
+
+test("a stored read-only session is off without the policy service and read-only with it", async () => {
+  const id = "apply-policy-read-only";
+  setOpenVikingEnabled(id, true);
+  const preferencesPath = join(dshHome, "plugin-data", "dsh-openviking-manager", "preferences.json");
+  mkdirSync(dirname(preferencesPath), { recursive: true });
+  writeFileSync(preferencesPath, JSON.stringify({ sessionModes: { [id]: "read-only" } }), "utf8");
+  const fixture = createHost();
+  const service = policyService();
+  let server;
+  try {
+    const officialFiber = { state: 2, provisions: new Set([{ name: "openvikingMemory", value: service }]) };
+    const runtime = { name: "openviking-memory", fibers: new Set([officialFiber]) };
+    fixture.host.registry = {
+      get: key => (key === resolvedOpenVikingAdapter.plugin ? runtime : undefined),
+      forEach: visit => visit(runtime),
+    };
+    apply(fixture.host);
+    const guard = fixture.guard();
+    // 1.0.0-1.0.7 / before the service is active: fail closed, never full.
+    assert.match(guard({ name: "mcp__openviking__search", agent: { id, session: { id } } }), /disabled for this session/i);
+    assert.equal(getSessionGateStatus().kind, "flow");
+
+    fixture.activateService("openvikingMemory", service);
+    assert.equal(getSessionGateStatus().kind, "policy");
+    const [resolver] = [...service.resolvers];
+    assert.equal(resolver(id), "read-only");
+    assert.equal(guard({ name: "mcp__openviking__search", agent: { id, session: { id } } }), undefined);
+    assert.match(guard({ name: "mcp__openviking__rm", agent: { id, session: { id } } }), /read-only for this session/i);
+
+    const preStep = fixture.handlers.get("agent/pre-step");
+    const decision = await preStep(
+      { agent: { id, session: { id } }, turn: 1, step: 1 },
+      async () => ({ kind: "enter", messages: [openVikingMessage()] }),
+    );
+    assert.equal(decision.messages.length, 1, "read-only keeps official recall injection");
+    assert.equal(resolver(id), "read-only");
+
+    // Switch to full through the real route: the active step stays read-only
+    // until turn/end, then the official resolver becomes normal.
+    const route = fixture.routes.find(candidate => candidate.path === "/plugins/dsh-openviking-manager/api/session-toggle");
+    server = createServer((req, res) => route.handler(req, res));
+    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+    const response = await fetch(`http://127.0.0.1:${server.address().port}${route.path}`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ sessionId: id, mode: "full" }),
+    });
+    const saved = await response.json();
+    assert.equal(saved.ok, true);
+    assert.equal(saved.value.mode, "full");
+    assert.equal(resolver(id), "normal");
+    fixture.handlers.get("session/event")({ id }, { type: "turn/end" });
+    assert.equal(resolver(id), "normal");
+  } finally {
+    if (server) await new Promise(resolve => server.close(resolve));
+    fixture.dispose();
+    setOpenVikingEnabled(id, true);
+    rmSync(preferencesPath, { force: true });
   }
 });
 

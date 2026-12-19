@@ -1,6 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
+import { syncBuiltinESMExports } from "node:module";
+import fsp from "node:fs/promises";
 import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -45,7 +47,10 @@ test("defaults hide the composer pill and block MCP remember", async (t) => {
   const response = await fetch(`${base}${PREFERENCES_PATH}`);
   assert.equal(response.status, 200);
   assert.equal(response.headers.get("cache-control"), "no-store");
-  assert.deepEqual(await response.json(), { ok: true, value: { showInputToggle: false, mcpTools: "no-remember", subagentMode: "full", automationMode: "full" } });
+  assert.deepEqual(await response.json(), { ok: true, value: {
+    showInputToggle: false, mcpTools: "no-remember", subagentMode: "full", automationMode: "full", modes: ["full", "off"],
+    effective: { subagentMode: "full", automationMode: "full" },
+  } });
 });
 
 test("saving the pill preference writes the plugin's own file and leaves ovcli.conf alone", async (t) => {
@@ -56,7 +61,10 @@ test("saving the pill preference writes the plugin's own file and leaves ovcli.c
   const saved = await put(base, { showInputToggle: true });
   assert.equal(saved.status, 200);
   assert.equal(saved.cache, "no-store");
-  assert.deepEqual(saved.json, { ok: true, value: { showInputToggle: true, mcpTools: "no-remember", subagentMode: "full", automationMode: "full" } });
+  assert.deepEqual(saved.json, { ok: true, value: {
+    showInputToggle: true, mcpTools: "no-remember", subagentMode: "full", automationMode: "full", modes: ["full", "off"],
+    effective: { subagentMode: "full", automationMode: "full" },
+  } });
   assert.deepEqual(JSON.parse(await readFile(preferencesPath, "utf8")), { showInputToggle: true });
   assert.equal(await readFile(ovcliPath, "utf8"), before);
 
@@ -68,7 +76,10 @@ test("a partial patch can allow explicit MCP remember again", async (t) => {
   const { base, preferencesPath } = await withRoutes(t);
   const saved = await put(base, { mcpTools: "all" });
   assert.equal(saved.status, 200);
-  assert.deepEqual(saved.json, { ok: true, value: { showInputToggle: false, mcpTools: "all", subagentMode: "full", automationMode: "full" } });
+  assert.deepEqual(saved.json, { ok: true, value: {
+    showInputToggle: false, mcpTools: "all", subagentMode: "full", automationMode: "full", modes: ["full", "off"],
+    effective: { subagentMode: "full", automationMode: "full" },
+  } });
   assert.deepEqual(JSON.parse(await readFile(preferencesPath, "utf8")), { mcpTools: "all" });
 
   const read = await (await fetch(`${base}${PREFERENCES_PATH}`)).json();
@@ -109,12 +120,112 @@ test("the restricted-session defaults are saved and validated like the other pre
   assert.equal(saved.status, 200);
   assert.deepEqual(saved.json, { ok: true, value: {
     showInputToggle: false, mcpTools: "no-remember", subagentMode: "off", automationMode: "full",
+    modes: ["full", "off"], effective: { subagentMode: "off", automationMode: "full" },
   } });
   assert.deepEqual(JSON.parse(await readFile(preferencesPath, "utf8")), { subagentMode: "off", automationMode: "full" });
 
   const read = await (await fetch(`${base}${PREFERENCES_PATH}`)).json();
   assert.equal(read.value.subagentMode, "off");
   assert.equal(read.value.automationMode, "full");
+});
+
+test("read-only restricted defaults require the official policy service", async (t) => {
+  const { base, preferencesPath } = await withRoutes(t, {
+    sessionGateStatus: () => ({ available: true, kind: "flow" }),
+  });
+  const read = await (await fetch(`${base}${PREFERENCES_PATH}`)).json();
+  assert.deepEqual(read.value.modes, ["full", "off"]);
+  const rejected = await put(base, { subagentMode: "read-only" });
+  assert.equal(rejected.status, 409);
+  assert.equal(rejected.json.code, "session-mode-unsupported");
+  await assert.rejects(readFile(preferencesPath, "utf8"), { code: "ENOENT" });
+});
+
+test("the policy service exposes and saves read-only restricted defaults", async (t) => {
+  const { base, preferencesPath } = await withRoutes(t, {
+    sessionGateStatus: () => ({ available: true, kind: "policy" }),
+  });
+  const read = await (await fetch(`${base}${PREFERENCES_PATH}`)).json();
+  assert.deepEqual(read.value.modes, ["full", "read-only", "off"]);
+  const saved = await put(base, { subagentMode: "read-only", automationMode: "off" });
+  assert.equal(saved.status, 200);
+  assert.deepEqual(saved.json.value, {
+    showInputToggle: false, mcpTools: "no-remember", subagentMode: "read-only", automationMode: "off",
+    modes: ["full", "read-only", "off"], effective: { subagentMode: "read-only", automationMode: "off" },
+  });
+  assert.deepEqual(JSON.parse(await readFile(preferencesPath, "utf8")), {
+    subagentMode: "read-only", automationMode: "off",
+  });
+});
+
+test("a stored read-only default stays distinct from an explicit off on a runtime without the service", async (t) => {
+  const { base, preferencesPath } = await withRoutes(t, {
+    sessionGateStatus: () => ({ available: true, kind: "flow" }),
+  });
+  await mkdir(dirname(preferencesPath), { recursive: true });
+  const stored = { subagentMode: "read-only", automationMode: "read-only", futureRoot: { keep: 1 } };
+  await writeFile(preferencesPath, JSON.stringify(stored), "utf8");
+  const read = await (await fetch(`${base}${PREFERENCES_PATH}`)).json();
+  assert.deepEqual(read.value, {
+    showInputToggle: false, mcpTools: "no-remember", subagentMode: "read-only", automationMode: "read-only",
+    modes: ["full", "off"], effective: { subagentMode: "off", automationMode: "off" },
+  });
+  assert.deepEqual(JSON.parse(await readFile(preferencesPath, "utf8")), stored, "the file is not rewritten");
+});
+
+test("saving one restricted field preserves the other hidden read-only default", async (t) => {
+  const { base, preferencesPath } = await withRoutes(t, {
+    sessionGateStatus: () => ({ available: true, kind: "flow" }),
+  });
+  await mkdir(dirname(preferencesPath), { recursive: true });
+  await writeFile(preferencesPath, JSON.stringify({ subagentMode: "read-only", automationMode: "full" }), "utf8");
+  const saved = await put(base, { automationMode: "off" });
+  assert.equal(saved.status, 200);
+  assert.deepEqual(saved.json.value, {
+    showInputToggle: false, mcpTools: "no-remember", subagentMode: "read-only", automationMode: "off",
+    modes: ["full", "off"], effective: { subagentMode: "off", automationMode: "off" },
+  });
+  assert.deepEqual(JSON.parse(await readFile(preferencesPath, "utf8")), {
+    subagentMode: "read-only", automationMode: "off",
+  });
+});
+
+test("an explicit off replaces the hidden saved read-only value", async (t) => {
+  const { base, preferencesPath } = await withRoutes(t, {
+    sessionGateStatus: () => ({ available: true, kind: "flow" }),
+  });
+  await mkdir(dirname(preferencesPath), { recursive: true });
+  const stored = { subagentMode: "read-only", automationMode: "read-only" };
+  await writeFile(preferencesPath, JSON.stringify(stored), "utf8");
+  const saved = await put(base, { subagentMode: "off" });
+  assert.equal(saved.status, 200);
+  assert.deepEqual(saved.json.value, {
+    showInputToggle: false, mcpTools: "no-remember", subagentMode: "off", automationMode: "read-only",
+    modes: ["full", "off"], effective: { subagentMode: "off", automationMode: "off" },
+  });
+  assert.deepEqual(JSON.parse(await readFile(preferencesPath, "utf8")), {
+    subagentMode: "off", automationMode: "read-only",
+  });
+});
+
+test("a capability refusal returns the authoritative two-mode state without overwriting preferences", async (t) => {
+  const { base, preferencesPath } = await withRoutes(t, {
+    sessionGateStatus: () => ({ available: true, kind: "flow" }),
+  });
+  await mkdir(dirname(preferencesPath), { recursive: true });
+  const stored = { subagentMode: "read-only", automationMode: "read-only" };
+  await writeFile(preferencesPath, JSON.stringify(stored), "utf8");
+  const refused = await put(base, { subagentMode: "read-only" });
+  assert.equal(refused.status, 409);
+  assert.deepEqual(refused.json, {
+    ok: false, code: "session-mode-unsupported",
+    error: "Read-only restricted defaults require the official OpenViking 1.0.8+ policy service",
+    value: {
+      showInputToggle: false, mcpTools: "no-remember", subagentMode: "read-only", automationMode: "read-only",
+      modes: ["full", "off"], effective: { subagentMode: "off", automationMode: "off" },
+    },
+  });
+  assert.equal(await readFile(preferencesPath, "utf8"), JSON.stringify(stored));
 });
 
 test("the boolean this replaced migrates to the level and is retired on the next save", async (t) => {
@@ -190,8 +301,8 @@ test("a save keeps stored session modes and unknown root keys", async (t) => {
   assert.equal(saved.status, 200);
   assert.deepEqual(JSON.parse(await readFile(preferencesPath, "utf8")), {
     showInputToggle: false,
-    // A full-file save retires the removed read-only session level.
-    sessionModes: { "session-a": "off", "session-b": "full" },
+    // A full-file save preserves the stored read-only session level.
+    sessionModes: { "session-a": "off", "session-b": "read-only" },
     futureRoot: stored.futureRoot,
     // Not touched by this patch: only writing mcpTools retires the boolean.
     disableMcpRemember: false,
@@ -235,4 +346,75 @@ test("the default file lives under the DSH home", () => {
     resolveUiPreferencesPath({ DSH_HOME: "/tmp/dsh-home" }),
     "/tmp/dsh-home/plugin-data/dsh-openviking-manager/preferences.json",
   );
+});
+
+
+/** Hold filesystem opens for one preferences file. This lets a route test
+ * change provider capability while its read or write is actually pending,
+ * rather than relying on timing or polling. */
+async function holdNextOpen(t, path, started, release) {
+  const original = fsp.open;
+  let held = false;
+  fsp.open = async function (...args) {
+    if (!held && String(args[0]) === path) {
+      held = true;
+      started.resolve();
+      await release.promise;
+    }
+    return original.apply(this, args);
+  };
+  syncBuiltinESMExports();
+  t.after(() => { fsp.open = original; syncBuiltinESMExports(); });
+}
+
+function latch() {
+  let resolve;
+  const promise = new Promise((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
+test("the ui-preferences GET samples capability after the file read completes", async (t) => {
+  let capable = true;
+  const { base, preferencesPath } = await withRoutes(t, {
+    sessionGateStatus: () => capable ? { available: true, kind: "policy" } : { available: true, kind: "flow" },
+  });
+  await mkdir(dirname(preferencesPath), { recursive: true });
+  await writeFile(preferencesPath, JSON.stringify({ subagentMode: "read-only" }), "utf8");
+  const started = latch(), release = latch();
+  await holdNextOpen(t, preferencesPath, started, release);
+  const pending = fetch(`${base}${PREFERENCES_PATH}`);
+  await started.promise;
+  capable = false;
+  release.resolve();
+  const response = await pending;
+  assert.equal(response.status, 200);
+  const json = await response.json();
+  assert.deepEqual(json.value.modes, ["full", "off"]);
+  assert.deepEqual(json.value.effective, { subagentMode: "off", automationMode: "full" });
+  assert.equal(json.value.subagentMode, "read-only", "the persisted mode is still exposed separately");
+});
+
+test("a successful ui-preferences PUT samples capability after its save and callback", async (t) => {
+  let capable = true;
+  let callback = false;
+  const { base, preferencesPath } = await withRoutes(t, {
+    sessionGateStatus: () => capable ? { available: true, kind: "policy" } : { available: true, kind: "flow" },
+    onPreferencesSaved: () => { callback = true; capable = false; },
+  });
+  await mkdir(dirname(preferencesPath), { recursive: true });
+  await writeFile(preferencesPath, JSON.stringify({ subagentMode: "full" }), "utf8");
+  const started = latch(), release = latch();
+  await holdNextOpen(t, preferencesPath, started, release);
+  const pending = put(base, { subagentMode: "read-only" });
+  await started.promise;
+  // The preflight capability check ran while the file write was not yet open.
+  assert.equal(callback, false);
+  assert.equal(capable, true);
+  release.resolve();
+  const response = await pending;
+  assert.equal(response.status, 200);
+  assert.equal(callback, true, "the post-save capability hook must have run");
+  assert.deepEqual(response.json.value.modes, ["full", "off"]);
+  assert.deepEqual(response.json.value.effective, { subagentMode: "off", automationMode: "full" });
+  assert.equal(response.json.value.subagentMode, "read-only", "the save response does not hide the durable choice");
 });

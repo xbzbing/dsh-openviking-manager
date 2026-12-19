@@ -1,5 +1,5 @@
 import {
-  DEFAULT_RESTRICTED_SESSION_DEFAULTS, resolveMemoryAdmission,
+  DEFAULT_RESTRICTED_SESSION_DEFAULTS, resolveMemoryAdmission, strictestMemoryMode,
   type MemoryAdmission, type MemoryMode, type RestrictedSessionDefaults,
 } from "./session-admission.js";
 
@@ -66,6 +66,11 @@ export class SessionAdmissionRegistry {
     // enforced policy cannot disagree; older versions keep the subagent-only
     // lineage rule.
     private readonly inheritAcrossParentSessions: () => boolean = () => false,
+    // Official 1.0.8's policy service is the only enforcement path that can
+    // keep reads while blocking writes. Without it a persisted read-only
+    // choice must fail closed to off instead of turning into full or being
+    // advertised as a mode the older plugin cannot enforce.
+    private readonly canReadOnly: () => boolean = () => false,
   ) {}
 
   private state(id: string): SessionState {
@@ -158,49 +163,71 @@ export class SessionAdmissionRegistry {
 
   private resolve(id: string, subagent: boolean): MemoryAdmission {
     const state = this.states.get(id);
-    const policy = resolveMemoryAdmission({
+    const policy = this.capable(resolveMemoryAdmission({
       enabled: this.enabled(id),
       requestedMode: state?.requested ?? this.selected(id),
       origin: subagent ? "subagent" : state?.origin,
-      parentMode: this.parentIsOff(id, subagent) ? "off" : undefined,
+      parentMode: this.parentMode(id, subagent),
       inheritParentOff: this.inheritAcrossParentSessions(),
       automation: state?.automation,
-    }, this.restricted());
+    }, this.restricted()));
     const fallback = this.fallback();
     return fallback && policy.mode !== "off" ? fallback : policy;
   }
 
-  private parentIsOff(id: string, subagent: boolean): boolean {
+  /** Capability is evaluated at the same points as live admission, so a
+   * read-only snapshot survives only while the service can enforce it. */
+  private capable(policy: MemoryAdmission): MemoryAdmission {
+    if (policy.mode !== "read-only" || this.canReadOnly()) return policy;
+    return { ...policy, mode: "off", reason: "read-only-unavailable", canRead: false, canWrite: false };
+  }
+
+  /** The strictest parent policy that applies to this session. Official
+   * 1.0.8 matches the strictest policy along every parentSession (off >
+   * read-only > normal), while older versions only propagate a parent off
+   * through subagent lineage. */
+  private parentMode(id: string, subagent: boolean): MemoryMode | undefined {
     const visited = new Set<string>();
     let current = this.states.get(id);
     let currentId = id;
     const official = this.inheritAcrossParentSessions();
     const defaults = official ? this.restricted() : undefined;
     const inherits = () => subagent || current?.origin === "subagent" || official;
+    let inherited: MemoryMode | undefined;
     while (current && inherits() && current.parent) {
-      if (visited.has(currentId)) return true;
+      if (visited.has(currentId)) return "off";
       visited.add(currentId);
       const parent = current.parent;
       const parentState = this.states.get(parent);
       if (official) {
-        const own = resolveMemoryAdmission({
+        const ownRaw = resolveMemoryAdmission({
           enabled: this.enabled(parent),
           requestedMode: parentState?.requested ?? this.selected(parent),
           origin: parentState?.origin,
           automation: parentState?.automation,
         }, defaults);
-        // Explicit user/lineage off is live immediately. Defaults only count
-        // when the ancestor's live and current-step decisions agree, matching
-        // the official resolver's conservative snapshot handling.
-        if (own.reason === "user" || own.reason === "parent-task") return true;
+        const own = this.capable(ownRaw);
         const step = this.steps.get(parent);
-        if (own.mode === "off" && (!step || step.mode === "off")) return true;
-      } else if (!this.enabled(parent) || (parentState?.requested ?? this.selected(parent)) === "off") return true;
+        // Explicit user/lineage restrictions are live immediately. Defaults
+        // only count when the ancestor's live and current-step decisions agree,
+        // matching the official resolver's conservative snapshot handling.
+        let effective: MemoryMode;
+        if (ownRaw.reason === "user" || ownRaw.reason === "parent-task") effective = own.mode;
+        else if (step && own.mode !== step.mode) effective = "full";
+        else effective = own.mode;
+        inherited = inherited === undefined ? effective : strictestMemoryMode(inherited, effective);
+        if (inherited === "off") return "off";
+      } else {
+        const parentSelected = parentState?.requested ?? this.selected(parent);
+        const effectiveParent = parentSelected === "read-only" && !this.canReadOnly() ? "off" : parentSelected;
+        if (!this.enabled(parent) || effectiveParent === "off") inherited = "off";
+        else if (effectiveParent === "read-only") inherited = inherited === undefined ? "read-only" : strictestMemoryMode(inherited, "read-only");
+      }
       currentId = parent;
       current = parentState;
       subagent = false;
     }
-    return false;
+    return inherited;
   }
 
   forEvent(id: string, event: string, subagent = false): MemoryAdmission {
@@ -218,17 +245,41 @@ export class SessionAdmissionRegistry {
     // `live.reason` is a first-cause category: an explicit off on the fork
     // itself reports "user" even when a parent is also off, so asking whether
     // the parent chain is closed must be independent of that reason.
-    const closedParent = this.parentIsOff(id, subagent || this.states.get(id)?.origin === "subagent");
+    const inheritedParent = this.parentMode(id, subagent || this.states.get(id)?.origin === "subagent");
     const lateSubagent = subagent && this.states.get(id)?.origin !== "subagent";
-    const lateDefaultOff = lateSubagent && this.restricted().subagent === "off"
-      && (this.states.get(id)?.requested ?? this.selected(id)) !== "off" && this.enabled(id);
-    const tightenedByLineage = closedParent || lateDefaultOff;
-    if (step && tightenedByLineage && step.mode !== "off" && live.mode === "off") return live;
-    return step ?? live;
+    const lateDefault = lateSubagent ? this.restricted().subagent : undefined;
+    const rawLateTightening = lateDefault !== undefined && lateDefault !== "full"
+      && (this.states.get(id)?.requested ?? this.selected(id)) !== "off" && this.enabled(id)
+      ? lateDefault : undefined;
+    const lateTightening = rawLateTightening === "read-only" && !this.canReadOnly() ? "off" : rawLateTightening;
+    const inheritedTightening = inheritedParent === undefined ? lateTightening
+      : lateTightening === undefined ? inheritedParent : strictestMemoryMode(inheritedParent, lateTightening);
+    if (step && inheritedTightening && inheritedTightening !== "full") {
+      const tightened = strictestMemoryMode(step.mode, inheritedTightening);
+      if (tightened !== step.mode) {
+        if (tightened === live.mode) return this.capable(live);
+        // An own mid-step off must not hide a read-only parent's tightening
+        // of the active step (the official store inherits that parent policy
+        // independently of this snapshot). Keep the snapshot at read-only
+        // rather than promoting the live off decision or leaving it full.
+        if (live.mode === "off" && tightened === "read-only") {
+          return this.capable({ ...live, mode: "read-only", reason: "parent-task", canRead: true, canWrite: false });
+        }
+      }
+    }
+    return this.capable(step ?? live);
   }
 
   setMode(id: string, mode: MemoryMode): void {
     this.state(id).requested = mode;
+  }
+
+  /** The mode the user asked to persist, if any. This can differ from the
+   * effective admission above (a read-only choice without the policy service
+   * is stored read-only but currently admits only off), and the API must keep
+   * the two values distinct so choosing the displayed off can replace it. */
+  requestedMode(id: string): MemoryMode | undefined {
+    return this.states.get(id)?.requested ?? this.selected(id);
   }
 
   endStep(id: string): void { this.steps.delete(id); }
