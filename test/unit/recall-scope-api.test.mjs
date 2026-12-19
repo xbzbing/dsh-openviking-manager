@@ -168,7 +168,9 @@ test("a restart that never settles answers restart-timeout instead of hanging", 
     // A fiber restart can await a commit that never resolves; the route must
     // still answer, or the panel stays on "reloading" with every control shut.
     restartMemoryPlugin: () => new Promise(() => {}),
-    restartTimeoutMs: 25,
+    // Keep the budget comfortably above plan sampling so the restart below is
+    // actually dispatched before timing out.
+    restartTimeoutMs: 1000,
   });
 
   await request(base, SCOPE_PATH, { method: "PUT", body: { scope: "actor" } });
