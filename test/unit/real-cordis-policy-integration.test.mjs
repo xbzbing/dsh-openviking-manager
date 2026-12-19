@@ -15,6 +15,8 @@ for (const [scenario, title] of [
   ["parent-broadcast", "parent off broadcasts native policy and installs fork restrictions and skill guard"],
   ["policy-lifecycle", "manager retirement unregisters its policy resolver and remount rebinds without reviving an old service"],
   ["read-only", "official 1.0.8 read-only keeps reads, blocks writes, and respects the active-step snapshot"],
+  ["read-only-policy-conflict", "a wider shared policy override cannot reopen manager read-only writes or tools"],
+  ["read-only-to-full", "switching read-only to full keeps the active step read-only and reopens writes after turn end"],
 ]) {
   test(title, { timeout: 60_000 }, async () => {
     const root = await realpath(await mkdtemp(join(tmpdir(), "ovm-real-cordis-policy-")));
@@ -58,6 +60,11 @@ for (const [scenario, title] of [
       }
       if (scenario === "parent-broadcast") assert.equal(summary.status.kind, "policy");
       if (scenario === "read-only") assert.equal(summary.status.kind, "policy");
+      if (scenario === "read-only-to-full") assert.equal(summary.status.kind, "policy");
+      if (scenario === "read-only-policy-conflict") {
+        assert.equal(summary.status.kind, "policy");
+        assert.equal(summary.sharedOverride, "normal");
+      }
       if (scenario === "policy-lifecycle") {
         assert.equal(summary.status.available, false);
         assert.equal(summary.status.reason, "plugin-unavailable");

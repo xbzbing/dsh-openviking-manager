@@ -10,8 +10,8 @@ import { AdminIdentityForm } from "./admin-identity-form.js";
 import { InputPillCard } from "./input-pill-card.js";
 import { ManagerHeader, type VersionView } from "./manager-header.js";
 import { McpToolsCard, mcpToolsLevelOf, type McpToolsLevel } from "./mcp-tools-card.js";
-import { RestrictedSessionsCard, restrictedModeOf, type RestrictedModes } from "./restricted-sessions-card.js";
-import { sessionModesFromResponse, type MemoryMode } from "./session-mode.js";
+import { RestrictedSessionsCard, type RestrictedModes } from "./restricted-sessions-card.js";
+import { isMemoryMode, parseSessionModes, restrictedModeStateFrom, sessionModesFromResponse, type MemoryMode, type RestrictedModeState } from "./session-mode.js";
 import { setShowInputToggle } from "./ui-preferences.js";
 
 export interface ConfigView { url: string; account: string; user: string; apiKeySet: boolean; apiKeyMasked: string; }
@@ -85,8 +85,9 @@ async function responseJson(response: Response): Promise<ApiEnvelope> {
     throw new Error(`OpenViking Manager request failed (${response.status})`);
   }
   if (!response.ok || !value.ok) {
-    const error = new Error(value.error ?? "OpenViking Manager request failed") as Error & { code?: string };
+    const error = new Error(value.error ?? "OpenViking Manager request failed") as Error & { code?: string; value?: unknown };
     if (typeof value.code === "string") error.code = value.code;
+    error.value = value.value;
     throw error;
   }
   return value;
@@ -139,7 +140,7 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
   const [mcpToolsStatus, setMcpToolsStatus] = useState("");
   /** Defaults for sessions the host classified (subagents, schedule tasks).
    * undefined hides the card on hosts that do not serve the preference yet. */
-  const [restricted, setRestricted] = useState<RestrictedModes>();
+  const [restricted, setRestricted] = useState<RestrictedModeState>();
   const [restrictedModes, setRestrictedModes] = useState<readonly MemoryMode[]>(["off", "full"]);
   const [restrictedBusy, setRestrictedBusy] = useState(false);
   const [restrictedStatus, setRestrictedStatus] = useState("");
@@ -211,7 +212,36 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
     } catch { if (hideOnFailure) setPeerId(undefined); return undefined; }
   };
 
-  const loadPreferences = async () => {
+  const preferencesGeneration = useRef(0);
+  // Number of preference writes in flight. A read started around a write is
+  // stale even if it returns after the write, so every change also advances
+  // the generation when it ends. A late GET cannot roll back the saved view.
+  const preferencesSaving = useRef(0);
+  const preferencesRefreshPending = useRef(false);
+  const beginPreferencesChange = () => {
+    preferencesGeneration.current += 1;
+    preferencesSaving.current += 1;
+  };
+  const endPreferencesChange = () => {
+    preferencesGeneration.current += 1;
+    preferencesSaving.current -= 1;
+    if (preferencesSaving.current === 0 && preferencesRefreshPending.current) {
+      preferencesRefreshPending.current = false;
+      void loadPreferences(false);
+    }
+  };
+  /** A focus, visibility, reload or saved-view change may arrive while a
+      write is in flight. Never drop that signal: replay it once writes settle. */
+  const refreshPreferences = () => {
+    if (preferencesSaving.current > 0) { preferencesRefreshPending.current = true; return; }
+    void loadPreferences(false);
+  };
+  const loadPreferences = async (hideOnFailure = true) => {
+    // Reads can overlap (initial load, focus, visibility, reload). Only the
+    // latest read may publish; an older response may predate a capability or
+    // a write even though it arrives later.
+    preferencesGeneration.current += 1;
+    const generation = preferencesGeneration.current;
     try {
       const value = (await responseJson(await fetchFn(`${apiPrefix}/ui-preferences`))).value as {
         showInputToggle?: boolean;
@@ -219,23 +249,70 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
         subagentMode?: unknown;
         automationMode?: unknown;
         modes?: unknown;
+        effective?: unknown;
       };
+      if (generation !== preferencesGeneration.current) return;
       setInputPill(typeof value.showInputToggle === "boolean" ? value.showInputToggle : undefined);
       setMcpTools(mcpToolsLevelOf(value.mcpTools));
       const modes = sessionModesFromResponse(value.modes);
-      const subagentMode = restrictedModeOf(value.subagentMode);
-      const automationMode = restrictedModeOf(value.automationMode);
       setRestrictedModes(modes);
-      setRestricted(subagentMode && automationMode && modes.includes(subagentMode) && modes.includes(automationMode)
-        ? { subagentMode, automationMode } : undefined);
+      const state = restrictedModeStateFrom(value);
+      // An older server has no effective projection: its stored values were
+      // the effective ones too. Still reject values outside its capability.
+      const legacy = state === undefined && value.effective === undefined
+        && isMemoryMode(value.subagentMode) && isMemoryMode(value.automationMode)
+        && modes.includes(value.subagentMode) && modes.includes(value.automationMode)
+        ? { subagentMode: value.subagentMode, automationMode: value.automationMode,
+            effective: { subagentMode: value.subagentMode, automationMode: value.automationMode } }
+        : undefined;
+      const published = state !== undefined && modes.includes(state.effective.subagentMode)
+        && modes.includes(state.effective.automationMode) ? state : undefined;
+      setRestricted(published ?? legacy);
     } catch {
+      if (generation !== preferencesGeneration.current) return;
+      if (!hideOnFailure) {
+        // A refresh could not confirm the policy capability. Do not keep
+        // offering read-only as available; retain the persisted choices but
+        // project them to the modes the two-mode server can enforce. A later
+        // successful refresh restores the full capability list.
+        setRestrictedModes(["off", "full"]);
+        setRestricted((previous) => previous === undefined ? undefined : {
+          ...previous,
+          effective: {
+            subagentMode: previous.subagentMode === "read-only" ? "off" : previous.subagentMode,
+            automationMode: previous.automationMode === "read-only" ? "off" : previous.automationMode,
+          },
+        });
+        return;
+      }
       setInputPill(undefined);
       setMcpTools(undefined);
       setRestricted(undefined);
     }
   };
+  const adoptPreferenceCapability = (value: {
+    subagentMode?: unknown; automationMode?: unknown; modes?: unknown; effective?: unknown;
+  }) => {
+    // Every ui-preferences response was sampled at its completion. Even a
+    // save of an unrelated field can report that read-only is no longer
+    // available; adopt the authoritative stored state and projection.
+    const modes = parseSessionModes(value.modes);
+    if (!modes) return;
+    const state = restrictedModeStateFrom(value);
+    if (state && modes.includes(state.effective.subagentMode) && modes.includes(state.effective.automationMode)) {
+      setRestrictedModes(modes);
+      setRestricted(state);
+      return;
+    }
+    setRestrictedModes(modes);
+    setRestricted((previous) => previous === undefined ? previous : { ...previous, effective: {
+      subagentMode: previous.subagentMode === "read-only" && !modes.includes("read-only") ? "off" : previous.subagentMode,
+      automationMode: previous.automationMode === "read-only" && !modes.includes("read-only") ? "off" : previous.automationMode,
+    } });
+  };
   const saveInputPill = async (show: boolean) => {
     const previous = inputPill;
+    beginPreferencesChange();
     setInputPill(show);
     setInputPillBusy(true);
     try {
@@ -243,18 +320,20 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
         method: "PUT",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ showInputToggle: show }),
-      }))).value as { showInputToggle: boolean };
+      }))).value as { showInputToggle: boolean; modes?: unknown; effective?: unknown };
       setInputPill(value.showInputToggle);
+      adoptPreferenceCapability(value);
       // The composer pill reads the same page-wide value, so it follows at once.
       setShowInputToggle(value.showInputToggle);
       setInputPillStatus(t("inputPillSaved"));
     } catch {
       setInputPill(previous);
       setInputPillStatus(t("inputPillSaveFailed"));
-    } finally { setInputPillBusy(false); }
+    } finally { endPreferencesChange(); setInputPillBusy(false); }
   };
   const saveMcpTools = async (next: McpToolsLevel) => {
     const previous = mcpTools;
+    beginPreferencesChange();
     setMcpTools(next);
     setMcpToolsBusy(true);
     try {
@@ -262,47 +341,66 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
         method: "PUT",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ mcpTools: next }),
-      }))).value as { mcpTools?: unknown };
+      }))).value as { mcpTools?: unknown; modes?: unknown; effective?: unknown };
       const level = mcpToolsLevelOf(value.mcpTools);
       if (!level) throw new Error("invalid preferences response");
       setMcpTools(level);
+      adoptPreferenceCapability(value);
       setMcpToolsStatus(t("mcpToolsSaved"));
     } catch {
       setMcpTools(previous);
       setMcpToolsStatus(t("mcpToolsSaveFailed"));
-    } finally { setMcpToolsBusy(false); }
+    } finally { endPreferencesChange(); setMcpToolsBusy(false); }
   };
-  const saveRestricted = async (next: RestrictedModes) => {
+  const saveRestricted = async (field: keyof RestrictedModes, mode: MemoryMode) => {
     const previous = restricted;
     if (!previous) return;
-    // GET projects an unenforceable stored read-only default to its effective
-    // off value. Send only the field the user changed so saving another field
-    // cannot overwrite that hidden read-only choice on disk.
-    const patch: Partial<RestrictedModes> = {};
-    if (next.subagentMode !== previous.subagentMode) patch.subagentMode = next.subagentMode;
-    if (next.automationMode !== previous.automationMode) patch.automationMode = next.automationMode;
-    if (Object.keys(patch).length === 0) return;
-    setRestricted(next);
+    // Compare with the stored value, not the effective projection: a stored
+    // read-only value displays as off without the capability, and explicitly
+    // choosing off must still write off. Other fields are not sent, so they
+    // keep their persisted choice even when hidden.
+    if (previous[field] === mode) return;
+    beginPreferencesChange();
+    setRestricted({ ...previous, [field]: mode, effective: { ...previous.effective, [field]: mode } });
     setRestrictedBusy(true);
     try {
       const value = (await responseJson(await fetchFn(`${apiPrefix}/ui-preferences`, {
         method: "PUT",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify(patch),
-      }))).value as { subagentMode?: unknown; automationMode?: unknown; modes?: unknown };
+        body: JSON.stringify({ [field]: mode }),
+      }))).value as { subagentMode?: unknown; automationMode?: unknown; modes?: unknown; effective?: unknown };
       const modes = sessionModesFromResponse(value.modes);
-      const subagentMode = restrictedModeOf(value.subagentMode);
-      const automationMode = restrictedModeOf(value.automationMode);
-      if (!subagentMode || !automationMode || !modes.includes(subagentMode) || !modes.includes(automationMode)) {
-        throw new Error("invalid preferences response");
-      }
+      const next = restrictedModeStateFrom(value);
+      if (!next || !modes.includes(next.effective.subagentMode) || !modes.includes(next.effective.automationMode)) throw new Error("invalid preferences response");
       setRestrictedModes(modes);
-      setRestricted({ subagentMode, automationMode });
+      setRestricted(next);
       setRestrictedStatus(t("restrictedSaved"));
-    } catch {
-      setRestricted(previous);
+    } catch (error) {
+      // A refusal carries the current capability and state. Use that authoritative
+      // response instead of leaving a three-mode menu up on a two-mode runtime.
+      const refusalError = error as Error & { code?: string; value?: unknown };
+      const refusal = refusalError.value;
+      const state = restrictedModeStateFrom(refusal);
+      const modes = sessionModesFromResponse((refusal as { modes?: unknown } | undefined)?.modes);
+      if (state && modes.includes(state.effective.subagentMode) && modes.includes(state.effective.automationMode)) {
+        setRestrictedModes(modes);
+        setRestricted(state);
+      } else if (refusalError.code === "session-mode-unsupported") {
+        // The capability refusal is authoritative even without a readable
+        // stored state: drop read-only from the menu and project the last known
+        // stored choice to what that capability can enforce. A transport or
+        // validation failure keeps both the view and its controls unchanged.
+        setRestrictedModes(["off", "full"]);
+        setRestricted({ ...previous, effective: {
+          subagentMode: previous.subagentMode === "read-only" ? "off" : previous.subagentMode,
+          automationMode: previous.automationMode === "read-only" ? "off" : previous.automationMode,
+        } });
+      } else setRestricted(previous);
       setRestrictedStatus(t("restrictedSaveFailed"));
-    } finally { setRestrictedBusy(false); }
+    } finally {
+      endPreferencesChange();
+      setRestrictedBusy(false);
+    }
   };
 
   useEffect(() => {
@@ -315,6 +413,13 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
     void initializeRecallSettings();
     void loadPeerId();
     void loadWorkspaces();
+    const onVisibility = () => { if (document.visibilityState === "visible") refreshPreferences(); };
+    window.addEventListener("focus", refreshPreferences);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.removeEventListener("focus", refreshPreferences);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
   }, []);
 
   // The peer id draft follows the loaded view: an empty box means "no
@@ -428,6 +533,8 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
       await loadRecallTuning(false);
       await loadPeerId(false);
       await loadPeerSource(false);
+      if (preferencesSaving.current === 0) await loadPreferences(false);
+      else preferencesRefreshPending.current = true;
     }
   };
 
@@ -854,7 +961,7 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
         modes={restrictedModes}
         busy={restrictedBusy}
         status={restrictedStatus}
-        onChange={(next) => void saveRestricted(next)}
+        onChange={(field, mode) => void saveRestricted(field, mode)}
         t={t}
       />
     )}
@@ -891,7 +998,8 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
         t={t}
       />
     )}
-    <CommitTuningCard apiPrefix={apiPrefix} fetchFn={fetchFn} t={t} disabled={busy || initializing} />
+    <CommitTuningCard apiPrefix={apiPrefix} fetchFn={fetchFn} t={t} disabled={busy || initializing}
+      onReloaded={refreshPreferences} />
     {recallTuning === undefined ? null : (
       <TuningCard
         view={recallTuning}

@@ -5,7 +5,9 @@ import { COMMIT_KEYS, EMPTY_COMMIT_DRAFT, SUGGESTED_COMMIT_DRAFT, CommitRequestE
 
 /** One lease per endpoint/workspace: even fetch implementations that ignore
  * abort cannot let old responses publish into a newly selected workspace. */
-export function useCommitTuning(apiPrefix: string, fetchFn: typeof fetch, cwd?: string) {
+export function useCommitTuning(apiPrefix: string, fetchFn: typeof fetch, cwd?: string, onReloaded?: () => void) {
+  const reloaded = useRef(onReloaded);
+  reloaded.current = onReloaded;
   const [view, setView] = useState<CommitView>();
   const [draft, setDraft] = useState<CommitDraft>(EMPTY_COMMIT_DRAFT);
   const [busy, setBusy] = useState(true);
@@ -72,10 +74,14 @@ export function useCommitTuning(apiPrefix: string, fetchFn: typeof fetch, cwd?: 
       if (next.kind === "unavailable") {
         setView(undefined);
         setStatus(!next.save.changed ? "commitTuningNoChangeUnknown" : next.restart.restarted ? "commitTuningSavedViewUnknown" : "commitTuningSavedPending");
+        if (next.restart.restarted) reloaded.current?.();
         return;
       }
       setView(next); setDraft(fileDraft(next));
       setStatus(!next.save.changed ? "commitTuningNoChange" : next.restart.restarted ? "commitTuningSavedReloaded" : "commitTuningSavedPending");
+      // A successful host reload can change whether the official policy
+      // service is available. Re-sample capability after that reload too.
+      if (next.restart.restarted) reloaded.current?.();
     } catch (error) {
       if (!current(session)) return;
       if (error instanceof CommitRequestError && error.code === "conflict") {

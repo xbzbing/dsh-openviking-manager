@@ -23,18 +23,20 @@ type ToolDefinitionWithAnnotations = {
   origin?: { annotations?: { readOnlyHint?: unknown } };
 };
 
-/** Same classification as the official read-only guard: `search` always stays
- * readable; an explicit `readOnlyHint` decides otherwise; unknown tools fall
- * back to the known write list and mutating-name pattern. */
+/** Same classification as the official read-only guard, except that the
+ * generic upstream proxy is always denied: its target can be a write whatever
+ * annotation the server supplies. `search` always stays readable; for other
+ * tools an explicit `readOnlyHint` decides, otherwise they fall back to the
+ * known write list and mutating-name pattern. */
 export function openVikingReadOnlyToolDenialReason(name: unknown, definition?: unknown): string | undefined {
   if (typeof name !== "string" || !name.startsWith(OPENVIKING_MCP_PREFIX)) return undefined;
   const raw = name.slice(OPENVIKING_MCP_PREFIX.length);
   if (raw === "search") return undefined;
   const tool = definition as ToolDefinitionWithAnnotations | undefined;
   const annotations = tool?.annotations ?? tool?.origin?.annotations;
-  const isWrite = annotations && typeof annotations.readOnlyHint === "boolean"
+  const isWrite = raw === "invoke_mcp_tool" || (annotations && typeof annotations.readOnlyHint === "boolean"
     ? annotations.readOnlyHint === false
-    : SESSION_READ_ONLY_WRITE_TOOLS.has(raw) || SESSION_READ_ONLY_WRITE_NAME.test(raw);
+    : SESSION_READ_ONLY_WRITE_TOOLS.has(raw) || SESSION_READ_ONLY_WRITE_NAME.test(raw));
   if (!isWrite) return undefined;
   return "OpenViking is read-only for this session, so its memory write tools are unavailable. Reads and automatic recall stay available; ask the user to switch the session to read/write in the OpenViking pill if memory writes are needed.";
 }

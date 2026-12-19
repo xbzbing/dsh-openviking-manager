@@ -90,11 +90,12 @@ export function wrapOpenVikingFlow(
       if (!id || (!STEP_EVENTS.has(event) && !LIVE_EVENTS.has(event))) return read;
       const enabled = LIVE_EVENTS.has(event) ? isEnabled(id) : isEnabledForStep(id);
       const mode = enabled ? (policy?.modeForEvent(id, event, payload) ?? "full") : "off";
-      // Startup mixes reads with pending-write replay. Defer a closed session
-      // and let the next real prompt run the official profile path. The
-      // manager fallback for read-only (live/step disagreement, or a retained
-      // wrapper after the policy service is gone) does the same for startup
-      // and write stages, while keeping the prompt path for reads.
+      // Startup mixes reads with pending-write replay. Defer a closed or
+      // read-only session and let the next real prompt run the official
+      // profile path. Read-only events always stop here at write stages
+      // rather than relying on the official effective policy: a shared
+      // runtime override elsewhere can keep that policy wider than the
+      // manager's read-only resolver. The prompt path remains open for reads.
       const skipped = mode === "off" || (mode === "read-only" && event !== "agent/pre-step");
 
       if (event === "agent/created") {

@@ -274,6 +274,14 @@ export class SessionAdmissionRegistry {
     this.state(id).requested = mode;
   }
 
+  /** The mode the user asked to persist, if any. This can differ from the
+   * effective admission above (a read-only choice without the policy service
+   * is stored read-only but currently admits only off), and the API must keep
+   * the two values distinct so choosing the displayed off can replace it. */
+  requestedMode(id: string): MemoryMode | undefined {
+    return this.states.get(id)?.requested ?? this.selected(id);
+  }
+
   endStep(id: string): void { this.steps.delete(id); }
   private hasLiveChild(id: string, visited = new Set<string>()): boolean {
     if (visited.has(id)) return false;

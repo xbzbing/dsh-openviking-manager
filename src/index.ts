@@ -233,13 +233,15 @@ export function apply(ctx: Context): void {
   };
   const flowModeForEvent: FlowPolicy["modeForEvent"] = (id, event, payload) => {
     const subagent = payload.subagent === true;
-    const mode = policyFor(id, event, subagent).mode;
-    // The official read-only path already disables capture, skips write
-    // stages, and keeps profile/recall reads. Let its own start/prompt run
-    // untouched instead of applying the manager's fallback read-only skip.
-    if (mode === "read-only" && officialPolicy?.isInstalled()
-      && officialMode(id, undefined, subagent) === "read-only") return "full";
-    return mode;
+    // The event gate owns the write boundary for read-only sessions. The
+    // official effective policy may be looser than the manager's resolver
+    // (another policy consumer can keep a wider shared runtime override), so
+    // handing read-only events back to it would silently permit new capture,
+    // compaction and commits. Prompts still run on read-only: the gate only
+    // removes their capture note and returns profile/recall reads unchanged.
+    // When the official policy short-circuits a write before this wrapper,
+    // that stricter path already enforces the same boundary.
+    return policyFor(id, event, subagent).mode;
   };
   // Reuse the stable policy object while an unloading provider's wrapper is
   // still owned by a previous manager fiber.
@@ -373,6 +375,7 @@ export function apply(ctx: Context): void {
       },
       sessionAdmission: {
         get: id => policyFor(id, "agent/created"),
+        requestedMode: id => admission.requestedMode(id),
         setMode: async (id, mode) => {
           await saveSessionMode(preferencesPath, id, mode);
           try {

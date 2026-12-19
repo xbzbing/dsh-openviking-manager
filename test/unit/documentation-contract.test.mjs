@@ -29,3 +29,15 @@ test("historical screenshots are labelled and English details retain remember po
   assert.match(read("README.en.md"), /historical illustrations/);
   assert.match(read("docs/details/DETAIL.en.md"), /No remember \(the default\).*long-term memory does not depend on MCP/);
 });
+
+
+test("the docs keep off available independently of read-only capability", () => {
+  for (const [path, phrase] of [
+    ["README.md", "始终改为关闭；只有官方策略服务在场时才能改为只读"],
+    ["README.en.md", "can always make subagents or automation off, and can make them read-only only with the official policy service"],
+    ["docs/details/DETAIL.zh.md", "始终改为关闭，官方 1.0.8+ 策略服务可用时还可改为只读"],
+    ["docs/details/DETAIL.en.md", "can always set subagents or automation to off, and can make them read-only when the official 1.0.8+ policy service is available"],
+    ["src/client/locales/zh.ts", "默认模式始终可改为关闭，官方 1.0.8+ 策略服务可用时还可改为只读"],
+    ["src/client/locales/en.ts", "defaults can always be set to off, and to read-only when the official 1.0.8+ policy service is available"],
+  ]) assert.ok(read(path).includes(phrase), path);
+});

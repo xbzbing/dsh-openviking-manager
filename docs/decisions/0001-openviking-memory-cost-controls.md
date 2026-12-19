@@ -38,6 +38,8 @@ DSH 能提供正式 subagent 身份与部分任务来源，但没有统一的“
 
 官方策略映射扩展为 `full` / `read-only` / `off` → `normal` / `read-only` / `off`。只有 live 与当前 step 快照同为 `off` 才下发 `off`，同为 `read-only` 才下发 `read-only`；分歧时官方保持 `normal`，由事件感知的契约门与管理器工具守卫按 step 快照决定。只读 fallback 在启动、捕获、压缩与结束写阶段以 `openviking-manager-read-only` 跳过，但保留 `agent/pre-step` 读取并去掉 prompt 捕获 note；官方原生只读短路写阶段时由 flow gate 的 `noteSkipped` 补记压缩/结束上下文记号。管理器工具守卫按官方同一分类拒绝 OpenViking 写工具（已知名单、名称规则与 `readOnlyHint`，`search` 例外放行，`invoke_mcp_tool` 因无法静态判断读写而 fail-closed），只读工具保持可用。官方服务在场时父链继承取最严格模式（`off > read-only > normal`，包含 fork）；旧版本只继承父会话关闭。只读不是零费用或零本地副作用：profile、自动召回、本地 hook-state 与读取仍可能工作，已发出的在途/排队请求不会撤回。验证新增真实 1.0.8 Cordis 策略服务场景，覆盖只读保持召回读取、阻止捕获与提交写入、活动 step 快照在切换时保持、以及旧版本/服务缺席的 fail-closed 与两档暴露；保留 1.0.0 / 1.0.1 / 1.0.2 基线。
 
+2026-12-19 补充（评审修复）：只读写边界不依赖官方有效策略。官方共享 override 表可能被另一个策略消费者设置成更宽的 `normal`，因此只读事件在写阶段始终由管理器的事件门跳过；不能因为管理器推断官方会是 `read-only` 就把事件交回官方 flow。`invoke_mcp_tool` 是通用上游代理，只读档始终拒绝，`readOnlyHint: true` 也不能放开。模式切换仍尊重活跃 step 快照：read-only→full 后直到 turn/end 原 step 的捕获、压缩与写工具继续被拦截，结束后才重新准入写入。`ui-preferences` 响应保留持久化的 `subagentMode` / `automationMode` 并新增当前生效的 `effective` 投影：没有策略能力时持久只读显示并按 off 生效，但仍是不同的持久选择；用户显式选择显示的 off 会真正写 off。能力在异步文件读写期间消失时，服务端在序列化前重新采样并返回最终状态；只读写入 409 会携带权威的能力与状态供客户端切换为两档。管理页在焦点、可见性和插件重载后刷新偏好，用代次阻止慢 GET 或保存结束覆盖新选择。只读档的切换、焦点刷新、重载与冲突回归均由真实官方服务和 Playwright 覆盖。
+
 2026-12-17 补充（支持范围收敛）：管理器 1.0.0 正式版将官方插件支持下限提高到 1.0.0，移除 0.5.29–0.5.44 legacy runtime 门、runtime 方法包装、legacy fixture 与测试；仍在用 0.5.x 的用户继续使用管理器 0.9.1。DSH 兼容下限提高到 `0.2.2-rc.5`，Node.js 下限提高到 `24.9.0`，CI 矩阵改为 Node 24.x / 26.x。shared-flow 契约与 1.0.8 策略服务行为不变。
 
 ### 2. 分离读取与新增写入

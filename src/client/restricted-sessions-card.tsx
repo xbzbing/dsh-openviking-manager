@@ -1,6 +1,6 @@
 import type { Translation } from "./i18n.js";
 import { MenuSelect } from "./menu-select.js";
-import { isMemoryMode, SESSION_MODE_ORDER, type MemoryMode } from "./session-mode.js";
+import { isMemoryMode, SESSION_MODE_ORDER, type MemoryMode, type RestrictedModeState } from "./session-mode.js";
 
 /** The admission modes a session can have. Subagents and automation tasks are
  * sessions the host classified, so their default is a preference here rather
@@ -34,10 +34,10 @@ export interface RestrictedModes {
 /** The defaults subagents and automation tasks start from; both are saved as
  * one preference write so a single save reports one outcome. */
 export function RestrictedSessionsCard(props: {
-  value: RestrictedModes;
+  value: RestrictedModeState;
   busy: boolean;
   status: string;
-  onChange: (next: RestrictedModes) => void;
+  onChange: (field: keyof RestrictedModes, mode: MemoryMode) => void;
   t: Translation;
   modes: readonly RestrictedMode[];
 }) {
@@ -51,12 +51,12 @@ export function RestrictedSessionsCard(props: {
           id="ovm-restricted-subagent"
           label={t("restrictedSubagentLabel")}
           describedBy="ovm-restricted-subagent-hint"
-          value={value.subagentMode}
+          value={value.effective.subagentMode}
           disabled={busy}
           options={RESTRICTED_MODE_OPTIONS(t, modes)}
           onChange={(next) => {
             const mode = restrictedModeOf(next);
-            if (mode && modes.includes(mode)) onChange({ ...value, subagentMode: mode });
+            if (mode && modes.includes(mode)) onChange("subagentMode", mode);
           }}
         />
         <p className="ovm-hint" id="ovm-restricted-subagent-hint">{t("restrictedSubagentHint")}</p>
@@ -67,12 +67,12 @@ export function RestrictedSessionsCard(props: {
           id="ovm-restricted-automation"
           label={t("restrictedAutomationLabel")}
           describedBy="ovm-restricted-automation-hint"
-          value={value.automationMode}
+          value={value.effective.automationMode}
           disabled={busy}
           options={RESTRICTED_MODE_OPTIONS(t, modes)}
           onChange={(next) => {
             const mode = restrictedModeOf(next);
-            if (mode && modes.includes(mode)) onChange({ ...value, automationMode: mode });
+            if (mode && modes.includes(mode)) onChange("automationMode", mode);
           }}
         />
         <p className="ovm-hint" id="ovm-restricted-automation-hint">{t("restrictedAutomationHint")}</p>

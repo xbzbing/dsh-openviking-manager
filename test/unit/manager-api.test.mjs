@@ -207,6 +207,39 @@ test("read-only session mode is exposed and accepted only with the official poli
   }
 });
 
+test("a session mode PUT samples capability again after its async admission update", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "dsh-ovm-manager-api-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const sessionId = `session-race-${process.pid}-${Date.now()}`;
+  let policy = true;
+  let selected = "full";
+  const base = await withRoutes(t, join(directory, "ovcli.conf"), {
+    sessionGateStatus: () => policy ? { available: true, kind: "policy" } : { available: true, kind: "flow" },
+    sessionAdmission: {
+      get: () => {
+        // Mirror the real registry: lost capability makes a stored read-only
+        // choice effective off while the choice itself remains persisted.
+        const mode = !policy && selected === "read-only" ? "off" : selected;
+        return { mode, reason: "user", canRead: mode !== "off", canWrite: mode === "full" };
+      },
+      requestedMode: () => selected,
+      setMode: async (_id, mode) => { selected = mode; policy = false; },
+    },
+  });
+  try {
+    const response = await fetch(`${base}${SESSION_TOGGLE_PATH}`, {
+      method: "PUT", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ sessionId, mode: "read-only" }),
+    });
+    assert.equal(response.status, 200);
+    const json = await response.json();
+    assert.deepEqual(json.value.modes, ["full", "off"], "the completed response must not advertise the lost capability");
+    assert.equal(json.value.mode, "off", "read-only takes effect as fail-closed off without the policy service");
+  } finally {
+    setOpenVikingEnabled(sessionId, true);
+  }
+});
+
 test("an unavailable session gate reports capability and rejects PUT without changing state", async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "dsh-ovm-gate-unavailable-"));
   t.after(() => rm(directory, { recursive: true, force: true }));

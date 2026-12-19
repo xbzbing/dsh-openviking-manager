@@ -65,3 +65,15 @@ test("session read-only honors official readOnlyHint annotations except for sear
   assert.equal(openVikingReadOnlyToolDenialReason(tool("remember"), { annotations: { readOnlyHint: "false" } }) !== undefined, true,
     "a malformed annotation falls back to the known write list");
 });
+
+test("the generic MCP proxy always fails closed in read-only, whatever its annotation", () => {
+  for (const definition of [
+    undefined,
+    { annotations: { readOnlyHint: true } },
+    { origin: { annotations: { readOnlyHint: true } } },
+    { annotations: { readOnlyHint: "true" } },
+    { annotations: { readOnlyHint: false } },
+  ]) {
+    assert.match(openVikingReadOnlyToolDenialReason(tool("invoke_mcp_tool"), definition), /read-only/i);
+  }
+});

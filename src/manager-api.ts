@@ -79,17 +79,22 @@ function sessionModesFor(status: SessionGateStatus): readonly MemoryMode[] {
   return supportsReadOnly(status) ? SESSION_MODES : TWO_SESSION_MODES;
 }
 
-/** A stored read-only default on a runtime that cannot enforce it is shown as
- * its fail-closed effective mode; the file itself is not rewritten. */
+/** Keep the persisted choices apart from the modes they currently admit: a
+ * read-only default on a runtime without the policy service is persisted but
+ * takes effect as fail-closed off. Returning the effective value alone would
+ * make an explicit Off look like a no-op and hide the stored choice. */
 function uiPreferencesValue(preferences: UiPreferences, status: SessionGateStatus) {
   const modes = sessionModesFor(status);
+  const effective = (mode: MemoryMode): MemoryMode => (
+    mode === "read-only" && !modes.includes("read-only") ? "off" : mode
+  );
   return {
     ...preferences,
-    ...(modes.includes("read-only") ? {} : {
-      subagentMode: preferences.subagentMode === "read-only" ? "off" as const : preferences.subagentMode,
-      automationMode: preferences.automationMode === "read-only" ? "off" as const : preferences.automationMode,
-    }),
     modes,
+    effective: {
+      subagentMode: effective(preferences.subagentMode),
+      automationMode: effective(preferences.automationMode),
+    },
   };
 }
 /** The directory the plugin process resolved its config for, i.e. the project
@@ -136,6 +141,7 @@ export interface ManagerApiOptions {
   onSessionModeChanged?: (sessionId: string) => void;
   sessionAdmission?: {
     get(sessionId: string): MemoryAdmission;
+    requestedMode?(sessionId: string): MemoryMode | undefined;
     setMode(sessionId: string, mode: MemoryMode): Promise<void>;
   };
   /** Authorities (host names, optionally with a port) this process serves in
@@ -378,12 +384,17 @@ export function makeManagerRoutes(options: ManagerApiOptions = {}): WebRoute[] {
   const sessionValue = (sessionId: string) => {
     const status = (options.sessionGateStatus ?? getSessionGateStatus)();
     const policy = options.sessionAdmission?.get(sessionId);
+    const requestedMode = options.sessionAdmission?.requestedMode?.(sessionId);
     const modes = sessionModesFor(status);
     return {
       sessionId, enabled: policy ? policy.mode !== "off" : isSessionOpenVikingEnabled(sessionId),
       available: status.available,
       modes,
       ...(policy ? { mode: policy.mode, reason: policy.reason, canRead: policy.canRead, canWrite: policy.canWrite } : {}),
+      // Keep the stored read-only choice visible when capability loss makes
+      // the effective mode off; otherwise choosing the displayed off would
+      // look like a no-op instead of replacing the saved read-only choice.
+      ...(requestedMode === undefined ? {} : { requestedMode }),
       ...(!status.available ? { reason: status.reason } : {}),
     };
   };
@@ -605,7 +616,11 @@ export function makeManagerRoutes(options: ManagerApiOptions = {}): WebRoute[] {
           }
           setOpenVikingEnabled(sessionId, nextMode !== "off");
           try { options.onSessionModeChanged?.(sessionId); } catch { /* best-effort live policy notification */ }
-          writeJson(res, 200, { ok: true, value: sessionValue(sessionId) });
+          // Sample capability and runtime after the awaited set: a provider
+          // can disappear while the save is pending. Do not advertise a mode
+          // the just-completed response can no longer enforce.
+          const completed = sessionValue(sessionId);
+          writeJson(res, 200, { ok: true, value: completed });
         } catch (error) {
           writeJson(res, 400, { ok: false, error: error instanceof Error ? error.message : "Unable to update the session toggle" });
         }
@@ -618,8 +633,11 @@ export function makeManagerRoutes(options: ManagerApiOptions = {}): WebRoute[] {
         if (rejectCrossOrigin(req, res, allowedHosts)) return;
         if (req.method === "GET") {
           try {
+            const preferences = await loadUiPreferences(preferencesPath);
+            // Sample when serializing: the gate may have changed while the
+            // preferences file was being read.
             const status = (options.sessionGateStatus ?? getSessionGateStatus)();
-            writeJson(res, 200, { ok: true, value: uiPreferencesValue(await loadUiPreferences(preferencesPath), status) });
+            writeJson(res, 200, { ok: true, value: uiPreferencesValue(preferences, status) });
           } catch (error) {
             // A file that exists but cannot be read is reported, not replaced by
             // the defaults: the route must never look like the user chose them.
@@ -640,7 +658,16 @@ export function makeManagerRoutes(options: ManagerApiOptions = {}): WebRoute[] {
         }
         const status = (options.sessionGateStatus ?? getSessionGateStatus)();
         if ((patch.subagentMode === "read-only" || patch.automationMode === "read-only") && !supportsReadOnly(status)) {
-          writeJson(res, 409, { ok: false, code: "session-mode-unsupported", error: "Read-only restricted defaults require the official OpenViking 1.0.8+ policy service" });
+          let value: unknown;
+          try {
+            value = uiPreferencesValue(await loadUiPreferences(preferencesPath),
+              (options.sessionGateStatus ?? getSessionGateStatus)());
+          } catch { /* a damaged file is reported by the normal read/write paths */ }
+          writeJson(res, 409, {
+            ok: false, code: "session-mode-unsupported",
+            error: "Read-only restricted defaults require the official OpenViking 1.0.8+ policy service",
+            ...(value === undefined ? { value: { modes: sessionModesFor((options.sessionGateStatus ?? getSessionGateStatus)()) } } : { value }),
+          });
           return;
         }
         try {
@@ -652,7 +679,10 @@ export function makeManagerRoutes(options: ManagerApiOptions = {}): WebRoute[] {
             // turn a successful save into a 500. The next save or restart
             // re-applies the value.
           }
-          writeJson(res, 200, { ok: true, value: uiPreferencesValue(saved, status) });
+          // The capability can change while the save awaits disk I/O and the
+          // host callback. The response must describe the state at completion.
+          writeJson(res, 200, { ok: true, value: uiPreferencesValue(saved,
+            (options.sessionGateStatus ?? getSessionGateStatus)()) });
         } catch (error) {
           writeJson(res, 500, { ok: false, error: error instanceof Error ? error.message : "Unable to save preferences" });
         }
