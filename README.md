@@ -8,6 +8,12 @@
 
 OpenViking 是火山引擎开源、面向 AI Agent 的上下文数据库。安装与配置见官方文档：[DeepSeek Harness 记忆插件](https://docs.openviking.ai/zh/agent-integrations/17-dsh)。
 
+## 版本兼容
+
+非常高兴看到官方从 1.0.8 起通过 `openvikingMemory` 会话策略服务正式支持 `normal`（读写）、`read-only`（只读）与 `off`（关闭）三档，本插件预设的这些能力算是「转正」了。该服务可用时，本插件的会话开关同样提供这三档；在 1.0.0–1.0.7 或该服务缺席时，仍只提供读写与关闭两档。当前兼容的官方插件范围为 `>=1.0.0`，不再支持 0.5.x。
+
+官方的会话策略会在只读、关闭模式下限制相应的 OpenViking MCP 工具，但 MCP 仍不支持 peer 级概念：`remember` 没有项目归属，写入会进入用户级空间（[#3326](https://github.com/volcengine/OpenViking/issues/3326#issuecomment-5055973994)、[#6917](https://github.com/volcengine/OpenViking/issues/6917#issuecomment-6625110128)，相关 PR [#6999](https://github.com/volcengine/OpenViking/pull/6999) 未合并即关闭）。为避免 Agent 手动调用 `remember` 时将项目记忆写入用户级空间、造成跨项目记忆混杂，本插件仍默认摘除该工具。
+
 ## 安装
 
 ```bash

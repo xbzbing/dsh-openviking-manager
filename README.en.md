@@ -8,6 +8,12 @@ English | [简体中文](README.md)
 
 OpenViking is Volcano Engine's open-source context database for AI agents. See the official integration guide: [DeepSeek Harness memory plugin](https://docs.openviking.ai/en/agent-integrations/17-dsh).
 
+## Version compatibility
+
+We are very glad to see that, starting with 1.0.8, the official plugin formally supports `normal` (read/write), `read-only` and `off` through its `openvikingMemory` session policy service; the capabilities preset by this plugin now count as "officially recognized". When that service is available, this plugin's session switch also offers these three modes; on 1.0.0–1.0.7 or when the service is absent, it still offers only read/write and off. The supported official plugin range is `>=1.0.0`; 0.5.x is no longer supported.
+
+The official session policy restricts the relevant OpenViking MCP tools in read-only and off modes, but MCP still has no peer-level concept: `remember` has no project attribution and writes to the user-level space ([#3326](https://github.com/volcengine/OpenViking/issues/3326#issuecomment-5055973994), [#6917](https://github.com/volcengine/OpenViking/issues/6917#issuecomment-6625110128); the related PR [#6999](https://github.com/volcengine/OpenViking/pull/6999) was closed without merging). To keep an agent's manual `remember` calls from writing project memories to the user-level space and mixing memories across projects, this plugin still removes that tool by default.
+
 ## Installation
 
 ```bash
