@@ -6,7 +6,7 @@ English | [简体中文](README.md)
 
 `dsh-openviking-manager` is a DSH Web UI plugin that manages the client connection, user keys and memory settings of an existing OpenViking service, and adds a per-session read/write, read-only or off switch (read-only requires the official 1.0.8+ policy service). Memory sync, commit and recall stay with the official [`@openviking/dsh-memory-plugin`](https://www.npmjs.com/package/@openviking/dsh-memory-plugin); this plugin writes only officially declared keys and its own preferences file.
 
-OpenViking is Volcano Engine's open-source context database for AI agents. See the official integration guide: [DeepSeek Harness memory plugin](https://docs.openviking.ai/en/agent-integrations/17-dsh).
+OpenViking is Volcano Engine's open-source context database for AI agents. See the official integration guide: [DeepSeek Harness memory plugin](https://docs.openviking.ai/en/agent-integrations/17-dsh). To deploy an OpenViking service locally, see [DEPLOYMENT.md](DEPLOYMENT.md) (in Chinese), which walks through a Docker Compose deployment with a local embedding model, using v0.5.10 as the example.
 
 ## Version compatibility
 

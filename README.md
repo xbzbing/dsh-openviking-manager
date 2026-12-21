@@ -6,7 +6,7 @@
 
 `dsh-openviking-manager` 是 DSH Web UI 插件，用来管理已有 OpenViking 服务的客户端连接、用户 Key 与记忆相关设置，并提供会话级的读写/关闭开关。记忆的同步、提交和召回仍由官方 [`@openviking/dsh-memory-plugin`](https://www.npmjs.com/package/@openviking/dsh-memory-plugin) 负责；本插件只写官方声明的配置键和它自己的偏好文件。
 
-OpenViking 是火山引擎开源、面向 AI Agent 的上下文数据库。安装与配置见官方文档：[DeepSeek Harness 记忆插件](https://docs.openviking.ai/zh/agent-integrations/17-dsh)。
+OpenViking 是火山引擎开源、面向 AI Agent 的上下文数据库。安装与配置见官方文档：[DeepSeek Harness 记忆插件](https://docs.openviking.ai/zh/agent-integrations/17-dsh)。本地部署 OpenViking 服务可以参考 [DEPLOYMENT.md](DEPLOYMENT.md)，文中以 v0.5.10 为例，介绍用 Docker Compose 配合本地 embedding 模型完成部署。
 
 ## 版本兼容
 
