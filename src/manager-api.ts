@@ -29,7 +29,7 @@ import {
 } from "./recall-tuning.js";
 import { parseRecallTuningPatch, saveRecallTuning } from "./recall-tuning-persistence.js";
 import type { RestartResult } from "./openviking-restart.js";
-import { probeOpenViking } from "./openviking-client.js";
+import { probeOpenViking, type OpenVikingConnection } from "./openviking-client.js";
 import { createAccount, createUser, listAccounts, listUsers, rotateUserKey } from "./openviking-admin.js";
 import { isSessionOpenVikingEnabled, normalizeSessionId, setOpenVikingEnabled } from "./session-toggle.js";
 import { getSessionGateStatus, type SessionGateStatus } from "./session-gate-status.js";
@@ -59,6 +59,7 @@ import {
   type WorkProofStore,
 } from "./work-proof-store.js";
 import {
+  fetchWorkProofArchiveTitles,
   fetchWorkProofSnapshot,
   parseWorkProofLimit,
   MAX_WORK_PROOF_LIMIT,
@@ -991,22 +992,25 @@ export function makeManagerRoutes(options: ManagerApiOptions = {}): WebRoute[] {
             ledgerState = "unreadable";
           }
           let snapshot: WorkProofServerSnapshot | undefined;
+          let workProofConnection: OpenVikingConnection | undefined;
           let server: WorkProofServerReport = { state: "not-configured" };
           try {
             const current = await loadOvcliConfig(ovcliPath);
             if (current.kind === "ready") {
               const apiKey = await loadOvcliUserKey(ovcliPath);
+              const connection: OpenVikingConnection = {
+                url: current.config.url,
+                apiKey,
+                account: current.config.account,
+                user: current.config.user,
+              };
               try {
-                snapshot = await fetchWorkProofSnapshot({
-                  url: current.config.url,
-                  apiKey,
-                  account: current.config.account,
-                  user: current.config.user,
-                }, {
+                snapshot = await fetchWorkProofSnapshot(connection, {
                   limit,
                   totalTimeoutMs: options.workProofTimeoutMs,
                   extraSessionIds: ledger.sessions.map((session) => session.sessionId),
                 });
+                workProofConnection = connection;
                 server = {
                   state: "ok",
                   truncated: snapshot.truncated,
@@ -1049,13 +1053,31 @@ export function makeManagerRoutes(options: ManagerApiOptions = {}): WebRoute[] {
               // the counts and falls back to the untitled label.
             }
           }
-          const value = sessionTitles === undefined ? report : {
+          let value = sessionTitles === undefined ? report : {
             ...report,
             sessions: report.sessions.map((session) => ({
               ...session,
               sessionTitle: sessionTitles?.get(session.sessionId) ?? null,
             })),
           };
+          if (options.workProofTitleServices && workProofConnection) {
+            const missing = value.sessions.filter((session) => session.sessionTitle === null).map((session) => session.sessionId);
+            if (missing.length > 0) {
+              try {
+                const archiveTitles = await fetchWorkProofArchiveTitles(workProofConnection, missing);
+                if (archiveTitles.size > 0) {
+                  value = {
+                    ...value,
+                    sessions: value.sessions.map((session) => session.sessionTitle === null
+                      ? { ...session, sessionTitle: archiveTitles.get(session.sessionId) ?? null }
+                      : session),
+                  };
+                }
+              } catch {
+                // Archive names are a fallback; keep counts and local titles.
+              }
+            }
+          }
           writeJson(res, 200, { ok: true, value });
         } catch {
           writeJson(res, 500, { ok: false, error: "Unable to build the work-proof report" });

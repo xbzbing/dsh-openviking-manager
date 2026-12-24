@@ -10,7 +10,10 @@ const root = fileURLToPath(new URL("../..", import.meta.url));
 const card = (page) => page.getByRole("region", { name: "Call statistics" });
 const stamp = "2026-12-24T00:00:00.000Z";
 
-async function startFixture({ ledger, sessions = [], details = {}, titles = {}, keyAccepted = true, ovcli = true, recallAvailable = true } = {}) {
+async function startFixture({
+  ledger, sessions = [], details = {}, titles = {}, archiveTitles = {},
+  keyAccepted = true, ovcli = true, recallAvailable = true,
+} = {}) {
   const directory = await realpath(await mkdtemp(join(tmpdir(), "ovm-work-proof-ui-")));
   const ovServer = createServer((req, res) => {
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
@@ -22,6 +25,15 @@ async function startFixture({ ledger, sessions = [], details = {}, titles = {}, 
       return reply(401, { status: "error", error: { message: "Invalid API Key" } });
     }
     if (req.method === "GET" && url.pathname === "/api/v1/sessions") return reply(200, { status: "ok", result: sessions });
+    const contextMatch = /^\/api\/v1\/sessions\/([^/]+)\/context$/.exec(url.pathname);
+    if (req.method === "GET" && contextMatch) {
+      const archivedTitle = archiveTitles[decodeURIComponent(contextMatch[1])];
+      if (archivedTitle === undefined) return reply(404, { status: "error", error: { message: "no archive" } });
+      return reply(200, {
+        status: "ok",
+        result: { latest_archive_overview: `# Working Memory\n\n## Session Title\n${archivedTitle}\n\n## Current State\nWorking.` },
+      });
+    }
     const match = /^\/api\/v1\/sessions\/([^/]+)$/.exec(url.pathname);
     if (req.method === "GET" && match) {
       const detail = details[decodeURIComponent(match[1])];
@@ -201,6 +213,32 @@ test("a missing recall observer is called out without hiding the server counts",
     await expect(report.locator("tbody tr").locator("td").nth(0)).toHaveText("9");
     await expect(report.locator("tbody tr").locator("td").nth(2)).toHaveText("0");
     await expect(report.locator("dl > div").filter({ hasText: "Messages captured" }).locator("dd")).toHaveText("9");
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("archive titles name sessions without a local DSH title and untitled rows never show ids", async ({ page }) => {
+  const archivedId = "dsh-session-archived-11111111-2222-3333-4444-555555555555";
+  const untitledId = "dsh-session-untitled-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+  const fixture = await startFixture({
+    sessions: [
+      { session_id: archivedId, mod_time: "2026-12-24T08:00:00Z" },
+      { session_id: untitledId, mod_time: "2026-12-24T07:00:00Z" },
+    ],
+    details: {
+      [archivedId]: { total_message_count: 5, commit_count: 1, last_message_at: "2026-12-24T08:00:00Z" },
+      [untitledId]: { total_message_count: 2, commit_count: 0, last_message_at: "2026-12-24T07:00:00Z" },
+    },
+    archiveTitles: { [archivedId]: "来自归档的会话名" },
+  });
+  try {
+    await page.goto(fixture.url);
+    const report = card(page);
+    await expect(report.locator("tbody tr").filter({ hasText: "来自归档的会话名" }).locator("td").nth(0)).toHaveText("5");
+    await expect(report.locator("tbody tr").filter({ hasText: "Untitled session" }).locator("td").nth(0)).toHaveText("2");
+    await expect(report.locator("tbody")).not.toContainText("archived-11111111");
+    await expect(report.locator("tbody")).not.toContainText("untitled-aaaaaaaa");
   } finally {
     await fixture.close();
   }

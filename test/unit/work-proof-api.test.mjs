@@ -12,7 +12,7 @@ const path = "/plugins/dsh-openviking-manager/api/work-proof";
 
 async function fixture(t, {
   sessions = [], details = {}, ovcli = true, keyAccepted = true,
-  workProofRecallAvailable, workProofTitleServices, makeStore,
+  workProofRecallAvailable, workProofTitleServices, archiveTitles = {}, makeStore,
 } = {}) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "ovm-work-proof-api-")));
   const requests = [];
@@ -27,6 +27,12 @@ async function fixture(t, {
       return reply(401, { status: "error", error: { message: "Invalid API Key work-proof-dummy-key" } });
     }
     if (req.method === "GET" && url.pathname === "/api/v1/sessions") return reply(200, { status: "ok", result: sessions });
+    const contextMatch = /^\/api\/v1\/sessions\/([^/]+)\/context$/.exec(url.pathname);
+    if (req.method === "GET" && contextMatch) {
+      const title = archiveTitles[decodeURIComponent(contextMatch[1])];
+      if (title === undefined) return reply(404, { status: "error", error: { message: "no archive" } });
+      return reply(200, { status: "ok", result: { latest_archive_overview: `# Working Memory\n\n## Session Title\n${title}\n\n## Current State\nWorking.` } });
+    }
     const match = /^\/api\/v1\/sessions\/([^/]+)$/.exec(url.pathname);
     if (req.method === "GET" && match) {
       const detail = details[decodeURIComponent(match[1])];
@@ -338,4 +344,31 @@ test("the host's recall availability check is evaluated per request and failures
   const second = await f.request();
   assert.deepEqual(second.body.value.recall, { state: "unavailable" });
   assert.equal(calls, 2);
+});
+
+test("missing local titles fall back to the server archive's Session Title", async t => {
+  const a = "dsh-session-a";
+  const b = "dsh-session-b";
+  const f = await fixture(t, {
+    sessions: [
+      { session_id: a, mod_time: "2026-12-24T08:00:00Z" },
+      { session_id: b, mod_time: "2026-12-24T07:00:00Z" },
+    ],
+    details: {
+      [a]: { total_message_count: 4, commit_count: 0, last_message_at: "2026-12-24T08:00:00Z" },
+      [b]: { total_message_count: 2, commit_count: 0, last_message_at: "2026-12-24T07:00:00Z" },
+    },
+    archiveTitles: { [a]: "来自归档的会话名" },
+    workProofTitleServices: () => ({ sessionQuery: { listSessions: async () => [] } }),
+  });
+  const response = await f.request();
+  assert.equal(response.status, 200);
+  assert.equal(response.body.value.sessions.find((row) => row.sessionId === a).sessionTitle, "来自归档的会话名");
+  assert.equal(response.body.value.sessions.find((row) => row.sessionId === b).sessionTitle, null);
+  const contexts = f.requests.filter((entry) => entry.path.endsWith("/context"));
+  assert.deepEqual(contexts.map((entry) => entry.path).sort(), [
+    `/api/v1/sessions/${a}/context`,
+    `/api/v1/sessions/${b}/context`,
+  ]);
+  assert.ok(contexts.every((entry) => entry.authorization === "Bearer work-proof-dummy-key"));
 });
