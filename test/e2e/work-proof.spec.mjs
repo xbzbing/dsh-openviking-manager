@@ -267,22 +267,31 @@ test("call statistics shows ten sessions per page and pages through them", async
     await expect(nav.getByRole("button", { name: "Previous" })).toBeDisabled();
     await expect(nav.getByRole("button", { name: "Next" })).toBeEnabled();
     await expect(report.locator("tbody")).not.toContainText("session-page");
+    const next = nav.getByRole("button", { name: "Next" });
+    const previous = nav.getByRole("button", { name: "Previous" });
+    const compact = await next.evaluate((element) => {
+      const style = getComputedStyle(element);
+      return { height: element.getBoundingClientRect().height, fontSize: style.fontSize, borderColor: style.borderColor };
+    });
+    expect(compact.height).toBeLessThanOrEqual(26.5);
+    expect(compact.fontSize).toBe("12px");
+    expect(compact.borderColor).not.toBe("rgb(31, 64, 56)");
 
-    await nav.getByRole("button", { name: "Next" }).click();
+    await next.click();
     await expect(report.locator("tbody tr")).toHaveCount(10);
     await expect(report.locator("tbody tr").first()).toContainText("会话 11");
     await expect(report.locator("tbody tr").last()).toContainText("会话 20");
     await expect(nav).toContainText("Page 2 of 3 · 10 per page");
-    await expect(nav.getByRole("button", { name: "Previous" })).toBeEnabled();
+    await expect(previous).toBeEnabled();
 
-    await nav.getByRole("button", { name: "Next" }).click();
+    await next.click();
     await expect(report.locator("tbody tr")).toHaveCount(3);
     await expect(report.locator("tbody tr").first()).toContainText("会话 21");
     await expect(report.locator("tbody tr").last()).toContainText("会话 23");
     await expect(nav).toContainText("Page 3 of 3 · 10 per page");
-    await expect(nav.getByRole("button", { name: "Next" })).toBeDisabled();
+    await expect(next).toBeDisabled();
 
-    await nav.getByRole("button", { name: "Previous" }).click();
+    await previous.click();
     await expect(report.locator("tbody tr").first()).toContainText("会话 11");
     await expect(nav).toContainText("Page 2 of 3 · 10 per page");
   } finally {
