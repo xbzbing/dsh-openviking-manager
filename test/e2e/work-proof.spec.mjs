@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test, expect } from "@playwright/test";
 import { bindFixtureCwd, managerFixtureOptions } from "../fixtures/manager-env.mjs";
+import { workProofSourceIdOfConnection } from "../../lib/work-proof-source.js";
 
 const root = fileURLToPath(new URL("../..", import.meta.url));
 const card = (page) => page.getByRole("region", { name: "Call statistics" });
@@ -44,17 +45,19 @@ async function startFixture({
     return reply(404, { status: "error", error: { message: "unexpected" } });
   });
   await new Promise((resolve) => ovServer.listen(0, "127.0.0.1", resolve));
+  const ovEndpoint = `http://127.0.0.1:${ovServer.address().port}`;
+  const sourceId = workProofSourceIdOfConnection({ url: ovEndpoint, account: "personal", user: "alice" });
   const configPath = join(directory, "ovcli.conf");
   if (ovcli) {
     await writeFile(configPath, JSON.stringify({
-      url: `http://127.0.0.1:${ovServer.address().port}`, api_key: "ui-dummy-key", account: "personal", user: "alice",
+      url: ovEndpoint, api_key: "ui-dummy-key", account: "personal", user: "alice",
       plugin: { peerSource: ["{git_remote}", "{git_root}", "{cwd}"] },
     }), { mode: 0o600 });
   }
   const ledgerPath = join(directory, "dsh", "plugin-data", "dsh-openviking-manager", "work-proof.json");
   if (ledger !== undefined) {
     await mkdir(dirname(ledgerPath), { recursive: true });
-    await writeFile(ledgerPath, JSON.stringify(ledger), { mode: 0o600 });
+    await writeFile(ledgerPath, JSON.stringify(typeof ledger === "function" ? ledger(sourceId) : ledger), { mode: 0o600 });
   }
   const script = await readFile(join(root, "lib", "standalone.js"));
   const { makeManagerRoutes } = await import(join(root, "lib", "manager-api.js"));
@@ -86,6 +89,7 @@ async function startFixture({
   return {
     url: `http://127.0.0.1:${server.address().port}`,
     details,
+    sourceId,
     close: async () => {
       server.closeAllConnections();
       ovServer.closeAllConnections();
@@ -101,16 +105,20 @@ async function startFixture({
 
 const sessionIdA = "dsh-session-11111111-2222-3333-4444-555555555555";
 const sessionIdB = "dsh-session-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+const ledgerFor = (sourceId, sessions, truncated = false) => ({
+  version: 2, since: "2026-12-24T00:00:00.000Z", truncated, sessions,
+});
+const ledgerRow = (sourceId, sessionId, fields) => ({
+  sessionId, sourceId, firstSeenAt: stamp, lastActivityAt: stamp,
+  recallHits: 0, recallMisses: 0, recallErrors: 0, ...fields,
+});
 
 test("call statistics shows per-session counts, totals and refreshes from real routes", async ({ page }) => {
   const fixture = await startFixture({
-    ledger: {
-      version: 1, since: "2026-12-24T00:00:00.000Z",
-      sessions: [
-        { sessionId: sessionIdA, firstSeenAt: stamp, lastActivityAt: "2026-12-24T06:00:00.000Z", recallHits: 2, recallMisses: 1, recallErrors: 0 },
-        { sessionId: sessionIdB, firstSeenAt: stamp, lastActivityAt: "2026-12-24T07:10:00.000Z", recallHits: 0, recallMisses: 0, recallErrors: 2 },
-      ],
-    },
+    ledger: (sourceId) => ledgerFor(sourceId, [
+      ledgerRow(sourceId, sessionIdA, { lastActivityAt: "2026-12-24T06:00:00.000Z", recallHits: 2, recallMisses: 1 }),
+      ledgerRow(sourceId, sessionIdB, { lastActivityAt: "2026-12-24T07:10:00.000Z", recallErrors: 2 }),
+    ]),
     sessions: [
       { session_id: sessionIdA, mod_time: "2026-12-24T08:00:00Z" },
       { session_id: sessionIdB, mod_time: "2026-12-24T07:00:00Z" },
@@ -132,7 +140,7 @@ test("call statistics shows per-session counts, totals and refreshes from real r
     const tile = (label) => report.locator("dl > div").filter({ hasText: label }).locator("dd");
     await expect(tile("Messages captured")).toHaveText("13");
     await expect(tile("Automatic commits")).toHaveText("2");
-    await expect(tile("Recalls")).toHaveText("2");
+    await expect(tile("Recalls generated")).toHaveText("2");
     await expect(tile("Sessions with activity")).toHaveText("2");
 
     const rowA = report.locator("tbody tr").filter({ hasText: "排查统计报表" });
@@ -147,8 +155,8 @@ test("call statistics shows per-session counts, totals and refreshes from real r
     await expect(rowB.locator("td").nth(2)).toContainText("failed 2");
     await expect(report.locator("tbody code")).toHaveCount(0);
     await expect(report.locator("tbody")).not.toContainText("session-");
-    await expect(report.getByText("Recall counting started at")).toBeVisible();
-    await expect(report.getByText("Captured messages and automatic commits are cumulative server session values")).toBeVisible();
+    await expect(report.getByText("Recall-generation records started at")).toBeVisible();
+    await expect(report.getByText("Captured-message and automatic-commit counts are cumulative values")).toBeVisible();
     await expect(page.getByRole("heading", { name: "Connect your memory workspace" })).toBeVisible();
 
     // The report is a live snapshot: a refresh re-reads the server and ledger.
@@ -165,10 +173,7 @@ test("a server error still shows local recall counts and explains the gap", asyn
   const fixture = await startFixture({
     keyAccepted: false,
     titles: { [sessionIdA]: "只有本地召回的会话" },
-    ledger: {
-      version: 1, since: "2026-12-24T00:00:00.000Z",
-      sessions: [{ sessionId: sessionIdA, firstSeenAt: stamp, lastActivityAt: stamp, recallHits: 4, recallMisses: 0, recallErrors: 0 }],
-    },
+    ledger: (sourceId) => ledgerFor(sourceId, [ledgerRow(sourceId, sessionIdA, { recallHits: 4 })]),
   });
   try {
     await page.goto(fixture.url);
@@ -180,7 +185,7 @@ test("a server error still shows local recall counts and explains the gap", asyn
     await expect(report.locator("tbody tr").locator("td").nth(0)).toHaveText("—");
     await expect(report.locator("tbody tr").locator("td").nth(1)).toHaveText("—");
     await expect(report.locator("tbody tr").locator("td").nth(2)).toHaveText("4");
-    await expect(report.locator("dl > div").filter({ hasText: "Recalls" }).locator("dd")).toHaveText("4");
+    await expect(report.locator("dl > div").filter({ hasText: "Recalls generated" }).locator("dd")).toHaveText("4");
     await expect(report.locator("dl > div").filter({ hasText: "Messages captured" }).locator("dd")).toHaveText("—");
     await expect(page.getByRole("heading", { name: "Connect your memory workspace" })).toBeVisible();
   } finally {
@@ -210,10 +215,96 @@ test("a missing recall observer is called out without hiding the server counts",
   try {
     await page.goto(fixture.url);
     const report = card(page);
-    await expect(report.locator(".ovm-workProofWarning")).toContainText("Recall observation is not confirmed on the running official plugin");
+    await expect(report.locator(".ovm-workProofWarning")).toContainText("Recall-generation observation is not confirmed on the running official plugin");
     await expect(report.locator("tbody tr").locator("td").nth(0)).toHaveText("9");
-    await expect(report.locator("tbody tr").locator("td").nth(2)).toHaveText("0");
+    await expect(report.locator("tbody tr").locator("td").nth(2)).toHaveText("—");
+    await expect(report.locator("dl > div").filter({ hasText: "Recalls generated" }).locator("dd")).toHaveText("—");
     await expect(report.locator("dl > div").filter({ hasText: "Messages captured" }).locator("dd")).toHaveText("9");
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("confirmed recall observation shows a true zero instead of a dash", async ({ page }) => {
+  const fixture = await startFixture({
+    recallAvailable: true,
+    sessions: [{ session_id: sessionIdA, mod_time: "2026-12-24T08:00:00Z" }],
+    details: { [sessionIdA]: { total_message_count: 5, commit_count: 0 } },
+    titles: { [sessionIdA]: "确认零召回的会话" },
+  });
+  try {
+    await page.goto(fixture.url);
+    const report = card(page);
+    const tile = (label) => report.locator("dl > div").filter({ hasText: label }).locator("dd");
+    await expect(tile("Recalls generated")).toHaveText("0");
+    await expect(tile("Sessions with activity")).toHaveText("1");
+    await expect(report.locator("tbody tr").locator("td").nth(2)).toHaveText("0");
+    await expect(report.locator(".ovm-workProofWarning")).toHaveCount(0);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("unavailable recall shows historical values as lower bounds and never turns missing history into zero", async ({ page }) => {
+  const emptyId = "dsh-session-no-history";
+  const fixture = await startFixture({
+    recallAvailable: false,
+    ledger: (sourceId) => ledgerFor(sourceId, [ledgerRow(sourceId, sessionIdA, { recallHits: 3, recallMisses: 1 })]),
+    sessions: [
+      { session_id: sessionIdA, mod_time: "2026-12-24T08:00:00Z" },
+      { session_id: emptyId, mod_time: "2026-12-24T07:00:00Z" },
+    ],
+    details: {
+      [sessionIdA]: { total_message_count: 9, commit_count: 1 },
+      [emptyId]: { total_message_count: 2, commit_count: 0 },
+    },
+    titles: { [sessionIdA]: "有历史记录的会话", [emptyId]: "没有本地记录的会话" },
+  });
+  try {
+    await page.goto(fixture.url);
+    const report = card(page);
+    await expect(report.locator(".ovm-workProofWarning")).toContainText("Any number shown is a lower bound");
+    const tile = (label) => report.locator("dl > div").filter({ hasText: label }).locator("dd");
+    await expect(tile("Recalls generated")).toHaveText("≥3");
+    await expect(tile("Messages captured")).toHaveText("11");
+    const history = report.locator("tbody tr").filter({ hasText: "有历史记录的会话" });
+    const noHistory = report.locator("tbody tr").filter({ hasText: "没有本地记录的会话" });
+    await expect(history.locator("td").nth(2)).toContainText("≥3");
+    await expect(history.locator("td").nth(2)).toContainText("no match ≥1");
+    await expect(noHistory.locator("td").nth(2)).toHaveText("—");
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("missing server counters stay unknown and a mixed total is shown as a lower bound", async ({ page }) => {
+  const known = "dsh-session-known";
+  const unknown = "dsh-session-unknown";
+  const fixture = await startFixture({
+    sessions: [
+      { session_id: known, mod_time: "2026-12-24T08:00:00Z" },
+      { session_id: unknown, mod_time: "2026-12-24T07:00:00Z" },
+    ],
+    details: {
+      [known]: { total_message_count: 5, commit_count: 1 },
+      [unknown]: {},
+    },
+    titles: { [known]: "已知计数的会话", [unknown]: "省略计数字段的会话" },
+  });
+  try {
+    await page.goto(fixture.url);
+    const report = card(page);
+    const tile = (label) => report.locator("dl > div").filter({ hasText: label }).locator("dd");
+    await expect(tile("Messages captured")).toHaveText("≥5");
+    await expect(tile("Automatic commits")).toHaveText("≥1");
+    await expect(report.getByText("Values marked ≥ are confirmed lower bounds")).toBeVisible();
+    const unknownRow = report.locator("tbody tr").filter({ hasText: "省略计数字段的会话" });
+    await expect(unknownRow).toHaveCount(1);
+    await expect(unknownRow.locator("td").nth(0)).toHaveText("—");
+    await expect(unknownRow.locator("td").nth(1)).toHaveText("—");
+    const knownRow = report.locator("tbody tr").filter({ hasText: "已知计数的会话" });
+    await expect(knownRow.locator("td").nth(0)).toHaveText("5");
+    await expect(report.locator("tbody")).not.toContainText("session-");
   } finally {
     await fixture.close();
   }

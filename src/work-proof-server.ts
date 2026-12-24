@@ -12,6 +12,8 @@ const ARCHIVE_TITLE_CONCURRENCY = 6;
 const ARCHIVE_TITLE_REQUEST_TIMEOUT_MS = 4_000;
 const ARCHIVE_TITLE_TOTAL_TIMEOUT_MS = 5_000;
 const ARCHIVE_TITLE_TOKEN_BUDGET = 16_000;
+const ARCHIVE_TITLE_MAX_IDS = 10;
+const MAX_RESPONSE_BYTES = 2_000_000;
 
 /** A short, safe reason for an unavailable server snapshot. Never carries a
  * response body, URL credentials or the API key. */
@@ -39,6 +41,8 @@ export interface WorkProofServerSnapshot {
   truncated: boolean;
   /** Candidate sessions whose detail could not be read. */
   failed: number;
+  /** Other clients' sessions on the same account, never included in the report. */
+  ignoredSessions: number;
   sessions: WorkProofSessionSnapshot[];
 }
 
@@ -49,12 +53,65 @@ export interface WorkProofFetchOptions {
   totalTimeoutMs?: number;
   now?: () => Date;
   extraSessionIds?: readonly string[];
+  signal?: AbortSignal;
+  maxResponseBytes?: number;
 }
 
 export interface WorkProofArchiveTitleOptions {
   fetchFn?: FetchLike;
   requestTimeoutMs?: number;
   totalTimeoutMs?: number;
+  signal?: AbortSignal;
+  maxResponseBytes?: number;
+}
+
+function isDshSummarySessionId(id: string): boolean {
+  return typeof id === "string" && id.startsWith("dsh-") && id.length > "dsh-".length && id.length <= 512;
+}
+
+function abortableTimeout(ms: number, outer?: AbortSignal): AbortSignal {
+  const timeout = AbortSignal.timeout(Math.max(1, ms));
+  return outer === undefined ? timeout : AbortSignal.any([outer, timeout]);
+}
+
+/** Read JSON without buffering an unbounded response body. The official
+ * context API can return whole archive/message selections, so a title lookup
+ * must enforce its own byte ceiling rather than trusting token_budget. */
+async function readBoundedJson(response: Response, maxBytes: number): Promise<unknown> {
+  const declared = Number(response.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await response.body?.cancel().catch(() => undefined);
+    throw new Error("response-too-large");
+  }
+  if (!response.body) {
+    const text = await response.text();
+    if (Buffer.byteLength(text) > maxBytes) throw new Error("response-too-large");
+    return JSON.parse(text) as unknown;
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        throw new Error("response-too-large");
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return JSON.parse(new TextDecoder().decode(bytes)) as unknown;
 }
 
 /** `null` and empty mean the default. Anything outside 1..500 is invalid. */
@@ -65,6 +122,14 @@ export function parseWorkProofLimit(raw: string | null): number | undefined {
   const value = Number(trimmed);
   if (!Number.isSafeInteger(value) || value < 1 || value > MAX_WORK_PROOF_LIMIT) return undefined;
   return value;
+}
+
+export function parseWorkProofPage(raw: string | null): number | undefined {
+  if (raw === null || raw.trim() === "") return 1;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return undefined;
+  const value = Number(trimmed);
+  return Number.isSafeInteger(value) && value >= 1 ? value : undefined;
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -79,13 +144,14 @@ function stampOrNull(value: unknown): string | null {
   return typeof value === "string" && value !== "" && !Number.isNaN(Date.parse(value)) ? value : null;
 }
 
-function sessionSnapshotOf(value: unknown, sessionId: string): WorkProofSessionSnapshot | undefined {
+function sessionSnapshotOf(value: unknown, sessionId: string, fallbackTime: string | null): WorkProofSessionSnapshot | undefined {
   if (!isObject(value)) return undefined;
   return {
     sessionId,
     messages: countOrNull(value.total_message_count),
     commits: countOrNull(value.commit_count),
-    lastActivityAt: stampOrNull(value.last_message_at) ?? stampOrNull(value.updated_at) ?? stampOrNull(value.created_at),
+    lastActivityAt: stampOrNull(value.last_message_at) ?? stampOrNull(value.updated_at)
+      ?? stampOrNull(value.created_at) ?? fallbackTime,
   };
 }
 
@@ -117,19 +183,22 @@ export async function fetchWorkProofArchiveTitles(
   options: WorkProofArchiveTitleOptions = {},
 ): Promise<Map<string, string>> {
   const titles = new Map<string, string>();
-  const ids = [...new Set(sessionIds)].filter((id) => typeof id === "string" && id !== "" && id.length <= 512);
+  const ids = [...new Set(sessionIds)]
+    .filter(isDshSummarySessionId)
+    .slice(0, ARCHIVE_TITLE_MAX_IDS);
   if (ids.length === 0) return titles;
   const fetchFn = options.fetchFn ?? fetch;
   const base = connection.url.replace(/\/+$/, "");
   const headers = { accept: "application/json", ...openVikingHeaders(connection) };
   const requestTimeoutMs = options.requestTimeoutMs ?? ARCHIVE_TITLE_REQUEST_TIMEOUT_MS;
   const deadline = Date.now() + (options.totalTimeoutMs ?? ARCHIVE_TITLE_TOTAL_TIMEOUT_MS);
+  const maxResponseBytes = options.maxResponseBytes ?? MAX_RESPONSE_BYTES;
   let next = 0;
   const worker = async (): Promise<void> => {
     while (next < ids.length) {
       const sessionId = ids[next++]!;
       const remaining = deadline - Date.now();
-      if (remaining <= 0) return;
+      if (remaining <= 0 || options.signal?.aborted) return;
       try {
         const response = await fetchFn(
           `${base}/api/v1/sessions/${encodeURIComponent(sessionId)}/context?token_budget=${ARCHIVE_TITLE_TOKEN_BUDGET}`,
@@ -137,11 +206,11 @@ export async function fetchWorkProofArchiveTitles(
             headers,
             // As with the snapshot, the key only goes to the configured origin.
             redirect: "error",
-            signal: AbortSignal.timeout(Math.max(1, Math.min(requestTimeoutMs, remaining))),
+            signal: abortableTimeout(Math.min(requestTimeoutMs, remaining), options.signal),
           },
         );
         if (!response.ok) continue;
-        const body = await response.json() as unknown;
+        const body = await readBoundedJson(response, maxResponseBytes);
         if (!isObject(body) || body.status === "error" || !isObject(body.result)) continue;
         const title = archiveSessionTitle(body.result.latest_archive_overview);
         if (title !== null) titles.set(sessionId, title);
@@ -168,19 +237,20 @@ export async function fetchWorkProofSnapshot(
   const limit = options.limit ?? DEFAULT_WORK_PROOF_LIMIT;
   const requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
   const deadline = Date.now() + (options.totalTimeoutMs ?? DEFAULT_TOTAL_TIMEOUT_MS);
+  const maxResponseBytes = options.maxResponseBytes ?? MAX_RESPONSE_BYTES;
   const base = connection.url.replace(/\/+$/, "");
   const headers = { accept: "application/json", ...openVikingHeaders(connection) };
 
   const getJson = async (path: string): Promise<unknown> => {
     const remaining = deadline - Date.now();
-    if (remaining <= 0) throw new WorkProofServerError("budget-exhausted");
+    if (remaining <= 0 || options.signal?.aborted) throw new WorkProofServerError("budget-exhausted");
     let response: Response;
     try {
       response = await fetchFn(`${base}${path}`, {
         headers,
         // The configured origin is the only one that may receive the key.
         redirect: "error",
-        signal: AbortSignal.timeout(Math.max(1, Math.min(requestTimeoutMs, remaining))),
+        signal: abortableTimeout(Math.min(requestTimeoutMs, remaining), options.signal),
       });
     } catch {
       throw new WorkProofServerError("unreachable");
@@ -188,7 +258,7 @@ export async function fetchWorkProofSnapshot(
     if (!response.ok) throw new WorkProofServerError(`http-${response.status}`, response.status);
     let body: unknown;
     try {
-      body = await response.json();
+      body = await readBoundedJson(response, maxResponseBytes);
     } catch {
       throw new WorkProofServerError("invalid-response");
     }
@@ -198,22 +268,25 @@ export async function fetchWorkProofSnapshot(
 
   const list = await getJson("/api/v1/sessions");
   if (!Array.isArray(list)) throw new WorkProofServerError("invalid-response");
-  const listed = list
+  const allValid = list
     .map((entry) => {
       if (!isObject(entry) || typeof entry.session_id !== "string") return undefined;
       const id = entry.session_id;
       if (id === "" || id.length > 512) return undefined;
-      return { id, modTime: typeof entry.mod_time === "string" ? entry.mod_time : "" };
+      return { id, modTime: stampOrNull(entry.mod_time) ?? "" };
     })
     .filter((entry): entry is { id: string; modTime: string } => entry !== undefined);
+  const listed = allValid.filter((entry) => isDshSummarySessionId(entry.id));
+  const ignoredSessions = allValid.length - listed.length;
   // The server sorts by mod_time desc; sorting here keeps that guarantee local.
   listed.sort((a, b) => b.modTime.localeCompare(a.modTime));
 
+  const listedById = new Map(listed.map((entry) => [entry.id, entry]));
   const candidateIds = listed.slice(0, limit).map((entry) => entry.id);
   const seen = new Set(candidateIds);
   for (const id of options.extraSessionIds ?? []) {
     if (candidateIds.length >= limit + LEDGER_SESSION_ALLOWANCE) break;
-    if (typeof id !== "string" || id === "" || id.length > 512 || seen.has(id)) continue;
+    if (!isDshSummarySessionId(id) || seen.has(id)) continue;
     candidateIds.push(id);
     seen.add(id);
   }
@@ -226,7 +299,7 @@ export async function fetchWorkProofSnapshot(
       const sessionId = candidateIds[next++]!;
       try {
         const result = await getJson(`/api/v1/sessions/${encodeURIComponent(sessionId)}`);
-        const snapshot = sessionSnapshotOf(result, sessionId);
+        const snapshot = sessionSnapshotOf(result, sessionId, listedById.get(sessionId)?.modTime || null);
         if (snapshot) sessions.push(snapshot);
         else failed += 1;
       } catch (error) {
@@ -243,6 +316,7 @@ export async function fetchWorkProofSnapshot(
     totalSessions: listed.length,
     truncated: listed.length > limit,
     failed,
+    ignoredSessions,
     sessions,
   };
 }

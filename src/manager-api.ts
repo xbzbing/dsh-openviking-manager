@@ -4,7 +4,7 @@ import { isAbsolute, resolve as resolvePath } from "node:path";
 import type { WebRoute } from "@deepseek-ai/dsh-host-webserver";
 import { resolveOpenVikingPaths } from "./openviking-paths.js";
 import { credentialIsLocalRootKey, discoverLocalOpenViking, readOvconfDshSection } from "./local-discovery.js";
-import { loadOvcliConfig, loadOvcliUserKey, readOvcliObject, repairOvcliPermissions, saveOvcliConfig } from "./ovcli-config.js";
+import { loadOvcliConfig, loadOvcliConnection, readOvcliObject, repairOvcliPermissions, saveOvcliConfig } from "./ovcli-config.js";
 import {
   normalizeRecallScope,
   recallScopeView,
@@ -50,28 +50,14 @@ import {
   saveUiPreferences,
   type UiPreferences,
 } from "./ui-preferences.js";
-import { readPreferences } from "./preferences-file.js";
+import { resolveWorkProofPath, type WorkProofStore } from "./work-proof-store.js";
 import {
-  parseWorkProofLedger,
-  resolveWorkProofPath,
-  emptyWorkProofLedger,
-  type WorkProofLedger,
-  type WorkProofStore,
-} from "./work-proof-store.js";
-import {
-  fetchWorkProofArchiveTitles,
-  fetchWorkProofSnapshot,
   parseWorkProofLimit,
+  parseWorkProofPage,
   MAX_WORK_PROOF_LIMIT,
-  WorkProofServerError,
-  type WorkProofServerSnapshot,
 } from "./work-proof-server.js";
-import {
-  buildWorkProofReport,
-  type WorkProofReport,
-  type WorkProofServerReport,
-} from "./work-proof-report.js";
-import { resolveWorkProofSessionTitles, type WorkProofTitleServices } from "./work-proof-titles.js";
+import { buildWorkProofView } from "./work-proof-service.js";
+import type { WorkProofTitleServices } from "./work-proof-titles.js";
 
 export const MANAGER_API_PREFIX = "/plugins/dsh-openviking-manager/api";
 /** Sent when an admin operation is attempted before an OpenViking endpoint is saved. */
@@ -181,7 +167,7 @@ export interface ManagerApiOptions {
   /** Override the ledger path; defaults to
    * `$DSH_HOME/plugin-data/dsh-openviking-manager/work-proof.json`. */
   workProofPath?: string;
-  /** Total budget for the server session snapshot. Tests use a small value. */
+  /** Total request budget shared by server reads, titles and archive names. */
   workProofTimeoutMs?: number;
   /** Whether the confirmed official flow is attached to the running plugin
    * and exposes the recall observer. A callback lets the host re-check the
@@ -191,6 +177,9 @@ export interface ManagerApiOptions {
   /** DSH's session services for resolving display titles. Absent in
    * standalone fixtures; the report then shows an untitled label. */
   workProofTitleServices?: () => WorkProofTitleServices;
+  /** Connection resolved by the official plugin (including env and host input),
+   * used for reads and source identity without re-reading ovcli.conf. */
+  workProofConnection?: () => OpenVikingConnection | undefined | Promise<OpenVikingConnection | undefined>;
 }
 
 /** Resolve the two config paths this manager operates on. An explicitly
@@ -327,11 +316,11 @@ export function makeManagerRoutes(options: ManagerApiOptions = {}): WebRoute[] {
    * is passed in explicitly — ovcli.conf, ov.conf's legacy `dsh` section, the
    * env — so a test with injected paths never resolves the real user files. */
   const readProject = async (cwd: string): Promise<MemoryProject> => {
-    const [ovcli, ovconfDsh, userKey] = await Promise.all([
+    const [ovcli, ovconfDsh] = await Promise.all([
       readOvcliObject(ovcliPath),
       readOvconfDshSection(ovconfPath),
-      loadOvcliUserKey(ovcliPath),
     ]);
+    const userKey = typeof ovcli.api_key === "string" ? ovcli.api_key : "";
     const context = options.commitContext?.();
     const officialPackageDir = context?.officialPackageDir ?? options.officialPackageDir;
     // The schema may be read from the installed package even when no official
@@ -515,20 +504,17 @@ export function makeManagerRoutes(options: ManagerApiOptions = {}): WebRoute[] {
           return;
         }
         try {
-          const current = await loadOvcliConfig(ovcliPath);
+          const body = await readJson(req);
+          const current = await loadOvcliConnection(ovcliPath);
           if (current.kind !== "ready") {
             writeJson(res, 409, { ok: false, error: "A valid ovcli.conf is required before connection verification" });
             return;
           }
-          const body = await readJson(req);
           const suppliedKey = stringAt(body, "apiKey");
-          const apiKey = suppliedKey === undefined || suppliedKey === "" ? await loadOvcliUserKey(ovcliPath) : suppliedKey;
-          const probe = await probeOpenViking({
-            url: current.config.url,
-            apiKey,
-            account: current.config.account,
-            user: current.config.user,
-          });
+          const connection = suppliedKey === undefined || suppliedKey === ""
+            ? current.connection
+            : { ...current.connection, apiKey: suppliedKey };
+          const probe = await probeOpenViking(connection);
           writeJson(res, 200, { ok: true, value: probe });
         } catch (error) {
           writeJson(res, 400, { ok: false, error: error instanceof Error ? error.message : "Unable to verify OpenViking connection" });
@@ -975,112 +961,38 @@ export function makeManagerRoutes(options: ManagerApiOptions = {}): WebRoute[] {
             writeJson(res, 400, { ok: false, error: `limit must be an integer from 1 to ${MAX_WORK_PROOF_LIMIT}` });
             return;
           }
-          const generatedAt = new Date().toISOString();
-          let ledger: WorkProofLedger;
-          let ledgerState: WorkProofReport["ledger"]["state"] = "ok";
-          try {
-            if (options.workProofStore) {
-              ledger = options.workProofStore.snapshot();
-              ledgerState = options.workProofStore.ledgerState;
-            } else {
-              ledger = parseWorkProofLedger(await readPreferences(workProofPath), generatedAt);
-            }
-          } catch {
-            // A damaged counters file must not take down the report or be
-            // mistaken for configuration: report it and show server facts.
-            ledger = emptyWorkProofLedger(generatedAt);
-            ledgerState = "unreadable";
+          const page = parseWorkProofPage(url.searchParams.get("page"));
+          if (page === undefined) {
+            writeJson(res, 400, { ok: false, error: "page must be a positive integer" });
+            return;
           }
-          let snapshot: WorkProofServerSnapshot | undefined;
-          let workProofConnection: OpenVikingConnection | undefined;
-          let server: WorkProofServerReport = { state: "not-configured" };
-          try {
-            const current = await loadOvcliConfig(ovcliPath);
-            if (current.kind === "ready") {
-              const apiKey = await loadOvcliUserKey(ovcliPath);
-              const connection: OpenVikingConnection = {
-                url: current.config.url,
-                apiKey,
-                account: current.config.account,
-                user: current.config.user,
-              };
-              try {
-                snapshot = await fetchWorkProofSnapshot(connection, {
-                  limit,
-                  totalTimeoutMs: options.workProofTimeoutMs,
-                  extraSessionIds: ledger.sessions.map((session) => session.sessionId),
-                });
-                workProofConnection = connection;
-                server = {
-                  state: "ok",
-                  truncated: snapshot.truncated,
-                  limit,
-                  totalSessions: snapshot.totalSessions,
-                  failed: snapshot.failed,
-                  fetchedAt: snapshot.fetchedAt,
-                };
-              } catch (error) {
-                server = { state: "error", error: error instanceof WorkProofServerError ? error.message : "unreachable" };
-              }
-            }
-          } catch {
-            server = { state: "error", error: "config-unreadable" };
-          }
-          let recallAvailable = true;
-          try {
-            const configured = options.workProofRecallAvailable;
-            recallAvailable = typeof configured === "function" ? configured() === true : configured !== false;
-          } catch {
-            recallAvailable = false;
-          }
-          const report = buildWorkProofReport({
-            generatedAt,
-            ledger,
-            ledgerState,
-            recallState: recallAvailable ? "ok" : "unavailable",
-            snapshot,
-            server,
-          });
-          let sessionTitles: ReadonlyMap<string, string> | undefined;
-          if (options.workProofTitleServices) {
-            try {
-              sessionTitles = await resolveWorkProofSessionTitles(
-                report.sessions.map((session) => session.sessionId),
-                options.workProofTitleServices(),
-              );
-            } catch {
-              // Titles are presentation only; a host lookup failure keeps
-              // the counts and falls back to the untitled label.
-            }
-          }
-          let value = sessionTitles === undefined ? report : {
-            ...report,
-            sessions: report.sessions.map((session) => ({
-              ...session,
-              sessionTitle: sessionTitles?.get(session.sessionId) ?? null,
-            })),
+          const controller = new AbortController();
+          const abort = (): void => {
+            if (!res.writableEnded) controller.abort();
           };
-          if (options.workProofTitleServices && workProofConnection) {
-            const missing = value.sessions.filter((session) => session.sessionTitle === null).map((session) => session.sessionId);
-            if (missing.length > 0) {
-              try {
-                const archiveTitles = await fetchWorkProofArchiveTitles(workProofConnection, missing);
-                if (archiveTitles.size > 0) {
-                  value = {
-                    ...value,
-                    sessions: value.sessions.map((session) => session.sessionTitle === null
-                      ? { ...session, sessionTitle: archiveTitles.get(session.sessionId) ?? null }
-                      : session),
-                  };
-                }
-              } catch {
-                // Archive names are a fallback; keep counts and local titles.
-              }
-            }
+          res.on("close", abort);
+          req.on("aborted", abort);
+          let value: Awaited<ReturnType<typeof buildWorkProofView>>;
+          try {
+            value = await buildWorkProofView({
+              ovcliPath,
+              workProofPath,
+              timeoutMs: options.workProofTimeoutMs,
+              store: options.workProofStore,
+              recallAvailable: options.workProofRecallAvailable,
+              titleServices: options.workProofTitleServices,
+              connection: options.workProofConnection,
+            }, { limit, page, signal: controller.signal });
+          } finally {
+            res.off("close", abort);
+            req.off("aborted", abort);
           }
+          if (res.destroyed || res.writableEnded) return;
           writeJson(res, 200, { ok: true, value });
         } catch {
-          writeJson(res, 500, { ok: false, error: "Unable to build the work-proof report" });
+          if (!res.destroyed && !res.headersSent) {
+            writeJson(res, 500, { ok: false, error: "Unable to build the work-proof report" });
+          }
         }
       },
     },

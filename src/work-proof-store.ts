@@ -2,9 +2,11 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { readPreferencesSync, writePreferences } from "./preferences-file.js";
 
-/** The local ledger holds counts only. Bump the version when its shape
- * changes; an unknown version is ignored and rebuilt like a damaged file. */
-export const WORK_PROOF_VERSION = 1 as const;
+/** The local ledger holds counts and opaque source ids only. Bump the version
+ * when its shape changes; an unknown version is treated as unreadable. */
+export const WORK_PROOF_VERSION = 2 as const;
+/** v1 rows had no source. They are retained but never attributed to a source. */
+export const LEGACY_WORK_PROOF_SOURCE = "legacy-v1";
 /** Bound the ledger so an installation with thousands of old sessions cannot
  * grow the file without limit. Least recently active sessions go first. */
 export const MAX_WORK_PROOF_SESSIONS = 300;
@@ -16,11 +18,13 @@ export type RecallOutcome = "hit" | "miss" | "error";
  * text: those stay wherever the official plugin already keeps them. */
 export interface WorkProofObservation {
   sessionId: string;
+  sourceId: string;
   recall: RecallOutcome;
 }
 
 export interface WorkProofSession {
   sessionId: string;
+  sourceId: string;
   firstSeenAt: string;
   lastActivityAt: string;
   recallHits: number;
@@ -31,6 +35,8 @@ export interface WorkProofSession {
 export interface WorkProofLedger {
   version: typeof WORK_PROOF_VERSION;
   since: string;
+  /** Older sessions were dropped to respect MAX_WORK_PROOF_SESSIONS. */
+  truncated: boolean;
   sessions: WorkProofSession[];
 }
 
@@ -52,7 +58,7 @@ function isStamp(value: unknown): value is string {
 }
 
 export function emptyWorkProofLedger(now: string): WorkProofLedger {
-  return { version: WORK_PROOF_VERSION, since: now, sessions: [] };
+  return { version: WORK_PROOF_VERSION, since: now, truncated: false, sessions: [] };
 }
 
 /** Parse a stored ledger strictly enough that a shaped hole cannot turn into
@@ -60,21 +66,27 @@ export function emptyWorkProofLedger(now: string): WorkProofLedger {
  * file yet"; anything else malformed throws so callers can decide to reset. */
 export function parseWorkProofLedger(value: unknown, now: string): WorkProofLedger {
   if (!isObject(value) || Object.keys(value).length === 0) return emptyWorkProofLedger(now);
-  if (value.version !== WORK_PROOF_VERSION || !isStamp(value.since) || !Array.isArray(value.sessions)) {
+  if ((value.version !== WORK_PROOF_VERSION && value.version !== 1) || !isStamp(value.since) || !Array.isArray(value.sessions)) {
     throw new Error("work-proof ledger has an unsupported shape");
   }
+  const legacy = value.version === 1;
+  if (!legacy && typeof value.truncated !== "boolean") throw new Error("work-proof ledger has an invalid retention marker");
   const sessions: WorkProofSession[] = [];
   const seen = new Set<string>();
   for (const raw of value.sessions) {
     if (!isObject(raw) || typeof raw.sessionId !== "string" || raw.sessionId === "" || raw.sessionId.length > 512
+      || (!legacy && (typeof raw.sourceId !== "string" || raw.sourceId === "" || raw.sourceId.length > 128))
       || !isStamp(raw.firstSeenAt) || !isStamp(raw.lastActivityAt)
       || !isCount(raw.recallHits) || !isCount(raw.recallMisses) || !isCount(raw.recallErrors)) {
       throw new Error("work-proof ledger has an invalid session entry");
     }
-    if (seen.has(raw.sessionId)) continue;
-    seen.add(raw.sessionId);
+    const sourceId = legacy ? LEGACY_WORK_PROOF_SOURCE : raw.sourceId as string;
+    const key = `${sourceId}\0${raw.sessionId}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
     sessions.push({
       sessionId: raw.sessionId,
+      sourceId,
       firstSeenAt: raw.firstSeenAt,
       lastActivityAt: raw.lastActivityAt,
       recallHits: raw.recallHits,
@@ -83,7 +95,13 @@ export function parseWorkProofLedger(value: unknown, now: string): WorkProofLedg
     });
   }
   sessions.sort((a, b) => b.lastActivityAt.localeCompare(a.lastActivityAt));
-  return { version: WORK_PROOF_VERSION, since: value.since, sessions: sessions.slice(0, MAX_WORK_PROOF_SESSIONS) };
+  const truncated = legacy ? false : value.truncated === true;
+  return {
+    version: WORK_PROOF_VERSION,
+    since: value.since,
+    truncated: truncated || sessions.length > MAX_WORK_PROOF_SESSIONS,
+    sessions: sessions.slice(0, MAX_WORK_PROOF_SESSIONS),
+  };
 }
 
 export interface WorkProofStoreOptions {
@@ -102,13 +120,14 @@ export interface WorkProofStoreOptions {
 export class WorkProofStore {
   private readonly sessions = new Map<string, WorkProofSession>();
   private readonly since: string;
+  private truncated = false;
   private readonly now: () => Date;
   private readonly flushDelayMs: number;
   private readonly onError: ((error: unknown) => void) | undefined;
   private revision = 0;
   private writtenRevision = 0;
   private timer: ReturnType<typeof setTimeout> | undefined;
-  private writing: Promise<void> = Promise.resolve();
+  private writing: Promise<void> | undefined;
   private disposed = false;
   private ledgerStateValue: "ok" | "unreadable" = "ok";
 
@@ -120,7 +139,8 @@ export class WorkProofStore {
     try {
       const ledger = parseWorkProofLedger(readPreferencesSync(path), now);
       this.since = ledger.since;
-      for (const session of ledger.sessions) this.sessions.set(session.sessionId, session);
+      this.truncated = ledger.truncated;
+      for (const session of ledger.sessions) this.sessions.set(this.keyOf(session), session);
     } catch {
       // These are counters, not configuration that carries a safety decision.
       // A damaged ledger is rebuilt from this point instead of blocking mount.
@@ -137,14 +157,16 @@ export class WorkProofStore {
 
   record(observation: WorkProofObservation): void {
     if (this.disposed) return;
-    const { sessionId, recall } = observation;
+    const { sessionId, sourceId, recall } = observation;
     if (typeof sessionId !== "string" || sessionId === "" || sessionId.length > 512) return;
+    if (typeof sourceId !== "string" || sourceId === "" || sourceId.length > 128) return;
     if (recall !== "hit" && recall !== "miss" && recall !== "error") return;
     const at = this.now().toISOString();
-    let session = this.sessions.get(sessionId);
+    const key = `${sourceId}\0${sessionId}`;
+    let session = this.sessions.get(key);
     if (!session) {
-      session = { sessionId, firstSeenAt: at, lastActivityAt: at, recallHits: 0, recallMisses: 0, recallErrors: 0 };
-      this.sessions.set(sessionId, session);
+      session = { sessionId, sourceId, firstSeenAt: at, lastActivityAt: at, recallHits: 0, recallMisses: 0, recallErrors: 0 };
+      this.sessions.set(key, session);
       if (this.sessions.size > MAX_WORK_PROOF_SESSIONS) this.evictOldest();
     }
     if (recall === "hit") session.recallHits += 1;
@@ -159,6 +181,7 @@ export class WorkProofStore {
     return {
       version: WORK_PROOF_VERSION,
       since: this.since,
+      truncated: this.truncated,
       sessions: [...this.sessions.values()]
         .map((session) => ({ ...session }))
         .sort((a, b) => b.lastActivityAt.localeCompare(a.lastActivityAt)),
@@ -173,18 +196,24 @@ export class WorkProofStore {
       this.timer = undefined;
     }
     const revision = this.revision;
-    if (revision <= this.writtenRevision) return this.writing;
-    const ledger = this.snapshot();
-    const write = async (): Promise<void> => {
-      if (revision <= this.writtenRevision) return;
-      await writePreferences(this.path, ledger as unknown as Record<string, unknown>);
-      this.writtenRevision = Math.max(this.writtenRevision, revision);
-      this.ledgerStateValue = "ok";
+    if (this.writing !== undefined) return this.writing;
+    if (revision <= this.writtenRevision) return Promise.resolve();
+    // A single drain loop coalesces bursts and slow I/O: each iteration writes
+    // the newest snapshot once, never one queued snapshot per observation.
+    const drain = async (): Promise<void> => {
+      while (this.revision > this.writtenRevision) {
+        const target = this.revision;
+        const ledger = this.snapshot();
+        await writePreferences(this.path, ledger as unknown as Record<string, unknown>);
+        this.writtenRevision = Math.max(this.writtenRevision, target);
+        this.ledgerStateValue = "ok";
+      }
     };
-    const next = this.writing.catch(() => undefined).then(write);
-    // Keep the chain usable after a failed write; the returned promise still
-    // rejects so direct callers see the failure.
-    this.writing = next.catch(() => undefined);
+    const next = drain();
+    this.writing = next;
+    void next.finally(() => {
+      if (this.writing === next) this.writing = undefined;
+    }).catch(() => undefined);
     return next;
   }
 
@@ -210,7 +239,14 @@ export class WorkProofStore {
     for (const session of this.sessions.values()) {
       if (!oldest || session.lastActivityAt < oldest.lastActivityAt) oldest = session;
     }
-    if (oldest) this.sessions.delete(oldest.sessionId);
+    if (oldest) {
+      this.sessions.delete(this.keyOf(oldest));
+      this.truncated = true;
+    }
+  }
+
+  private keyOf(session: Pick<WorkProofSession, "sourceId" | "sessionId">): string {
+    return `${session.sourceId}\0${session.sessionId}`;
   }
 
   private schedule(): void {

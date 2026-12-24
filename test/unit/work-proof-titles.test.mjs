@@ -124,3 +124,39 @@ test("reflection reads optional services without making any a hard dependency", 
     sessions: undefined,
   });
 });
+
+test("a cold cache miss reads the authoritative local title before any archive fallback", async () => {
+  const readings = [];
+  const titles = await resolveWorkProofSessionTitles(["dsh-session-cold", "dsh-session-missing"], {
+    sessionQuery: {
+      listSessions: async () => [{ header: { id: "session-cold" } }, { header: { id: "session-missing" } }],
+      readTitleSnapshots: async (ids, signal) => {
+        readings.push(ids);
+        assert.equal(signal.aborted, false);
+        return [
+          { sessionId: "session-cold", status: "fulfilled", value: { session: { id: "session-cold" }, title: { title: "  本地权威标题  " } } },
+          { sessionId: "session-missing", status: "rejected", reason: new Error("unreadable") },
+        ];
+      },
+    },
+    sessionProjections: { getProjectionsFromCache: () => undefined },
+  });
+  assert.deepEqual(readings, [["session-cold", "session-missing"]]);
+  assert.deepEqual([...titles], [["dsh-session-cold", "本地权威标题"]]);
+});
+
+test("local title resolution stays inside its deadline when a host lookup hangs", async () => {
+  let aborted = false;
+  const started = Date.now();
+  const titles = await resolveWorkProofSessionTitles(["dsh-session-a"], {
+    sessionQuery: {
+      listSessions: async (signal) => {
+        signal.addEventListener("abort", () => { aborted = true; });
+        return new Promise(() => {});
+      },
+    },
+  }, { timeoutMs: 35 });
+  assert.equal(titles.size, 0);
+  assert.equal(aborted, true);
+  assert.ok(Date.now() - started < 500);
+});

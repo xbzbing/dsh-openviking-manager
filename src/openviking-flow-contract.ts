@@ -206,21 +206,48 @@ const PROMPT = "shared/flow/prompt.mjs";
 export const WORK_PROOF_CONTRACT_FILES = Object.freeze([FLOW, PROMPT]);
 
 function callsHostObserve(run: Ast): boolean {
+  const hostName = run.params?.[0]?.type === "Identifier" ? run.params[0].name as string : undefined;
+  if (hostName === undefined) return false;
   let found = false;
   walk(run, (node) => {
     if (node.type === "CallExpression" && node.callee?.type === "MemberExpression" && !node.callee.computed
-      && node.callee.object?.type === "Identifier" && node.callee.object.name === "host"
-      && node.callee.property?.type === "Identifier" && node.callee.property.name === "observe") found = true;
+      && node.callee.object?.type === "Identifier" && node.callee.object.name === hostName
+      && node.callee.property?.type === "Identifier" && node.callee.property.name === "observe"
+      && node.arguments?.length >= 2
+      && node.arguments[0]?.type === "Identifier" && node.arguments[0].name === "ctx"
+      && node.arguments[1]?.type === "MemberExpression" && !node.arguments[1].computed
+      && node.arguments[1].object?.type === "Identifier" && node.arguments[1].object.name === "ctx"
+      && node.arguments[1].property?.name === "outcome") found = true;
   }, []);
-  return found;
+  if (!found) return false;
+  let bound = false;
+  walk(run, (node) => {
+    if (node.type !== "VariableDeclarator" || node.id?.type !== "Identifier" || node.id.name !== "ctx"
+      || node.init?.type !== "ObjectExpression") return;
+    const keys = new Set((node.init.properties ?? []).map((property: Ast) =>
+      property.key?.name ?? property.key?.value));
+    if (keys.has("outcome") && keys.has("cfg")) bound = true;
+  }, []);
+  return bound;
 }
 
 function assignsRecallOutcome(tree: Ast): boolean {
+  let prompt: Ast;
+  try {
+    prompt = moduleDeclaration(tree, "promptSubmit");
+  } catch {
+    return false;
+  }
+  if (!isFunction(prompt)) return false;
+  const contextName = prompt.params?.[0]?.type === "Identifier" ? prompt.params[0].name as string : undefined;
+  if (contextName === undefined) return false;
   let found = false;
-  walk(tree, (node) => {
+  walk(prompt, (node) => {
     if (node.type !== "AssignmentExpression" || node.left?.type !== "MemberExpression" || node.left.computed) return;
-    if (node.left.property?.name !== "recall" || node.left.object?.type !== "MemberExpression") return;
-    if (!node.left.object.computed && node.left.object.property?.name === "outcome") found = true;
+    if (node.left.property?.name !== "recall" || node.left.object?.type !== "MemberExpression" || node.left.object.computed) return;
+    if (node.left.object.property?.name === "outcome"
+      && node.left.object.object?.type === "Identifier"
+      && node.left.object.object.name === contextName) found = true;
   }, []);
   return found;
 }

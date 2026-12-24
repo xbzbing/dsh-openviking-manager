@@ -78,3 +78,51 @@ test("archive title reads stay inside their time budget", async t => {
   assert.equal(titles.size, 0);
   assert.ok(Date.now() - started < 1_500, "the fallback read stays bounded");
 });
+
+test("archive title reads cap ids and reject oversized response bodies", async t => {
+  const paths = [];
+  let large = false;
+  const server = createServer((req, res) => {
+    paths.push(req.url);
+    if (large) {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        status: "ok",
+        result: { latest_archive_overview: `## Session Title\noversized\n${"x".repeat(4096)}` },
+      }));
+    } else {
+      res.writeHead(404, { "content-type": "application/json" }).end("{}");
+    }
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  });
+  const connection = { url: `http://127.0.0.1:${server.address().port}`, apiKey: "dummy-key", account: "", user: "" };
+  const ids = Array.from({ length: 12 }, (_, index) => `dsh-session-${index}`);
+  await fetchWorkProofArchiveTitles(connection, ids, { requestTimeoutMs: 100, totalTimeoutMs: 500 });
+  assert.equal(paths.length, 10, "the title reader has its own hard id ceiling");
+  large = true;
+  const titles = await fetchWorkProofArchiveTitles(connection, ids.slice(0, 1), {
+    requestTimeoutMs: 100, totalTimeoutMs: 500, maxResponseBytes: 128,
+  });
+  assert.equal(titles.size, 0, "a large context response is rejected instead of being fully buffered as JSON");
+});
+
+test("an already-cancelled title lookup sends no request", async t => {
+  let hits = 0;
+  const server = createServer((req, res) => { hits += 1; res.writeHead(404).end(); });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  });
+  const controller = new AbortController();
+  controller.abort();
+  const titles = await fetchWorkProofArchiveTitles({
+    url: `http://127.0.0.1:${server.address().port}`, apiKey: "", account: "", user: "",
+  }, ["dsh-session-a"], { signal: controller.signal });
+  assert.equal(titles.size, 0);
+  assert.equal(hits, 0);
+});

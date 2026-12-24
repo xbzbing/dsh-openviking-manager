@@ -6,6 +6,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { makeManagerRoutes } from "../../lib/manager-api.js";
+import { workProofSourceIdOfConnection } from "../../lib/work-proof-source.js";
 import { managerFixtureOptions } from "../fixtures/manager-env.mjs";
 
 const path = "/plugins/dsh-openviking-manager/api/work-proof";
@@ -13,10 +14,13 @@ const path = "/plugins/dsh-openviking-manager/api/work-proof";
 async function fixture(t, {
   sessions = [], details = {}, ovcli = true, keyAccepted = true,
   workProofRecallAvailable, workProofTitleServices, archiveTitles = {}, makeStore,
+  workProofTimeoutMs = 1500, officialConnection,
 } = {}) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "ovm-work-proof-api-")));
   const requests = [];
+  let upstreamClosed = 0;
   const ovServer = createServer((req, res) => {
+    res.on("close", () => { if (!res.writableEnded) upstreamClosed += 1; });
     const url = new URL(req.url, "http://localhost");
     requests.push({ method: req.method, path: url.pathname, authorization: req.headers.authorization });
     const reply = (status, body) => {
@@ -37,6 +41,7 @@ async function fixture(t, {
     if (req.method === "GET" && match) {
       const detail = details[decodeURIComponent(match[1])];
       if (detail === undefined) return reply(404, { status: "error", error: { message: "not found" } });
+      if (detail === "hang") return;
       if (typeof detail === "number") return reply(detail, { status: "error", error: { message: "boom" } });
       return reply(200, { status: "ok", result: detail });
     }
@@ -44,15 +49,20 @@ async function fixture(t, {
   });
   await new Promise((resolve) => ovServer.listen(0, "127.0.0.1", resolve));
   const ovEndpoint = `http://127.0.0.1:${ovServer.address().port}`;
+  const effectiveConnection = typeof officialConnection === "function"
+    ? officialConnection({ endpoint: ovEndpoint, apiKey: "work-proof-dummy-key" })
+    : officialConnection;
+  const resolvedConnection = effectiveConnection ?? { url: ovEndpoint, apiKey: "work-proof-dummy-key", account: "acct", user: "alice" };
   const configPath = join(root, "ovcli.conf");
   if (ovcli) await writeFile(configPath, JSON.stringify({ url: ovEndpoint, api_key: "work-proof-dummy-key", account: "acct", user: "alice" }));
   const ledgerPath = join(root, "dsh", "plugin-data", "dsh-openviking-manager", "work-proof.json");
   const store = makeStore?.(ledgerPath);
   const routes = new Map(makeManagerRoutes(managerFixtureOptions(root, {
-    ovcliPath: configPath, workProofTimeoutMs: 1500,
+    ovcliPath: configPath, workProofTimeoutMs,
     ...(workProofRecallAvailable === undefined ? {} : { workProofRecallAvailable }),
     ...(workProofTitleServices === undefined ? {} : { workProofTitleServices }),
     ...(store === undefined ? {} : { workProofStore: store }),
+    ...(effectiveConnection === undefined ? {} : { workProofConnection: () => effectiveConnection }),
   })).map((route) => [route.path, route.handler]));
   const app = createServer((req, res) => {
     const url = new URL(req.url, "http://localhost");
@@ -79,13 +89,21 @@ async function fixture(t, {
     await mkdir(dirname(ledgerPath), { recursive: true });
     await writeFile(ledgerPath, typeof ledger === "string" ? ledger : JSON.stringify(ledger));
   };
-  return { request, writeLedger, requests };
+  const sourceId = workProofSourceIdOfConnection(resolvedConnection);
+  return {
+    request, writeLedger, requests, sourceId,
+    endpoint: `http://127.0.0.1:${ovServer.address().port}`,
+    upstreamClosed: () => upstreamClosed,
+  };
 }
 
 const stamp = "2026-12-24T00:00:00.000Z";
 const ledgerRow = (sessionId, fields) => ({
-  sessionId, firstSeenAt: stamp, lastActivityAt: stamp, recallHits: 0, recallMisses: 0, recallErrors: 0, ...fields,
+  sessionId, sourceId: "a".repeat(64), firstSeenAt: stamp, lastActivityAt: stamp,
+  recallHits: 0, recallMisses: 0, recallErrors: 0, ...fields,
 });
+const ledgerFor = (f, sessions, truncated = false) => ({ version: 2, since: stamp, truncated, sessions });
+const metric = (state, value) => ({ state, value });
 
 test("GET merges server session counters with the local recall ledger and totals them", async t => {
   const f = await fixture(t, {
@@ -102,21 +120,18 @@ test("GET merges server session counters with the local recall ledger and totals
       "dsh-session-empty": { total_message_count: 0, commit_count: 0, last_message_at: "2026-12-24T10:00:00Z" },
     },
   });
-  await f.writeLedger({
-    version: 1, since: "2026-12-24T00:00:00.000Z",
-    sessions: [
-      ledgerRow("dsh-session-a", { recallHits: 2, recallMisses: 1, lastActivityAt: "2026-12-24T06:00:00.000Z" }),
-      ledgerRow("dsh-session-b", { recallErrors: 2, lastActivityAt: "2026-12-24T07:10:00.000Z" }),
-      ledgerRow("dsh-session-d", { recallHits: 1, lastActivityAt: "2026-12-24T07:40:00.000Z" }),
-    ],
-  });
+  await f.writeLedger(ledgerFor(f, [
+    ledgerRow("dsh-session-a", { sourceId: f.sourceId, recallHits: 2, recallMisses: 1, lastActivityAt: "2026-12-24T06:00:00.000Z" }),
+    ledgerRow("dsh-session-b", { sourceId: f.sourceId, recallErrors: 2, lastActivityAt: "2026-12-24T07:10:00.000Z" }),
+    ledgerRow("dsh-session-d", { sourceId: f.sourceId, recallHits: 1, lastActivityAt: "2026-12-24T07:40:00.000Z" }),
+  ]));
   const response = await f.request("?limit=10");
   assert.equal(response.status, 200);
   assert.equal(response.headers.get("cache-control"), "no-store");
   assert.equal(response.body.ok, true);
   const value = response.body.value;
   assert.equal(value.since, "2026-12-24T00:00:00.000Z");
-  assert.deepEqual(value.ledger, { state: "ok" });
+  assert.deepEqual(value.ledger, { state: "ok", truncated: false });
   assert.deepEqual(value.recall, { state: "ok" });
   assert.deepEqual(
     { state: value.server.state, truncated: value.server.truncated, limit: value.server.limit, totalSessions: value.server.totalSessions, failed: value.server.failed },
@@ -136,7 +151,14 @@ test("GET merges server session counters with the local recall ledger and totals
   const d = value.sessions.find((row) => row.sessionId === "dsh-session-d");
   assert.deepEqual({ messages: d.messages, commits: d.commits, recalls: d.recalls }, { messages: null, commits: null, recalls: 1 });
   assert.ok(!value.sessions.some((row) => row.sessionId === "dsh-session-empty"), "a session with no activity on either side is left out");
-  assert.deepEqual(value.totals, { sessions: 4, messages: 13, commits: 3, recalls: 3, recallMisses: 1, recallErrors: 2 });
+  assert.deepEqual(value.totals, {
+    sessions: metric("complete", 4),
+    messages: metric("partial", 13),
+    commits: metric("complete", 3),
+    recalls: metric("complete", 3),
+    recallMisses: metric("complete", 1),
+    recallErrors: metric("complete", 2),
+  });
   assert.ok(f.requests.some((entry) => entry.path === "/api/v1/sessions/dsh-session-a" && entry.authorization === "Bearer work-proof-dummy-key"));
   assert.ok(!JSON.stringify(response.body).includes("work-proof-dummy-key"), "the API key never appears in the report");
 });
@@ -156,7 +178,14 @@ test("limit bounds the recent server list, reports truncation and rejects invali
   assert.equal(value.server.totalSessions, 3);
   assert.equal(value.server.limit, 1);
   assert.deepEqual(value.sessions.map((row) => row.sessionId), ["dsh-session-c"]);
-  assert.deepEqual(value.totals, { sessions: 1, messages: 3, commits: 0, recalls: 0, recallMisses: 0, recallErrors: 0 });
+  assert.deepEqual(value.totals, {
+    sessions: metric("partial", 1),
+    messages: metric("partial", 3),
+    commits: metric("partial", 0),
+    recalls: metric("complete", 0),
+    recallMisses: metric("complete", 0),
+    recallErrors: metric("complete", 0),
+  });
   assert.equal(f.requests.filter((entry) => entry.path.startsWith("/api/v1/sessions/")).length, 1, "only the considered session detail is fetched");
   for (const invalid of ["0", "-1", "abc", "501", "1.5", "1e2", " 3x "]) {
     const bad = await f.request(`?limit=${encodeURIComponent(invalid)}`);
@@ -171,7 +200,7 @@ test("limit bounds the recent server list, reports truncation and rejects invali
 
 test("a rejected server key keeps local recall counts visible and never echoes the key", async t => {
   const f = await fixture(t, { keyAccepted: false });
-  await f.writeLedger({ version: 1, since: stamp, sessions: [ledgerRow("dsh-session-a", { recallHits: 1, recallMisses: 2 })] });
+  await f.writeLedger(ledgerFor(f, [ledgerRow("dsh-session-a", { sourceId: f.sourceId, recallHits: 1, recallMisses: 2 })]));
   const response = await f.request();
   assert.equal(response.status, 200);
   const value = response.body.value;
@@ -186,13 +215,29 @@ test("a rejected server key keeps local recall counts visible and never echoes t
   assert.ok(!JSON.stringify(response.body).includes("Invalid API Key"));
 });
 
+test("a server failure keeps the current source scope and excludes other or legacy records", async t => {
+  const a = "dsh-session-a";
+  const f = await fixture(t, { keyAccepted: false });
+  await f.writeLedger(ledgerFor(f, [
+    ledgerRow(a, { sourceId: f.sourceId, recallHits: 2 }),
+    ledgerRow("dsh-session-other", { sourceId: "b".repeat(64), recallHits: 99 }),
+    ledgerRow(a, { sourceId: "legacy-v1", recallHits: 50 }),
+  ]));
+  const value = (await f.request()).body.value;
+  assert.equal(value.server.state, "error");
+  assert.deepEqual(value.scope, { kind: "current", excludedSessions: 2 });
+  assert.deepEqual(value.sessions.map((row) => row.recalls), [2]);
+  assert.deepEqual(value.totals.recalls, metric("complete", 2));
+  assert.deepEqual(value.totals.sessions, metric("partial", 1));
+});
+
 test("an unconfigured endpoint reports not-configured and still serves local counts", async t => {
   const f = await fixture(t, { ovcli: false });
-  await f.writeLedger({ version: 1, since: stamp, sessions: [ledgerRow("dsh-session-a", { recallHits: 2 })] });
+  await f.writeLedger(ledgerFor(f, [ledgerRow("dsh-session-a", { sourceId: f.sourceId, recallHits: 2 })]));
   const response = await f.request();
   assert.equal(response.status, 200);
   assert.equal(response.body.value.server.state, "not-configured");
-  assert.equal(response.body.value.totals.recalls, 2);
+  assert.deepEqual(response.body.value.totals.recalls, metric("complete", 2));
   assert.equal(response.body.value.sessions[0].messages, null);
   assert.equal(f.requests.length, 0);
 });
@@ -205,10 +250,11 @@ test("an unreadable ledger reports its state while server statistics still rende
   await f.writeLedger("{broken");
   const response = await f.request();
   assert.equal(response.status, 200);
-  assert.deepEqual(response.body.value.ledger, { state: "unreadable" });
+  assert.deepEqual(response.body.value.ledger, { state: "unreadable", truncated: false });
   assert.deepEqual(response.body.value.sessions.map((row) => row.sessionId), ["dsh-session-a"]);
-  assert.equal(response.body.value.totals.messages, 7);
-  assert.equal(response.body.value.sessions[0].recalls, 0);
+  assert.deepEqual(response.body.value.totals.messages, metric("complete", 7));
+  assert.equal(response.body.value.sessions[0].recalls, null);
+  assert.deepEqual(response.body.value.totals.recalls, metric("unavailable", null));
 });
 
 test("a failed session detail is counted and the rest of the report still renders", async t => {
@@ -229,7 +275,14 @@ test("a failed session detail is counted and the rest of the report still render
   assert.equal(response.body.value.server.state, "ok");
   assert.equal(response.body.value.server.failed, 1, "a missing session is absence, not a failed read");
   assert.deepEqual(response.body.value.sessions.map((row) => row.sessionId), ["dsh-session-a"]);
-  assert.deepEqual(response.body.value.totals, { sessions: 1, messages: 4, commits: 1, recalls: 0, recallMisses: 0, recallErrors: 0 });
+  assert.deepEqual(response.body.value.totals, {
+    sessions: metric("partial", 1),
+    messages: metric("partial", 4),
+    commits: metric("partial", 1),
+    recalls: metric("complete", 0),
+    recallMisses: metric("complete", 0),
+    recallErrors: metric("complete", 0),
+  });
 });
 
 test("the server snapshot refuses redirects and reports a bounded timeout", async t => {
@@ -272,9 +325,9 @@ test("a corrupted ledger read through the in-process store is reported unreadabl
   assert.equal(store.ledgerState, "unreadable");
   const response = await f.request();
   assert.equal(response.status, 200);
-  assert.deepEqual(response.body.value.ledger, { state: "unreadable" }, "the production store path surfaces the damaged ledger");
+  assert.deepEqual(response.body.value.ledger, { state: "unreadable", truncated: false }, "the production store path surfaces the damaged ledger");
   assert.deepEqual(response.body.value.sessions.map((row) => row.sessionId), ["dsh-session-a"]);
-  assert.equal(response.body.value.totals.messages, 2);
+  assert.equal(response.body.value.totals.messages.value, 2);
   await store.dispose();
 });
 
@@ -287,8 +340,9 @@ test("a confirmed missing recall observer is reported unavailable without hiding
   const response = await f.request();
   assert.equal(response.status, 200);
   assert.deepEqual(response.body.value.recall, { state: "unavailable" });
-  assert.equal(response.body.value.totals.messages, 6);
+  assert.equal(response.body.value.totals.messages.value, 6);
   assert.equal(response.body.value.sessions[0].recalls, 0);
+  assert.deepEqual(response.body.value.totals.recalls, metric("unavailable", null));
 });
 
 test("GET resolves session titles from the host and leaves missing titles null", async t => {
@@ -325,7 +379,7 @@ test("GET resolves session titles from the host and leaves missing titles null",
   assert.equal(rows.find((row) => row.sessionId === a).sessionTitle, "排查统计报表");
   assert.equal(rows.find((row) => row.sessionId === b).sessionTitle, null);
   assert.equal(rows.find((row) => row.sessionId === "dsh-session-deleted").sessionTitle, null);
-  assert.equal(response.body.value.totals.messages, 8);
+  assert.equal(response.body.value.totals.messages.value, 8);
 });
 
 test("the host's recall availability check is evaluated per request and failures are unavailable", async t => {
@@ -371,4 +425,222 @@ test("missing local titles fall back to the server archive's Session Title", asy
     `/api/v1/sessions/${b}/context`,
   ]);
   assert.ok(contexts.every((entry) => entry.authorization === "Bearer work-proof-dummy-key"));
+});
+
+test("a successful detail with omitted counters stays visible as unknown rather than becoming zero", async t => {
+  const a = "dsh-session-unknown";
+  const f = await fixture(t, {
+    sessions: [{ session_id: a, mod_time: "2026-12-24T08:00:00Z" }],
+    details: { [a]: {} },
+  });
+  const response = await f.request();
+  assert.equal(response.status, 200);
+  const value = response.body.value;
+  assert.equal(value.sessions.length, 1, "a listed session is not hidden only because its counters are absent");
+  assert.deepEqual(
+    { messages: value.sessions[0].messages, commits: value.sessions[0].commits, lastActivityAt: value.sessions[0].lastActivityAt },
+    { messages: null, commits: null, lastActivityAt: "2026-12-24T08:00:00Z" },
+  );
+  assert.deepEqual(value.totals.messages, metric("unavailable", null));
+  assert.deepEqual(value.totals.commits, metric("unavailable", null));
+  assert.deepEqual(value.totals.recalls, metric("complete", 0));
+});
+
+test("all failed details produce an unavailable total with a gap, not a zero total", async t => {
+  const sessions = ["a", "b"].map((suffix, index) => ({ session_id: `dsh-session-${suffix}`, mod_time: `2026-12-24T0${index}:00:00Z` }));
+  const f = await fixture(t, { sessions, details: { "dsh-session-a": 500, "dsh-session-b": 503 } });
+  const value = (await f.request()).body.value;
+  assert.equal(value.server.state, "ok");
+  assert.equal(value.server.failed, 2);
+  assert.equal(value.sessions.length, 0);
+  assert.deepEqual(value.totals.messages, metric("unavailable", null));
+  assert.deepEqual(value.totals.commits, metric("unavailable", null));
+  assert.deepEqual(value.totals.recalls, metric("complete", 0));
+});
+
+test("only DSH sessions on the current account are counted and fetched", async t => {
+  const f = await fixture(t, {
+    sessions: [
+      { session_id: "dsh-session-a", mod_time: "2026-12-24T08:00:00Z" },
+      { session_id: "mcp-session-other", mod_time: "2026-12-24T09:00:00Z" },
+    ],
+    details: { "dsh-session-a": { total_message_count: 4, commit_count: 1 } },
+  });
+  const value = (await f.request()).body.value;
+  assert.equal(value.server.totalSessions, 1);
+  assert.equal(value.server.ignoredSessions, 1);
+  assert.deepEqual(value.sessions.map((row) => row.sessionId), ["dsh-session-a"]);
+  assert.ok(!f.requests.some((entry) => entry.path.includes("mcp-session-other")));
+});
+
+test("recall rows from another source or an unlabelled v1 ledger never join current server data", async t => {
+  const a = "dsh-session-a";
+  const f = await fixture(t, {
+    sessions: [{ session_id: a, mod_time: "2026-12-24T08:00:00Z" }],
+    details: { [a]: { total_message_count: 10, commit_count: 2 } },
+    workProofRecallAvailable: false,
+  });
+  await f.writeLedger(ledgerFor(f, [
+    ledgerRow(a, { sourceId: f.sourceId, recallHits: 2 }),
+    ledgerRow(a, { sourceId: "b".repeat(64), recallHits: 99 }),
+    ledgerRow(a, { sourceId: "legacy-v1", recallHits: 50 }),
+    ledgerRow("dsh-session-other-only", { sourceId: "b".repeat(64), recallHits: 7 }),
+  ]));
+  const value = (await f.request()).body.value;
+  assert.deepEqual(value.scope, { kind: "current", excludedSessions: 3 });
+  assert.equal(value.sessions.length, 1, "excluded sources do not create or overwrite rows");
+  assert.equal(value.sessions[0].recalls, 2);
+  assert.equal(value.sessions[0].messages, 10);
+  assert.deepEqual(value.totals.recalls, metric("partial", 2));
+  assert.deepEqual(value.totals.messages, metric("complete", 10));
+  assert.equal(value.totals.sessions.state, "complete");
+  assert.ok(!f.requests.some((entry) => entry.path.includes("other-only")), "other-source ids never spend server detail budget");
+});
+
+test("the connection resolved by the official plugin drives both source identity and server reads", async t => {
+  const a = "dsh-session-a";
+  const f = await fixture(t, {
+    officialConnection: ({ endpoint, apiKey }) => ({
+      url: endpoint, apiKey, account: "official-env-account", user: "official-env-user",
+    }),
+    sessions: [{ session_id: a, mod_time: "2026-12-24T08:00:00Z" }],
+    details: { [a]: { total_message_count: 4, commit_count: 1 } },
+  });
+  assert.notEqual(f.sourceId, workProofSourceIdOfConnection({
+    url: f.endpoint, account: "acct", user: "alice",
+  }), "the fixture really contrasts the official env identity with ovcli.conf");
+  await f.writeLedger(ledgerFor(f, [ledgerRow(a, { sourceId: f.sourceId, recallHits: 3 })]));
+  const value = (await f.request()).body.value;
+  assert.deepEqual(value.scope, { kind: "current", excludedSessions: 0 });
+  assert.equal(value.sessions[0].recalls, 3);
+  assert.equal(value.sessions[0].messages, 4);
+  assert.deepEqual(value.totals.recalls, metric("complete", 3));
+});
+
+test("an unscoped ledger keeps same-id rows from different sources separate and never calls the server", async t => {
+  const a = "dsh-session-a";
+  const f = await fixture(t, { ovcli: false });
+  await f.writeLedger(ledgerFor(f, [
+    ledgerRow(a, { sourceId: "a".repeat(64), recallHits: 2, lastActivityAt: "2026-12-24T08:00:00Z" }),
+    ledgerRow(a, { sourceId: "b".repeat(64), recallHits: 3, lastActivityAt: "2026-12-24T09:00:00Z" }),
+  ]));
+  const value = (await f.request()).body.value;
+  assert.deepEqual(value.scope, { kind: "unscoped", excludedSessions: 0 });
+  assert.deepEqual(value.sessions.map((row) => row.recalls), [3, 2]);
+  assert.ok(value.sessions.every((row) => row.messages === null));
+  assert.deepEqual(value.totals.recalls, metric("complete", 5));
+  assert.equal(f.requests.length, 0);
+});
+
+test("retention eviction makes recall totals and row values lower bounds", async t => {
+  const f = await fixture(t, {
+    workProofPath: undefined,
+  });
+  await f.writeLedger(ledgerFor(f, [ledgerRow("dsh-session-a", { sourceId: f.sourceId, recallHits: 4 })], true));
+  const value = (await f.request()).body.value;
+  assert.deepEqual(value.ledger, { state: "ok", truncated: true });
+  assert.deepEqual(value.totals.recalls, metric("partial", 4));
+  assert.equal(value.sessions[0].recalls, 4);
+});
+
+test("an unreadable ledger with an unavailable server reports unknown sessions instead of zero", async t => {
+  const f = await fixture(t, { keyAccepted: false });
+  await f.writeLedger("{broken");
+  const value = (await f.request()).body.value;
+  assert.deepEqual(value.ledger, { state: "unreadable", truncated: false });
+  assert.equal(value.sessions.length, 0);
+  assert.deepEqual(value.totals.sessions, metric("unavailable", null));
+  assert.deepEqual(value.totals.recalls, metric("unavailable", null));
+});
+
+test("an invalid list mod_time is not forwarded as a display timestamp", async t => {
+  const a = "dsh-session-a";
+  const f = await fixture(t, {
+    sessions: [{ session_id: a, mod_time: "not-a-timestamp" }],
+    details: { [a]: {} },
+  });
+  const value = (await f.request()).body.value;
+  assert.equal(value.sessions.length, 1);
+  assert.equal(value.sessions[0].lastActivityAt, null);
+});
+
+test("pages are read on the server, clamped to the last page and titles only query that page", async t => {
+  const sessions = [];
+  const details = {};
+  for (let index = 0; index < 24; index += 1) {
+    const id = `dsh-session-${String(index).padStart(2, "0")}`;
+    sessions.push({ session_id: id, mod_time: `2026-12-24T${String(index).padStart(2, "0")}:00:00Z` });
+    details[id] = { total_message_count: index + 1, commit_count: 0 };
+  }
+  const f = await fixture(t, { sessions, details, archiveTitles: {} });
+  let value = (await f.request()).body.value;
+  assert.deepEqual({ page: value.page, pageSize: value.pageSize, totalPages: value.totalPages, rows: value.sessions.length }, { page: 1, pageSize: 10, totalPages: 3, rows: 10 });
+  assert.deepEqual(value.totals.sessions, metric("complete", 24));
+  value = (await f.request("?page=2")).body.value;
+  assert.equal(value.page, 2);
+  assert.equal(value.sessions.length, 10);
+  value = (await f.request("?page=99")).body.value;
+  assert.equal(value.page, 3, "an out-of-range page clamps to the authoritative last page");
+  assert.equal(value.sessions.length, 4);
+  for (const invalid of ["0", "-1", "1.5", "1e2", "abc"]) {
+    assert.equal((await f.request(`?page=${encodeURIComponent(invalid)}`)).status, 400, `page=${invalid}`);
+  }
+
+  const withTitles = await fixture(t, {
+    sessions, details,
+    workProofTitleServices: () => ({
+      sessionQuery: {
+        listSessions: async () => sessions.map((session) => ({ header: { id: session.session_id.replace(/^dsh-/, "") } })),
+      },
+    }),
+  });
+  await withTitles.request("?page=2");
+  const contexts = withTitles.requests.filter((entry) => entry.path.endsWith("/context"));
+  assert.equal(contexts.length, 10, "only the ten missing titles on the requested page use archive context");
+  assert.ok(contexts.every((entry) => {
+    const index = Number(entry.path.match(/dsh-session-(\d+)/)?.[1]);
+    return index >= 4 && index <= 13;
+  }), "the first page's sessions are not title-fetched while viewing page two");
+});
+
+test("a hanging host title lookup is bounded by the same route budget and counts still return", async t => {
+  const sessions = [];
+  const details = {};
+  for (let index = 0; index < 12; index += 1) {
+    const id = `dsh-session-${index}`;
+    sessions.push({ session_id: id, mod_time: `2026-12-24T08:${String(index).padStart(2, "0")}:00Z` });
+    details[id] = { total_message_count: 1, commit_count: 0 };
+  }
+  const f = await fixture(t, {
+    sessions, details, workProofTimeoutMs: 350,
+    workProofTitleServices: () => ({ sessionQuery: { listSessions: async () => new Promise(() => {}) } }),
+  });
+  const started = Date.now();
+  const response = await f.request();
+  assert.equal(response.status, 200);
+  assert.ok(Date.now() - started < 1_200, "the whole route, not only individual fetches, stays bounded");
+  assert.equal(response.body.value.server.state, "ok");
+  assert.equal(response.body.value.sessions.length, 10);
+  assert.ok(response.body.value.sessions.every((row) => row.sessionTitle === null));
+});
+
+test("disconnecting the caller aborts outbound detail requests", async t => {
+  const ids = ["dsh-session-a", "dsh-session-b"];
+  const f = await fixture(t, {
+    sessions: ids.map((session_id) => ({ session_id, mod_time: "2026-12-24T08:00:00Z" })),
+    details: { "dsh-session-a": "hang", "dsh-session-b": "hang" },
+    workProofTimeoutMs: 5_000,
+  });
+  const controller = new AbortController();
+  const pending = f.request("", { signal: controller.signal }).catch((error) => error);
+  for (let attempt = 0; attempt < 50; attempt += 1) {
+    if (f.requests.some((entry) => entry.path.endsWith("/dsh-session-a") || entry.path.endsWith("/dsh-session-b"))) break;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  controller.abort();
+  await pending;
+  for (let attempt = 0; attempt < 50 && f.upstreamClosed() === 0; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.ok(f.upstreamClosed() > 0, "the aborted route cancels its in-flight upstream reads");
 });

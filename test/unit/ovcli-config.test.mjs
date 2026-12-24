@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { loadOvcliConfig, loadOvcliUserKey, saveOvcliConfig } from "../../lib/ovcli-config.js";
+import { loadOvcliConfig, loadOvcliConnection, loadOvcliUserKey, saveOvcliConfig } from "../../lib/ovcli-config.js";
 
 test("loads a valid ovcli.conf without returning the user key plaintext", async () => {
   const directory = await mkdtemp(join(tmpdir(), "ov-manager-"));
@@ -90,4 +90,38 @@ test("rejects an invalid endpoint before writing", async () => {
     () => saveOvcliConfig(configPath, { url: "not-a-url", account: "personal", user: "alice", apiKey: "secret" }),
     /absolute http\(s\) URL/,
   );
+});
+
+test("connection snapshots keep each endpoint paired with its own key through concurrent saves", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "ov-manager-"));
+  const configPath = join(directory, "ovcli.conf");
+  const a = { url: "http://127.0.0.1:8008", apiKey: "key-for-a", account: "acct-a", user: "alice" };
+  const b = { url: "http://127.0.0.1:8009", apiKey: "key-for-b", account: "acct-b", user: "bob" };
+  await saveOvcliConfig(configPath, a);
+  let writing = true;
+  let writes = 0;
+  const seen = [];
+  const writer = (async () => {
+    for (let index = 0; index < 80; index += 1) {
+      await saveOvcliConfig(configPath, index % 2 === 0 ? b : a);
+      writes += 1;
+    }
+    writing = false;
+  })();
+  const readers = Array.from({ length: 4 }, async () => {
+    while (writing || writes < 80) {
+      const result = await loadOvcliConnection(configPath);
+      if (result.kind === "ready") seen.push(result.connection);
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+  });
+  await Promise.all([writer, ...readers]);
+  assert.ok(seen.length > 0);
+  for (const connection of seen) {
+    const expected = connection.url === a.url ? a : b;
+    assert.equal(connection.url, expected.url);
+    assert.equal(connection.apiKey, expected.apiKey, "a key from another revision must never accompany this endpoint");
+    assert.equal(connection.account, expected.account);
+    assert.equal(connection.user, expected.user);
+  }
 });

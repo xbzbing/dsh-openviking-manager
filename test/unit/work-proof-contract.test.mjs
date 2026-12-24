@@ -54,3 +54,16 @@ test("a lookalike observe call outside runStage is not capability evidence", () 
   const decoy = `${withoutObserve}\nfunction elsewhere() { host.observe(ctx, ctx.outcome); }\n`;
   assert.equal(verifyWorkProofSources({ ...files, [FLOW]: decoy }), false);
 });
+
+test("observe must receive the same runStage context and outcome, not lookalike arguments", () => {
+  const otherArgs = flow.replace("host.observe(ctx, ctx.outcome)", "host.observe({}, { recall: {} })");
+  assert.notEqual(otherArgs, flow);
+  assert.equal(verifyWorkProofSources({ ...files, [FLOW]: otherArgs }), false);
+});
+
+test("a recall assignment outside promptSubmit is not evidence for the prompt stage", () => {
+  const without = prompt.replace("ctx.outcome.recall =", "ctx.review.recall =");
+  const decoy = `${without}\nfunction elsewhere(ctx) { ctx.outcome.recall = {}; }\n`;
+  assert.notEqual(without, prompt);
+  assert.equal(verifyWorkProofSources({ ...files, [PROMPT]: decoy }), false);
+});
