@@ -1001,7 +1001,6 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
     )}
     <CommitTuningCard apiPrefix={apiPrefix} fetchFn={fetchFn} t={t} disabled={busy || initializing}
       onReloaded={refreshPreferences} />
-    <WorkProofCard apiPrefix={apiPrefix} fetchFn={fetchFn} t={t} />
     {recallTuning === undefined ? null : (
       <TuningCard
         view={recallTuning}
@@ -1034,5 +1033,6 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
       <div id="ovm-panel-create-user" role="tabpanel" aria-labelledby="ovm-tab-create-user" hidden={activeAdminTab !== "create-user"}><AdminIdentityForm title={t("createUserTitle")} hint={t("createUserHint")} submit={t("createUser")} accountLabel={t("accountId")} userLabel={t("userId")} disabled={busy} accountOptions={adminAccounts} chooseAccountLabel={t("chooseAccount")} noAccountsLabel={t("noAccountsLoaded")} loadAccountsLabel={t("listAccounts")} onLoadAccounts={() => void adminCall("accounts")} defaultAccount={selectedAccount} onSubmit={(accountId, userId) => void adminCall("create-user", { accountId, userId })} /></div>
       <div id="ovm-panel-rotate-user-key" role="tabpanel" aria-labelledby="ovm-tab-rotate-user-key" hidden={activeAdminTab !== "rotate-user-key"}><AdminIdentityForm title={t("regenerateTitle")} hint={t("regenerateHint")} submit={t("regenerateKey")} accountLabel={t("accountId")} userLabel={t("userId")} disabled={busy} defaultAccount={selectedAccount || config.account} defaultUser={selectedUser || config.user} danger onSubmit={(accountId, userId) => void adminCall("rotate-user-key", { accountId, userId })} /></div>
     </div></details></section>
+    <WorkProofCard apiPrefix={apiPrefix} fetchFn={fetchFn} t={t} />
   </main>;
 }

@@ -127,6 +127,7 @@ test("call statistics shows per-session counts, totals and refreshes from real r
     await page.goto(fixture.url);
     const report = card(page);
     await expect(report.getByRole("heading", { name: "Call statistics" })).toBeVisible();
+    await expect(page.locator("main.ovm-shell > section.ovm-card").last()).toHaveClass(/ovm-workProofCard/);
     await expect(report.locator("tbody tr")).toHaveCount(2);
     const tile = (label) => report.locator("dl > div").filter({ hasText: label }).locator("dd");
     await expect(tile("Messages captured")).toHaveText("13");
