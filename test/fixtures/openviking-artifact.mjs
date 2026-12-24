@@ -31,8 +31,23 @@ const ARTIFACTS = {
   "1.0.8": {
     url: "https://registry.npmjs.org/@openviking/dsh-memory-plugin/-/dsh-memory-plugin-1.0.8.tgz",
     integrity: "fpJ2rV8s7mQ9IvyS8KPdTspER/kO3pNYBGhUlhCtIyqXGPlkkb1UJ7840p8b/MaF+kRKM0IE6POiDWnLI8aKSw==",
+    policyService: true,
+  },
+  "1.0.12": {
+    url: "https://registry.npmjs.org/@openviking/dsh-memory-plugin/-/dsh-memory-plugin-1.0.12.tgz",
+    integrity: "1nQUfPJvidacsithU914tKhznhTpb6HJ1v0GmYdzK5ubPwhXQPm4T3zYI91WySnURBjZjf3f3kJijyd0B4iu9A==",
+    policyService: true,
   },
 };
+
+/** Whether an audited artifact ships the public `openvikingMemory` session
+ * policy service. Scenario selection depends on this capability, not on
+ * comparing version strings. */
+export function artifactProvidesPolicyService(version) {
+  const artifact = ARTIFACTS[version];
+  assert.ok(artifact, `no pinned official flow artifact for ${version}`);
+  return artifact.policyService === true;
+}
 
 /** `OPENVIKING_FLOW_TGZ_<version with dots as underscores>` overrides the
  * download for one artifact; the integrity check still applies. */

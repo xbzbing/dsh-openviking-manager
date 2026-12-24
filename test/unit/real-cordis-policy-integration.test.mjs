@@ -14,7 +14,7 @@ for (const [scenario, title] of [
   ["read-replaced", "a replaced host.read makes live off and step full unavailable and rejects PUT without persistence"],
   ["parent-broadcast", "parent off broadcasts native policy and installs fork restrictions and skill guard"],
   ["policy-lifecycle", "manager retirement unregisters its policy resolver and remount rebinds without reviving an old service"],
-  ["read-only", "official 1.0.8 read-only keeps reads, blocks writes, and respects the active-step snapshot"],
+  ["read-only", "official policy read-only keeps reads, blocks writes, and respects the active-step snapshot"],
   ["read-only-policy-conflict", "a wider shared policy override cannot reopen manager read-only writes or tools"],
   ["read-only-to-full", "switching read-only to full keeps the active step read-only and reopens writes after turn end"],
 ]) {

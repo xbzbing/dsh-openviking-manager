@@ -39,7 +39,7 @@ function fakeService() {
   return service;
 }
 
-test("a service without registerPolicyResolver is not a 1.0.8 policy gate", () => {
+test("a service without registerPolicyResolver is not an official policy gate", () => {
   assert.equal(installOfficialPolicyGate(undefined, () => "normal"), undefined);
   assert.equal(installOfficialPolicyGate({}, () => "normal"), undefined);
   assert.equal(installOfficialPolicyGate({ getSessionPolicy: () => "off" }, () => "normal"), undefined);
@@ -130,7 +130,7 @@ test("a resolver failure does not throw through sync", () => {
   assert.equal(service.overrides.size, 0);
 });
 
-test("works with the real 1.0.8 store without clearing another plugin's override", () => {
+test("works with the real official policy store without clearing another plugin's override", () => {
   const store = createSessionPolicyStore({ sessions: new Map() });
   const service = {
     registerPolicyResolver: store.registerPolicyResolver,

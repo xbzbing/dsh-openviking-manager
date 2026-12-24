@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { extractFlowArtifact } from "../fixtures/openviking-artifact.mjs";
+import { artifactProvidesPolicyService, extractFlowArtifact } from "../fixtures/openviking-artifact.mjs";
 
 const runner = fileURLToPath(new URL("../fixtures/openviking-flow-runner.mjs", import.meta.url));
 
@@ -20,8 +20,8 @@ const cases = [
   ["manager-first", "real official + manager apply work in manager-first order through dispose/reapply"],
 ];
 
-for (const version of ["1.0.0", "1.0.1", "1.0.2", "1.0.8"]) {
-  const versionCases = version === "1.0.8"
+for (const version of ["1.0.0", "1.0.1", "1.0.2", "1.0.8", "1.0.12"]) {
+  const versionCases = artifactProvidesPolicyService(version)
     ? [...cases, ["inherited-off", "official policy inheritance tightens an active fork and subagent step when the parent goes off"]]
     : cases;
   for (const [scenario, title] of versionCases) {

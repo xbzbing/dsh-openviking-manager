@@ -302,12 +302,13 @@ async function policyLiveEvents() {
   try {
     loadManager();
     loadOfficial();
+    const policyService = harness.service("openvikingMemory");
     enabled(id, false);
     const disabledStep = await prompt("disabled snapshot before live start");
     assert.equal(disabledStep.messages.length, 1);
     enabled(id, true);
-    if (process.env.OPENVIKING_FLOW_TEST_VERSION === "1.0.8") {
-      assert.equal(harness.service("openvikingMemory").getSessionPolicy(id, agent.session), "normal",
+    if (policyService) {
+      assert.equal(policyService.getSessionPolicy(id, agent.session), "normal",
         "an old disabled step snapshot must not pre-empt live agent/created");
     }
     await harness.serial("agent/created", { agent, source: "new", signal });
@@ -328,8 +329,8 @@ async function policyLiveEvents() {
     const offStep = await prompt("disabled snapshot before dispose");
     assert.equal(offStep.messages.length, 1);
     enabled(id, true);
-    if (process.env.OPENVIKING_FLOW_TEST_VERSION === "1.0.8") {
-      assert.equal(harness.service("openvikingMemory").getSessionPolicy(id, agent.session), "normal",
+    if (policyService) {
+      assert.equal(policyService.getSessionPolicy(id, agent.session), "normal",
         "an old disabled step snapshot must not pre-empt live session/dispose");
     }
     await agent.dispose();
@@ -607,9 +608,9 @@ async function applied(order) {
     if (order === "official-first") { loadOfficial(); loadManager(); }
     else { loadManager(); loadOfficial(); }
     assert.equal(harness.listenerCount("agent/pre-step"), 2);
-    if (process.env.OPENVIKING_FLOW_TEST_VERSION === "1.0.8") {
+    const policyService = harness.service("openvikingMemory");
+    if (policyService) {
       assert.deepEqual(getSessionGateStatus(), { available: true, kind: "policy" });
-      const policyService = harness.service("openvikingMemory");
       assert.equal(typeof policyService.getSessionPolicy, "function");
       assert.equal(policyService.getSessionPolicy(id, agent.session), "normal");
     } else {
@@ -623,8 +624,8 @@ async function applied(order) {
     assert.equal(harness.listenerCount("session/event"), 2);
     enabled(id, false);
     await harness.serial("agent/created", { agent, source: "new", signal });
-    if (process.env.OPENVIKING_FLOW_TEST_VERSION === "1.0.8") {
-      assert.equal(harness.service("openvikingMemory").getSessionPolicy(id, agent.session), "off");
+    if (policyService) {
+      assert.equal(policyService.getSessionPolicy(id, agent.session), "off");
       const native = agent.restrictions.find(entry => entry.filter.deny.includes("mcp__openviking__search"));
       assert.ok(native, "the official off policy installs its native tool restriction");
       assert.equal(native.active, true);
@@ -637,11 +638,11 @@ async function applied(order) {
     assert.equal(disabled.startsRequestSeries, true);
     enabled(id, true);
     const restored = await prompt("first restored apply prompt");
-    if (process.env.OPENVIKING_FLOW_TEST_VERSION === "1.0.8") {
-      assert.equal(harness.service("openvikingMemory").getSessionPolicy(id, agent.session), "normal");
+    if (policyService) {
+      assert.equal(policyService.getSessionPolicy(id, agent.session), "normal");
       const native = agent.restrictions.find(entry => entry.filter.deny.includes("mcp__openviking__search"));
       assert.equal(native.active, false, "the official native restriction is lifted when the manager re-enables the session");
-      mark("official 1.0.8 policy state follows the manager, and its native tool restriction is installed then lifted");
+      mark(`official ${manifest.version} policy state follows the manager, and its native tool restriction is installed then lifted`);
     }
     assert.equal(restored.startsRequestSeries, true);
     assert.equal(restored.messages.length, 3);
@@ -671,14 +672,14 @@ async function applied(order) {
     await officialScope.dispose();
     harness.registry.delete(official);
     assert.equal(host.read, wrapped);
-    if (process.env.OPENVIKING_FLOW_TEST_VERSION === "1.0.8") {
+    if (policyService) {
       assert.deepEqual(getSessionGateStatus(), { available: false, kind: "unavailable", reason: "plugin-unavailable" });
     }
     assert.equal(count("/commit"), 1);
     assert.equal(harness.listenerCount("agent/pre-step"), 1);
     loadOfficial();
     assert.equal(harness.listenerCount("agent/pre-step"), 2);
-    if (process.env.OPENVIKING_FLOW_TEST_VERSION === "1.0.8") {
+    if (policyService) {
       assert.deepEqual(getSessionGateStatus(), { available: true, kind: "policy" });
     }
     const afterReload = await prompt("existing prompt after official reload");

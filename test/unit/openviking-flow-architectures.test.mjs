@@ -15,10 +15,11 @@ import { extractFlowArtifact } from "../fixtures/openviking-artifact.mjs";
  */
 const compatible = { kind: "compatible", contract: "shared-flow-read-v1" };
 const mismatch = { kind: "unavailable", reason: "contract-mismatch" };
+const VERSIONS = ["1.0.0", "1.0.1", "1.0.2", "1.0.8", "1.0.12"];
 
 const root = await realpath(await mkdtemp(join(tmpdir(), "ovm-architectures-")));
 const sources = {};
-for (const version of ["1.0.0", "1.0.1", "1.0.2", "1.0.8"]) {
+for (const version of VERSIONS) {
   const directory = await extractFlowArtifact(root, version);
   sources[version] = {
     directory,
@@ -31,7 +32,7 @@ after(async () => {
   await rm(root, { recursive: true, force: true });
 });
 
-for (const version of ["1.0.0", "1.0.1", "1.0.2", "1.0.8"]) {
+for (const version of VERSIONS) {
   test(`pinned ${version} matches the minimal seam in the source view`, () => {
     assert.deepEqual(verifySharedFlowSources(sources[version].files), compatible);
   });

@@ -112,7 +112,7 @@ function policyService() {
   return service;
 }
 
-test("the installed official 1.0.8 adapter is resolvable; missing peers must fail", () => {
+test("the installed official adapter is resolvable; missing peers must fail", () => {
   assert.equal(resolvedOpenVikingAdapter.kind, "flow");
   assert.equal(typeof resolvedOpenVikingAdapter.host.read, "function");
 });
@@ -480,7 +480,7 @@ test("a policy toggle affects the next pre-step rather than an active step", asy
   }
 });
 
-test("the 1.0.8 policy service receives manager admission and becomes the gate", async () => {
+test("the official policy service receives manager admission and becomes the gate", async () => {
   const id = "apply-policy-service";
   setOpenVikingEnabled(id, true);
   const fixture = createHost();

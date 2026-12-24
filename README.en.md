@@ -79,7 +79,7 @@ These screenshots and the banner are historical illustrations, not a complete vi
 
 | Official architecture | Adapter | Capability |
 | --- | --- | --- |
-| shared-flow 1.0.8+ (real 1.0.8 verified) | Official `openvikingMemory` session policy service + the existing contract as fallback | full / read-only / off; the official native `read-only` keeps reads and blocks write stages and write tools, while native `off` also blocks tools, skills and URI notices |
+| shared-flow 1.0.8+ (real 1.0.8 / 1.0.12 verified) | Official `openvikingMemory` session policy service + the existing contract as fallback | full / read-only / off; the official native `read-only` keeps reads and blocks write stages and write tools, while native `off` also blocks tools, skills and URI notices |
 | shared-flow 1.0.0–1.0.7 and later versions verified by the same contract (real 1.0.0 / 1.0.1 / 1.0.2 verified) | Minimal nonexecuting contract + instance identity | Verified builds support full / off; read-only is not exposed |
 | Other architectures or mismatched artifacts | Refuse admission | Unavailable status, PUT 409 without storing a mode |
 
@@ -91,7 +91,7 @@ For releases without the service (1.0.0–1.0.7, and later releases without that
 
 Startup and end use live admission; prompts, capture and compaction use the active step snapshot, so switching mid-step neither changes admitted work nor revokes old queues. The official flow owns profile construction, hook-state and failed-profile retries; this plugin wraps `read` only on contract-verified releases without the policy service.
 
-Isolated tests use the real official flow/entry and temporary state directories, with SHA-512 verified 1.0.0 / 1.0.1 / 1.0.2 / 1.0.8; a green run does not mean the current profile has been upgraded. See [ADR-0001](docs/decisions/0001-openviking-memory-cost-controls.md) for the rationale.
+Isolated tests use the real official flow/entry and temporary state directories, with SHA-512 verified 1.0.0 / 1.0.1 / 1.0.2 / 1.0.8 / 1.0.12; a green run does not mean the current profile has been upgraded. See [ADR-0001](docs/decisions/0001-openviking-memory-cost-controls.md) for the rationale.
 
 ## Security boundaries
 
@@ -107,7 +107,7 @@ Isolated tests use the real official flow/entry and temporary state directories,
 - Node.js `>= 24.9.0`
 - DSH `>= 0.2.2-rc.5` (no upper bound)
 - A reachable OpenViking service
-- Official `@openviking/dsh-memory-plugin`: supports 1.0.0+; 1.0.8+ is integrated through its `openvikingMemory` policy service, and earlier shared-flow candidates are selected by architecture contract, not a patch-version list. Isolated baselines cover SHA-512-verified `1.0.0`, `1.0.1`, `1.0.2`, `1.0.8`. 0.5.x is no longer supported. The official plugin's own DSH requirements still apply.
+- Official `@openviking/dsh-memory-plugin`: supports 1.0.0+; 1.0.8+ is integrated through its `openvikingMemory` policy service, and earlier shared-flow candidates are selected by architecture contract, not a patch-version list. Isolated baselines cover SHA-512-verified `1.0.0`, `1.0.1`, `1.0.2`, `1.0.8`, `1.0.12`. 0.5.x is no longer supported. The official plugin's own DSH requirements still apply.
 
 ## Development
 
