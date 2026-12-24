@@ -4,7 +4,7 @@ import { isAbsolute, resolve as resolvePath } from "node:path";
 import type { WebRoute } from "@deepseek-ai/dsh-host-webserver";
 import { resolveOpenVikingPaths } from "./openviking-paths.js";
 import { credentialIsLocalRootKey, discoverLocalOpenViking, readOvconfDshSection } from "./local-discovery.js";
-import { loadOvcliConfig, loadOvcliUserKey, readOvcliObject, repairOvcliPermissions, saveOvcliConfig } from "./ovcli-config.js";
+import { loadOvcliConfig, loadOvcliConnection, readOvcliObject, repairOvcliPermissions, saveOvcliConfig } from "./ovcli-config.js";
 import {
   normalizeRecallScope,
   recallScopeView,
@@ -29,7 +29,7 @@ import {
 } from "./recall-tuning.js";
 import { parseRecallTuningPatch, saveRecallTuning } from "./recall-tuning-persistence.js";
 import type { RestartResult } from "./openviking-restart.js";
-import { probeOpenViking } from "./openviking-client.js";
+import { probeOpenViking, type OpenVikingConnection } from "./openviking-client.js";
 import { createAccount, createUser, listAccounts, listUsers, rotateUserKey } from "./openviking-admin.js";
 import { isSessionOpenVikingEnabled, normalizeSessionId, setOpenVikingEnabled } from "./session-toggle.js";
 import { getSessionGateStatus, type SessionGateStatus } from "./session-gate-status.js";
@@ -50,6 +50,14 @@ import {
   saveUiPreferences,
   type UiPreferences,
 } from "./ui-preferences.js";
+import { resolveWorkProofPath, type WorkProofStore } from "./work-proof-store.js";
+import {
+  parseWorkProofLimit,
+  parseWorkProofPage,
+  MAX_WORK_PROOF_LIMIT,
+} from "./work-proof-server.js";
+import { buildWorkProofView } from "./work-proof-service.js";
+import type { WorkProofTitleServices } from "./work-proof-titles.js";
 
 export const MANAGER_API_PREFIX = "/plugins/dsh-openviking-manager/api";
 /** Sent when an admin operation is attempted before an OpenViking endpoint is saved. */
@@ -152,6 +160,26 @@ export interface ManagerApiOptions {
    * rebinding page reach these routes with the browser's same-origin
    * privileges and read the masked key / write the endpoint. */
   allowedHosts?: string[];
+  /** In-process recall counters written by the official-flow observer.
+   * Without it the route reads the manager-owned ledger file (standalone and
+   * isolated route tests). */
+  workProofStore?: Pick<WorkProofStore, "snapshot" | "ledgerState">;
+  /** Override the ledger path; defaults to
+   * `$DSH_HOME/plugin-data/dsh-openviking-manager/work-proof.json`. */
+  workProofPath?: string;
+  /** Total request budget shared by server reads, titles and archive names. */
+  workProofTimeoutMs?: number;
+  /** Whether the confirmed official flow is attached to the running plugin
+   * and exposes the recall observer. A callback lets the host re-check the
+   * live gate identity on every report. Only a confirmed miss marks recall
+   * counts unavailable. */
+  workProofRecallAvailable?: boolean | (() => boolean);
+  /** DSH's session services for resolving display titles. Absent in
+   * standalone fixtures; the report then shows an untitled label. */
+  workProofTitleServices?: () => WorkProofTitleServices;
+  /** Connection resolved by the official plugin (including env and host input),
+   * used for reads and source identity without re-reading ovcli.conf. */
+  workProofConnection?: () => OpenVikingConnection | undefined | Promise<OpenVikingConnection | undefined>;
 }
 
 /** Resolve the two config paths this manager operates on. An explicitly
@@ -273,6 +301,7 @@ export function makeManagerRoutes(options: ManagerApiOptions = {}): WebRoute[] {
   ]);
   const { ovcliPath, ovconfPath } = resolvePaths(options, env);
   const preferencesPath = options.preferencesPath ?? resolveUiPreferencesPath(env);
+  const workProofPath = options.workProofPath ?? resolveWorkProofPath(env);
   const workspaceValuesFor = (project: MemoryProject): WorkspaceKnobValues => {
     return project.resolvedWorkspace ?? {};
   };
@@ -287,11 +316,11 @@ export function makeManagerRoutes(options: ManagerApiOptions = {}): WebRoute[] {
    * is passed in explicitly — ovcli.conf, ov.conf's legacy `dsh` section, the
    * env — so a test with injected paths never resolves the real user files. */
   const readProject = async (cwd: string): Promise<MemoryProject> => {
-    const [ovcli, ovconfDsh, userKey] = await Promise.all([
+    const [ovcli, ovconfDsh] = await Promise.all([
       readOvcliObject(ovcliPath),
       readOvconfDshSection(ovconfPath),
-      loadOvcliUserKey(ovcliPath),
     ]);
+    const userKey = typeof ovcli.api_key === "string" ? ovcli.api_key : "";
     const context = options.commitContext?.();
     const officialPackageDir = context?.officialPackageDir ?? options.officialPackageDir;
     // The schema may be read from the installed package even when no official
@@ -475,20 +504,17 @@ export function makeManagerRoutes(options: ManagerApiOptions = {}): WebRoute[] {
           return;
         }
         try {
-          const current = await loadOvcliConfig(ovcliPath);
+          const body = await readJson(req);
+          const current = await loadOvcliConnection(ovcliPath);
           if (current.kind !== "ready") {
             writeJson(res, 409, { ok: false, error: "A valid ovcli.conf is required before connection verification" });
             return;
           }
-          const body = await readJson(req);
           const suppliedKey = stringAt(body, "apiKey");
-          const apiKey = suppliedKey === undefined || suppliedKey === "" ? await loadOvcliUserKey(ovcliPath) : suppliedKey;
-          const probe = await probeOpenViking({
-            url: current.config.url,
-            apiKey,
-            account: current.config.account,
-            user: current.config.user,
-          });
+          const connection = suppliedKey === undefined || suppliedKey === ""
+            ? current.connection
+            : { ...current.connection, apiKey: suppliedKey };
+          const probe = await probeOpenViking(connection);
           writeJson(res, 200, { ok: true, value: probe });
         } catch (error) {
           writeJson(res, 400, { ok: false, error: error instanceof Error ? error.message : "Unable to verify OpenViking connection" });
@@ -917,6 +943,57 @@ export function makeManagerRoutes(options: ManagerApiOptions = {}): WebRoute[] {
           const { error: _privateError, ...safeResult } = result;
           writeJson(res, 200, { ok: true, value: safeResult });
         } catch { writeJson(res, 500, { ok: false, error: "Unable to restart the official memory plugin" }); }
+      },
+    },
+    {
+      kind: "exact",
+      path: `${MANAGER_API_PREFIX}/work-proof`,
+      handler: async (req, res) => {
+        if (rejectCrossOrigin(req, res, allowedHosts)) return;
+        if (req.method !== "GET") {
+          writeJson(res, 405, { error: "method not allowed" });
+          return;
+        }
+        try {
+          const url = new URL(req.url ?? "/", "http://localhost");
+          const limit = parseWorkProofLimit(url.searchParams.get("limit"));
+          if (limit === undefined) {
+            writeJson(res, 400, { ok: false, error: `limit must be an integer from 1 to ${MAX_WORK_PROOF_LIMIT}` });
+            return;
+          }
+          const page = parseWorkProofPage(url.searchParams.get("page"));
+          if (page === undefined) {
+            writeJson(res, 400, { ok: false, error: "page must be a positive integer" });
+            return;
+          }
+          const controller = new AbortController();
+          const abort = (): void => {
+            if (!res.writableEnded) controller.abort();
+          };
+          res.on("close", abort);
+          req.on("aborted", abort);
+          let value: Awaited<ReturnType<typeof buildWorkProofView>>;
+          try {
+            value = await buildWorkProofView({
+              ovcliPath,
+              workProofPath,
+              timeoutMs: options.workProofTimeoutMs,
+              store: options.workProofStore,
+              recallAvailable: options.workProofRecallAvailable,
+              titleServices: options.workProofTitleServices,
+              connection: options.workProofConnection,
+            }, { limit, page, signal: controller.signal });
+          } finally {
+            res.off("close", abort);
+            req.off("aborted", abort);
+          }
+          if (res.destroyed || res.writableEnded) return;
+          writeJson(res, 200, { ok: true, value });
+        } catch {
+          if (!res.destroyed && !res.headersSent) {
+            writeJson(res, 500, { ok: false, error: "Unable to build the work-proof report" });
+          }
+        }
       },
     },
   ];

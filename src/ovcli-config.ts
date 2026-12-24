@@ -9,6 +9,20 @@ export interface OvcliConfigView {
   apiKeyMasked: string;
 }
 
+/** Server-only connection fields. Never return this shape from an API route. */
+export interface OvcliConnectionSnapshot {
+  url: string;
+  apiKey: string;
+  account: string;
+  user: string;
+}
+
+export type OvcliConnectionLoadResult =
+  | { kind: "missing" }
+  | { kind: "invalid-json"; message: string }
+  | { kind: "invalid-shape"; message: string }
+  | { kind: "ready"; connection: OvcliConnectionSnapshot; permissionWarning: boolean };
+
 export type OvcliLoadResult =
   | { kind: "missing"; config: OvcliConfigView }
   | { kind: "invalid-json"; message: string; config: OvcliConfigView }
@@ -99,12 +113,16 @@ export async function loadOvcliUserKey(path: string): Promise<string> {
   return asString(stored.api_key);
 }
 
-export async function loadOvcliConfig(path: string): Promise<OvcliLoadResult> {
+async function readOvcliFile(path: string): Promise<
+  | { kind: "missing" }
+  | { kind: "invalid-json" | "invalid-shape"; message: string }
+  | { kind: "ready"; value: Record<string, unknown>; permissionWarning: boolean }
+> {
   let raw: string;
   try {
     raw = await readFile(path, "utf8");
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { kind: "missing", config: EMPTY_CONFIG };
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { kind: "missing" };
     throw error;
   }
 
@@ -112,14 +130,41 @@ export async function loadOvcliConfig(path: string): Promise<OvcliLoadResult> {
   try {
     parsed = JSON.parse(raw);
   } catch {
-    return { kind: "invalid-json", message: "ovcli.conf is not valid JSON", config: EMPTY_CONFIG };
+    return { kind: "invalid-json", message: "ovcli.conf is not valid JSON" };
   }
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-    return { kind: "invalid-shape", message: "ovcli.conf must contain a JSON object", config: EMPTY_CONFIG };
+    return { kind: "invalid-shape", message: "ovcli.conf must contain a JSON object" };
   }
 
   const info = await stat(path);
-  return { kind: "ready", config: viewOf(parsed as Record<string, unknown>), permissionWarning: isUnsafeMode(info.mode) };
+  return { kind: "ready", value: parsed as Record<string, unknown>, permissionWarning: isUnsafeMode(info.mode) };
+}
+
+/** Read the endpoint, identity and user key from one file snapshot. Callers
+ * that make outbound requests must use this result as a unit; a later save
+ * must never be able to pair a new key with an older endpoint. */
+export async function loadOvcliConnection(path: string): Promise<OvcliConnectionLoadResult> {
+  const snapshot = await readOvcliFile(path);
+  if (snapshot.kind !== "ready") return snapshot;
+  const value = snapshot.value;
+  return {
+    kind: "ready",
+    connection: {
+      url: asString(value.url) || EMPTY_CONFIG.url,
+      apiKey: asString(value.api_key),
+      account: asString(value.account) || asString(value.account_id),
+      user: asString(value.user) || asString(value.user_id),
+    },
+    permissionWarning: snapshot.permissionWarning,
+  };
+}
+
+export async function loadOvcliConfig(path: string): Promise<OvcliLoadResult> {
+  const snapshot = await readOvcliFile(path);
+  if (snapshot.kind !== "ready") {
+    return { ...snapshot, config: EMPTY_CONFIG };
+  }
+  return { kind: "ready", config: viewOf(snapshot.value), permissionWarning: snapshot.permissionWarning };
 }
 
 /** The origin a stored URL points at, or undefined when it is not a URL. A

@@ -6,6 +6,7 @@ import { WorkspaceCard, type WorkspacesView } from "./workspace-card.js";
 import { PeerIdCard, type PeerIdView } from "./peer-id-card.js";
 import { IsolationCard, type RecallScopeView } from "./isolation-card.js";
 import { CommitTuningCard } from "./commit-tuning-card.js";
+import { WorkProofCard } from "./work-proof-card.js";
 import { AdminIdentityForm } from "./admin-identity-form.js";
 import { InputPillCard } from "./input-pill-card.js";
 import { ManagerHeader, type VersionView } from "./manager-header.js";
@@ -1032,5 +1033,6 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
       <div id="ovm-panel-create-user" role="tabpanel" aria-labelledby="ovm-tab-create-user" hidden={activeAdminTab !== "create-user"}><AdminIdentityForm title={t("createUserTitle")} hint={t("createUserHint")} submit={t("createUser")} accountLabel={t("accountId")} userLabel={t("userId")} disabled={busy} accountOptions={adminAccounts} chooseAccountLabel={t("chooseAccount")} noAccountsLabel={t("noAccountsLoaded")} loadAccountsLabel={t("listAccounts")} onLoadAccounts={() => void adminCall("accounts")} defaultAccount={selectedAccount} onSubmit={(accountId, userId) => void adminCall("create-user", { accountId, userId })} /></div>
       <div id="ovm-panel-rotate-user-key" role="tabpanel" aria-labelledby="ovm-tab-rotate-user-key" hidden={activeAdminTab !== "rotate-user-key"}><AdminIdentityForm title={t("regenerateTitle")} hint={t("regenerateHint")} submit={t("regenerateKey")} accountLabel={t("accountId")} userLabel={t("userId")} disabled={busy} defaultAccount={selectedAccount || config.account} defaultUser={selectedUser || config.user} danger onSubmit={(accountId, userId) => void adminCall("rotate-user-key", { accountId, userId })} /></div>
     </div></details></section>
+    <WorkProofCard apiPrefix={apiPrefix} fetchFn={fetchFn} t={t} />
   </main>;
 }

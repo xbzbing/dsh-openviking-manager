@@ -41,7 +41,9 @@ function endpoint(base: string, path: string): string {
   return `${base.replace(/\/$/, "")}${path}`;
 }
 
-function headers(connection: OpenVikingConnection): Record<string, string> {
+/** Data-plane request headers for the configured identity. No header is sent
+ * without a stored key: trusted mode would read them as an identity claim. */
+export function openVikingHeaders(connection: OpenVikingConnection): Record<string, string> {
   if (connection.apiKey === "") return {};
   return {
     Authorization: `Bearer ${connection.apiKey}`,
@@ -170,7 +172,7 @@ export async function probeOpenViking(connection: OpenVikingConnection, fetchFn:
     return withVersion(probeResult({ reachable: true, ready, keyMissing: true }), version);
   }
 
-  const status = await probeRequest(fetchFn, endpoint(connection.url, "/api/v1/system/status"), budget, requestTimeoutMs, headers(connection));
+  const status = await probeRequest(fetchFn, endpoint(connection.url, "/api/v1/system/status"), budget, requestTimeoutMs, openVikingHeaders(connection));
   if (status === undefined) {
     return withVersion(probeResult({ reachable: true, ready, keyRejected }), version);
   }

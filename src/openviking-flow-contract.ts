@@ -198,6 +198,94 @@ function verifyFlow(source: string | undefined): void {
   }
 }
 
+const PROMPT = "shared/flow/prompt.mjs";
+
+/** Files read by the non-blocking work-proof capability probe. Deliberately
+ * separate from FLOW_CONTRACT_FILES: a missing recall observation point must
+ * only hide recall statistics, never take the session gate down with it. */
+export const WORK_PROOF_CONTRACT_FILES = Object.freeze([FLOW, PROMPT]);
+
+function callsHostObserve(run: Ast): boolean {
+  const hostName = run.params?.[0]?.type === "Identifier" ? run.params[0].name as string : undefined;
+  if (hostName === undefined) return false;
+  let found = false;
+  walk(run, (node) => {
+    if (node.type === "CallExpression" && node.callee?.type === "MemberExpression" && !node.callee.computed
+      && node.callee.object?.type === "Identifier" && node.callee.object.name === hostName
+      && node.callee.property?.type === "Identifier" && node.callee.property.name === "observe"
+      && node.arguments?.length >= 2
+      && node.arguments[0]?.type === "Identifier" && node.arguments[0].name === "ctx"
+      && node.arguments[1]?.type === "MemberExpression" && !node.arguments[1].computed
+      && node.arguments[1].object?.type === "Identifier" && node.arguments[1].object.name === "ctx"
+      && node.arguments[1].property?.name === "outcome") found = true;
+  }, []);
+  if (!found) return false;
+  let bound = false;
+  walk(run, (node) => {
+    if (node.type !== "VariableDeclarator" || node.id?.type !== "Identifier" || node.id.name !== "ctx"
+      || node.init?.type !== "ObjectExpression") return;
+    const keys = new Set((node.init.properties ?? []).map((property: Ast) =>
+      property.key?.name ?? property.key?.value));
+    if (keys.has("outcome") && keys.has("cfg")) bound = true;
+  }, []);
+  return bound;
+}
+
+function assignsRecallOutcome(tree: Ast): boolean {
+  let prompt: Ast;
+  try {
+    prompt = moduleDeclaration(tree, "promptSubmit");
+  } catch {
+    return false;
+  }
+  if (!isFunction(prompt)) return false;
+  const contextName = prompt.params?.[0]?.type === "Identifier" ? prompt.params[0].name as string : undefined;
+  if (contextName === undefined) return false;
+  let found = false;
+  walk(prompt, (node) => {
+    if (node.type !== "AssignmentExpression" || node.left?.type !== "MemberExpression" || node.left.computed) return;
+    if (node.left.property?.name !== "recall" || node.left.object?.type !== "MemberExpression" || node.left.object.computed) return;
+    if (node.left.object.property?.name === "outcome"
+      && node.left.object.object?.type === "Identifier"
+      && node.left.object.object.name === contextName) found = true;
+  }, []);
+  return found;
+}
+
+/** Non-executing capability probe for the work-proof observer: the shared
+ * flow must call `host.observe(...)` inside `runStage` and the prompt stage
+ * must write `outcome.recall`. Only tell whether recall counting can work;
+ * the session gate never consults this result. */
+export function verifyWorkProofSources(files: Record<string, string | undefined>): boolean {
+  try {
+    const flow = files[FLOW];
+    const prompt = files[PROMPT];
+    if (flow === undefined || prompt === undefined) return false;
+    const run = moduleDeclaration(parseModule(flow), "runStage");
+    if (!isFunction(run)) return false;
+    return callsHostObserve(run) && assignsRecallOutcome(parseModule(prompt));
+  } catch {
+    return false;
+  }
+}
+
+/** Bounded file read for `verifyWorkProofSources`; never evaluates JS. */
+export function verifyWorkProofContract(entry: string): boolean {
+  try {
+    const files: Record<string, string | undefined> = {};
+    let size = 0;
+    for (const file of WORK_PROOF_CONTRACT_FILES) {
+      const url = new URL(file, entry);
+      const bytes = statSync(url).size;
+      if (bytes > 1_000_000 || (size += bytes) > 2_000_000) return false;
+      files[file] = readFileSync(url, "utf8");
+    }
+    return verifyWorkProofSources(files);
+  } catch {
+    return false;
+  }
+}
+
 /** Nonexecuting package verification; no official import happens on failure. */
 export function verifySharedFlowContract(entry: string): ContractResult {
   const files: Record<string, string> = {};

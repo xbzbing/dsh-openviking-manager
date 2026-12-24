@@ -11,7 +11,7 @@ import { stripOpenVikingInjectedMessages } from "./ov-prestep.js";
 import { openVikingReadOnlyToolDenialReason, openVikingToolDenialReason } from "./ov-tool-guard.js";
 import { installOpenVikingSessionGate, resolvedOpenVikingAdapter } from "./openviking-gate.js";
 import { restartOfficialOpenViking, type RegistryLike } from "./openviking-restart.js";
-import { registerSessionGateStatus } from "./session-gate-status.js";
+import { getSessionGateStatus, registerSessionGateStatus } from "./session-gate-status.js";
 import {
   installOfficialPolicyGate,
   findAuditedPolicyFiber,
@@ -30,6 +30,10 @@ import { sharedFlowPolicy, type FlowPolicy } from "./openviking-flow-gate.js";
 import { officialConfigBinding } from "./openviking-config-bindings.js";
 import { loadSessionModesSync, saveSessionMode } from "./session-mode-preferences.js";
 import type { MemoryAdmission, MemoryMode } from "./session-admission.js";
+import { WorkProofStore, resolveWorkProofPath } from "./work-proof-store.js";
+import { installWorkProofObserver, type WorkProofObserverHandle } from "./work-proof-observer.js";
+import { workProofTitleServicesOf } from "./work-proof-titles.js";
+import { resolveWorkProofOfficialConnection } from "./work-proof-connection.js";
 
 export const name = "openviking-manager";
 export const inject = ["webServer", "tools"];
@@ -156,6 +160,13 @@ function rememberAgentsOf(host: HostContext): McpToolAgent[] {
 export function apply(ctx: Context): void {
   const host = ctx as unknown as HostContext;
   const preferencesPath = resolveUiPreferencesPath();
+  // Counters only: the observer records recall outcomes as the official flow
+  // runs; message and commit totals come from the server when the report is
+  // read. No prompt or message text ever enters this file.
+  const workProof = new WorkProofStore(resolveWorkProofPath(), {
+    onError: (error) => host.logger?.warn?.("openviking-manager: could not persist work-proof counters", error),
+  });
+  host.effect(() => () => workProof.dispose(), "openviking-manager: flush work-proof counters");
   // Read once before the admission registry exists: a malformed or missing
   // file falls back to the defaults, which keep every session full until the
   // user picks a per-session mode.
@@ -210,6 +221,38 @@ export function apply(ctx: Context): void {
       return active.length === 1 ? active[0] : undefined;
     } catch { return undefined; }
   };
+  let workProofObserver: WorkProofObserverHandle | undefined;
+  const officialHostContext = () => {
+    const fiber = activeOfficialFiber();
+    if (!officialConfigBinding?.plugin || !fiber) return undefined;
+    // Cordis keeps the raw entry config, so an official plugin mounted from
+    // its bundle patch without a `config:` block has `config === undefined`.
+    // Emptiness is not absence: that host layer simply overrides nothing.
+    const input = fiber.config ?? {};
+    if (typeof input !== "object" || input === null || Array.isArray(input)) return undefined;
+    return {
+      input: input as Record<string, unknown>,
+      officialPackageDir: officialConfigBinding.officialPackageDir,
+      cwd: process.cwd(),
+    };
+  };
+  host.effect(() => {
+    if (resolvedOpenVikingAdapter.kind !== "flow" || !resolvedOpenVikingAdapter.workProof) return;
+    try {
+      const handle = installWorkProofObserver(resolvedOpenVikingAdapter.host, workProof, {
+        // Only the one active official fiber may attribute its generated recall
+        // contexts to this manager. A declared-but-pending fiber is not enough.
+        isActive: () => activeOfficialFiber() !== undefined,
+      });
+      workProofObserver = handle;
+      return () => {
+        if (workProofObserver === handle) workProofObserver = undefined;
+        handle.dispose();
+      };
+    } catch (error) {
+      host.logger?.warn?.("openviking-manager: could not install the work-proof observer", error);
+    }
+  }, "openviking-manager: observe official flow outcomes");
   // Official 1.0.8 added a public per-session policy service. When it is
   // present the manager supplies the choice through its resolver and asks the
   // official store to re-evaluate live agents after a decision changes. The
@@ -358,21 +401,22 @@ export function apply(ctx: Context): void {
       workspacePaths: () => workspacePathsOf(host),
       allowedHosts: allowedHostsOf(host),
       preferencesPath,
-      officialPackageDir: officialConfigBinding?.officialPackageDir,
-      commitContext: () => {
-        const fiber = activeOfficialFiber();
-        if (!officialConfigBinding?.plugin || !fiber) return undefined;
-        // Cordis keeps the raw entry config, so an official plugin mounted from
-        // its bundle patch without a `config:` block has `config === undefined`.
-        // Emptiness is not absence: that host layer simply overrides nothing.
-        const input = fiber.config ?? {};
-        if (typeof input !== "object" || input === null || Array.isArray(input)) return undefined;
-        return {
-          input: input as Record<string, unknown>,
-          officialPackageDir: officialConfigBinding.officialPackageDir,
-          cwd: process.cwd(),
-        };
+      workProofStore: workProof,
+      workProofTitleServices: () => workProofTitleServicesOf(host),
+      workProofConnection: async () => {
+        const live = officialHostContext();
+        if (!live || !officialConfigBinding?.entry) return undefined;
+        // Resolve on every read: Cordis restarts a fiber in place, so object
+        // identity or a cached connection cannot prove which config is active.
+        const fresh = await resolveWorkProofOfficialConnection(officialConfigBinding.entry, live.input, live.cwd);
+        return fresh === null ? undefined : fresh;
       },
+      workProofRecallAvailable: () => resolvedOpenVikingAdapter.kind === "flow"
+        && resolvedOpenVikingAdapter.workProof === true
+        && workProofObserver?.isInstalled() === true
+        && activeOfficialFiber() !== undefined,
+      officialPackageDir: officialConfigBinding?.officialPackageDir,
+      commitContext: officialHostContext,
       sessionAdmission: {
         get: id => policyFor(id, "agent/created"),
         requestedMode: id => admission.requestedMode(id),
