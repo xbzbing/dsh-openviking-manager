@@ -7,6 +7,28 @@ export const managerCss = `
 .ovm-verifyVersion{flex:0 0 auto;align-self:center;border:1px solid var(--dsw-alias-border-l2,#dce1e6);border-radius:999px;background:var(--dsw-alias-bg-layer-1,#f6f8fa);color:#2f6f5e;font-size:11px;font-weight:600;padding:2px 8px;line-height:1.5;white-space:nowrap}
 `;
 
+export const workProofCss = `
+.ovm-workProofHead{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px}
+.ovm-workProofHead h2{margin:0}
+.ovm-workProofHead button{flex:0 0 auto;border:1px solid #1f4038;border-radius:7px;background:transparent;color:#1f4038;padding:7px 12px;font:inherit;font-size:13px;cursor:pointer}
+.ovm-workProofHead button:disabled{opacity:.55;cursor:default}
+.ovm-workProofTotals{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:10px;margin:14px 0 10px}
+.ovm-workProofTotals>div{border:1px solid var(--dsw-alias-border-l2,#dce1e6);border-radius:8px;padding:10px 12px;background:var(--dsw-alias-bg-layer-1,#f6f8fa)}
+.ovm-workProofTotals dt{font-size:12px;color:var(--dsw-alias-label-tertiary,#77818b);line-height:1.4}
+.ovm-workProofTotals dd{margin:4px 0 0;font-size:22px;font-weight:600;font-variant-numeric:tabular-nums;line-height:1.25}
+.ovm-workProofTableWrap{overflow-x:auto;margin-top:12px;border:1px solid var(--dsw-alias-border-l2,#dce1e6);border-radius:8px}
+.ovm-workProofTable{width:100%;border-collapse:collapse;font-size:13px}
+.ovm-workProofTable caption{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+.ovm-workProofTable th,.ovm-workProofTable td{padding:8px 10px;text-align:left;border-bottom:1px solid var(--dsw-alias-border-l2,#dce1e6);vertical-align:top}
+.ovm-workProofTable thead th{font-size:12px;font-weight:600;color:var(--dsw-alias-label-secondary,#59636e);white-space:nowrap}
+.ovm-workProofTable tbody tr:last-child th,.ovm-workProofTable tbody tr:last-child td{border-bottom:0}
+.ovm-workProofTable tbody th{font-weight:500}
+.ovm-workProofTable code{font-size:12px;word-break:break-all}
+.ovm-workProofTable td{font-variant-numeric:tabular-nums;white-space:nowrap}
+.ovm-workProofNote{display:block;font-size:11px;color:var(--dsw-alias-label-tertiary,#77818b);white-space:normal}
+.ovm-workProofWarning{margin:10px 0 0;display:block}
+`;
+
 export const toggleCss = `
 .ovm-ovToggleControls{display:inline-flex;align-items:center;gap:4px;max-width:100%}.ovm-ovToggleChevron{flex:0 0 auto;color:var(--dsw-alias-label-tertiary,#77818b)}.ovm-ovToggle[aria-expanded="true"]{background:var(--dsw-alias-bg-layer-2,#fff);color:var(--dsw-alias-label-primary,#202124)}
 @media(max-width:560px){.ovm-ovToggleChevron{display:none}}
@@ -21,6 +43,6 @@ export function installManagerStyles(): void {
   if (typeof document === "undefined" || document.querySelector("style[data-plugin='dsh-openviking-manager']") !== null) return;
   const tag = document.createElement("style");
   tag.dataset.plugin = "dsh-openviking-manager";
-  tag.textContent = `${managerCss}\n${toggleCss}`;
+  tag.textContent = `${managerCss}\n${workProofCss}\n${toggleCss}`;
   document.head.appendChild(tag);
 }

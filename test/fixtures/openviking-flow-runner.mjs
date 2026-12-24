@@ -716,6 +716,65 @@ async function applied(order) {
   }
 }
 
+// Real official flow + real manager, driven through the Cordis-shaped harness.
+// Proves the work-proof ledger is fed by the official observer outcomes
+// (not merely by direct unit calls) and survives a manager re-apply.
+async function workProof() {
+  const harness = createCordisHarness();
+  let officialScope;
+  let managerScope;
+  const loadOfficial = () => {
+    officialScope = harness.scope();
+    harness.registry.set(official, { name: official.name, fibers: new Set([officialScope.fiber]) });
+    official.apply(officialScope.ctx, input);
+  };
+  const loadManager = () => { managerScope = harness.scope(); manager.apply(managerScope.ctx); };
+  const id = "work-proof-session";
+  const signal = new AbortController().signal;
+  const agent = harness.createAgent(id);
+  let turn = 0;
+  const prompt = value => harness.waterfall("agent/pre-step", { agent, signal, turn: ++turn, step: 1 }, {
+    kind: "enter", messages: [user(value)],
+  });
+  const flush = () => harness.serial("session/flush", agent.session);
+  const ledgerFile = join(process.env.DSH_HOME, "plugin-data", "dsh-openviking-manager", "work-proof.json");
+  const readLedger = async () => JSON.parse(await readFile(ledgerFile, "utf8"));
+  try {
+    const { verifyWorkProofContract } = await import("../../lib/openviking-flow-contract.js");
+    assert.equal(verifyWorkProofContract(entry), true, "the capability probe admits this official flow");
+    assert.equal(host.observe, undefined, "official host starts without an observer");
+    loadManager();
+    assert.equal(typeof host.observe, "function", "manager installs its flow observer");
+    loadOfficial();
+    const first = await prompt("work proof first prompt");
+    assert.match(text(first.messages.at(-1)), /RECALL_SENTINEL/);
+    await prompt("work proof second prompt");
+    await harness.serial("session/event", agent.session, { type: "user/message", time: 1000, data: user("captured for work proof") });
+    await flush();
+    await agent.dispose();
+    await managerScope.dispose();
+    assert.equal(host.observe, undefined, "manager disposal restores the host observer slot");
+    const ledger = await readLedger();
+    const row = ledger.sessions.find((session) => session.sessionId === `dsh-${id}`);
+    assert.ok(row, "ledger records the real official session id");
+    assert.equal(row.recallHits, 2);
+    assert.equal(row.recallMisses, 0);
+    assert.equal(row.recallErrors, 0);
+    mark("real official prompt outcomes feed the manager work-proof ledger and disposal flushes it");
+    loadManager();
+    await prompt("work proof prompt after manager reload");
+    await managerScope.dispose();
+    const after = await readLedger();
+    const reloaded = after.sessions.find((session) => session.sessionId === `dsh-${id}`);
+    assert.equal(reloaded.recallHits, 3, "reload keeps earlier counts and appends new observations");
+    mark("manager reload reloads the ledger and keeps counting");
+  } finally {
+    enabled(id, true); finish(id);
+    await agent.dispose();
+    await harness.dispose();
+  }
+}
+
 try {
   if (scenario === "lifecycle") await lifecycle();
   else if (scenario === "capture") await captures();
@@ -723,6 +782,7 @@ try {
   else if (scenario === "live-events") await policyLiveEvents();
   else if (scenario === "inherited-off") await inheritedOff();
   else if (scenario === "official-first" || scenario === "manager-first") await applied(scenario);
+  else if (scenario === "work-proof") await workProof();
   else throw new Error(`unknown integration scenario: ${scenario}`);
   assert.deepEqual(forbidden, [], "unexpected outbound requests must fail, including errors swallowed by official flow");
   assert.deepEqual(unknown, [], "mock must fail on every unrecognized request");

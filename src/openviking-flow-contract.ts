@@ -198,6 +198,67 @@ function verifyFlow(source: string | undefined): void {
   }
 }
 
+const PROMPT = "shared/flow/prompt.mjs";
+
+/** Files read by the non-blocking work-proof capability probe. Deliberately
+ * separate from FLOW_CONTRACT_FILES: a missing recall observation point must
+ * only hide recall statistics, never take the session gate down with it. */
+export const WORK_PROOF_CONTRACT_FILES = Object.freeze([FLOW, PROMPT]);
+
+function callsHostObserve(run: Ast): boolean {
+  let found = false;
+  walk(run, (node) => {
+    if (node.type === "CallExpression" && node.callee?.type === "MemberExpression" && !node.callee.computed
+      && node.callee.object?.type === "Identifier" && node.callee.object.name === "host"
+      && node.callee.property?.type === "Identifier" && node.callee.property.name === "observe") found = true;
+  }, []);
+  return found;
+}
+
+function assignsRecallOutcome(tree: Ast): boolean {
+  let found = false;
+  walk(tree, (node) => {
+    if (node.type !== "AssignmentExpression" || node.left?.type !== "MemberExpression" || node.left.computed) return;
+    if (node.left.property?.name !== "recall" || node.left.object?.type !== "MemberExpression") return;
+    if (!node.left.object.computed && node.left.object.property?.name === "outcome") found = true;
+  }, []);
+  return found;
+}
+
+/** Non-executing capability probe for the work-proof observer: the shared
+ * flow must call `host.observe(...)` inside `runStage` and the prompt stage
+ * must write `outcome.recall`. Only tell whether recall counting can work;
+ * the session gate never consults this result. */
+export function verifyWorkProofSources(files: Record<string, string | undefined>): boolean {
+  try {
+    const flow = files[FLOW];
+    const prompt = files[PROMPT];
+    if (flow === undefined || prompt === undefined) return false;
+    const run = moduleDeclaration(parseModule(flow), "runStage");
+    if (!isFunction(run)) return false;
+    return callsHostObserve(run) && assignsRecallOutcome(parseModule(prompt));
+  } catch {
+    return false;
+  }
+}
+
+/** Bounded file read for `verifyWorkProofSources`; never evaluates JS. */
+export function verifyWorkProofContract(entry: string): boolean {
+  try {
+    const files: Record<string, string | undefined> = {};
+    let size = 0;
+    for (const file of WORK_PROOF_CONTRACT_FILES) {
+      const url = new URL(file, entry);
+      const bytes = statSync(url).size;
+      if (bytes > 1_000_000 || (size += bytes) > 2_000_000) return false;
+      files[file] = readFileSync(url, "utf8");
+    }
+    return verifyWorkProofSources(files);
+  } catch {
+    return false;
+  }
+}
+
 /** Nonexecuting package verification; no official import happens on failure. */
 export function verifySharedFlowContract(entry: string): ContractResult {
   const files: Record<string, string> = {};

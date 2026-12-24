@@ -30,6 +30,8 @@ import { sharedFlowPolicy, type FlowPolicy } from "./openviking-flow-gate.js";
 import { officialConfigBinding } from "./openviking-config-bindings.js";
 import { loadSessionModesSync, saveSessionMode } from "./session-mode-preferences.js";
 import type { MemoryAdmission, MemoryMode } from "./session-admission.js";
+import { WorkProofStore, resolveWorkProofPath } from "./work-proof-store.js";
+import { installWorkProofObserver } from "./work-proof-observer.js";
 
 export const name = "openviking-manager";
 export const inject = ["webServer", "tools"];
@@ -156,6 +158,17 @@ function rememberAgentsOf(host: HostContext): McpToolAgent[] {
 export function apply(ctx: Context): void {
   const host = ctx as unknown as HostContext;
   const preferencesPath = resolveUiPreferencesPath();
+  // Counters only: the observer records recall outcomes as the official flow
+  // runs; message and commit totals come from the server when the report is
+  // read. No prompt or message text ever enters this file.
+  const workProof = new WorkProofStore(resolveWorkProofPath(), {
+    onError: (error) => host.logger?.warn?.("openviking-manager: could not persist work-proof counters", error),
+  });
+  host.effect(() => () => workProof.dispose(), "openviking-manager: flush work-proof counters");
+  host.effect(() => {
+    if (resolvedOpenVikingAdapter.kind !== "flow") return;
+    return installWorkProofObserver(resolvedOpenVikingAdapter.host, workProof);
+  }, "openviking-manager: observe official flow outcomes");
   // Read once before the admission registry exists: a malformed or missing
   // file falls back to the defaults, which keep every session full until the
   // user picks a per-session mode.
@@ -358,6 +371,8 @@ export function apply(ctx: Context): void {
       workspacePaths: () => workspacePathsOf(host),
       allowedHosts: allowedHostsOf(host),
       preferencesPath,
+      workProofStore: workProof,
+      workProofRecallAvailable: resolvedOpenVikingAdapter.kind === "flow" && resolvedOpenVikingAdapter.workProof,
       officialPackageDir: officialConfigBinding?.officialPackageDir,
       commitContext: () => {
         const fiber = activeOfficialFiber();

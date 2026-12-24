@@ -4,14 +4,22 @@
 
 import { readFileSync } from "node:fs";
 import { wrapOpenVikingFlow, type FlowHost, type FlowPolicy } from "./openviking-flow-gate.js";
-import { verifySharedFlowContract } from "./openviking-flow-contract.js";
+import { verifySharedFlowContract, verifyWorkProofContract } from "./openviking-flow-contract.js";
 import type { RegistryLike } from "./openviking-restart.js";
 import type { SessionGateReason, SessionGateStatus } from "./session-gate-status.js";
 
 export type GateSessionEnabled = (sessionId: unknown) => boolean;
 
 type Adapter =
-  | { kind: "flow"; plugin: unknown; host: FlowHost; version?: string }
+  | {
+    kind: "flow";
+    plugin: unknown;
+    host: FlowHost;
+    version?: string;
+    /** Whether the audited shared flow exposes the in-process recall observer.
+     * This is reporting-only capability: the session gate never depends on it. */
+    workProof: boolean;
+  }
   | { kind: "unavailable"; reason: SessionGateReason; version?: string };
 
 /** A version label safe to carry into diagnostics: semantic versions only, so
@@ -48,7 +56,7 @@ export async function resolveOpenVikingAdapter(entry?: string): Promise<Adapter>
     // nonexecuting seam contract already passed above. The wrapper identity
     // is checked by the gate itself, so no metadata snapshot is pinned here.
     if (typeof host?.read !== "function") return unavailable("contract-mismatch", version);
-    return { kind: "flow", plugin: await import(entry), host, version };
+    return { kind: "flow", plugin: await import(entry), host, version, workProof: verifyWorkProofContract(entry) };
   } catch {
     return unavailable("adapter-unavailable", version);
   }

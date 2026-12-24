@@ -50,6 +50,26 @@ import {
   saveUiPreferences,
   type UiPreferences,
 } from "./ui-preferences.js";
+import { readPreferences } from "./preferences-file.js";
+import {
+  parseWorkProofLedger,
+  resolveWorkProofPath,
+  emptyWorkProofLedger,
+  type WorkProofLedger,
+  type WorkProofStore,
+} from "./work-proof-store.js";
+import {
+  fetchWorkProofSnapshot,
+  parseWorkProofLimit,
+  MAX_WORK_PROOF_LIMIT,
+  WorkProofServerError,
+  type WorkProofServerSnapshot,
+} from "./work-proof-server.js";
+import {
+  buildWorkProofReport,
+  type WorkProofReport,
+  type WorkProofServerReport,
+} from "./work-proof-report.js";
 
 export const MANAGER_API_PREFIX = "/plugins/dsh-openviking-manager/api";
 /** Sent when an admin operation is attempted before an OpenViking endpoint is saved. */
@@ -152,6 +172,19 @@ export interface ManagerApiOptions {
    * rebinding page reach these routes with the browser's same-origin
    * privileges and read the masked key / write the endpoint. */
   allowedHosts?: string[];
+  /** In-process recall counters written by the official-flow observer.
+   * Without it the route reads the manager-owned ledger file (standalone and
+   * isolated route tests). */
+  workProofStore?: Pick<WorkProofStore, "snapshot" | "ledgerState">;
+  /** Override the ledger path; defaults to
+   * `$DSH_HOME/plugin-data/dsh-openviking-manager/work-proof.json`. */
+  workProofPath?: string;
+  /** Total budget for the server session snapshot. Tests use a small value. */
+  workProofTimeoutMs?: number;
+  /** Whether the confirmed official flow exposes the recall observer. The
+   * host passes what the audited adapter resolved; only `false` (a confirmed
+   * miss) marks recall counts unavailable. */
+  workProofRecallAvailable?: boolean;
 }
 
 /** Resolve the two config paths this manager operates on. An explicitly
@@ -273,6 +306,7 @@ export function makeManagerRoutes(options: ManagerApiOptions = {}): WebRoute[] {
   ]);
   const { ovcliPath, ovconfPath } = resolvePaths(options, env);
   const preferencesPath = options.preferencesPath ?? resolveUiPreferencesPath(env);
+  const workProofPath = options.workProofPath ?? resolveWorkProofPath(env);
   const workspaceValuesFor = (project: MemoryProject): WorkspaceKnobValues => {
     return project.resolvedWorkspace ?? {};
   };
@@ -917,6 +951,86 @@ export function makeManagerRoutes(options: ManagerApiOptions = {}): WebRoute[] {
           const { error: _privateError, ...safeResult } = result;
           writeJson(res, 200, { ok: true, value: safeResult });
         } catch { writeJson(res, 500, { ok: false, error: "Unable to restart the official memory plugin" }); }
+      },
+    },
+    {
+      kind: "exact",
+      path: `${MANAGER_API_PREFIX}/work-proof`,
+      handler: async (req, res) => {
+        if (rejectCrossOrigin(req, res, allowedHosts)) return;
+        if (req.method !== "GET") {
+          writeJson(res, 405, { error: "method not allowed" });
+          return;
+        }
+        try {
+          const url = new URL(req.url ?? "/", "http://localhost");
+          const limit = parseWorkProofLimit(url.searchParams.get("limit"));
+          if (limit === undefined) {
+            writeJson(res, 400, { ok: false, error: `limit must be an integer from 1 to ${MAX_WORK_PROOF_LIMIT}` });
+            return;
+          }
+          const generatedAt = new Date().toISOString();
+          let ledger: WorkProofLedger;
+          let ledgerState: WorkProofReport["ledger"]["state"] = "ok";
+          try {
+            if (options.workProofStore) {
+              ledger = options.workProofStore.snapshot();
+              ledgerState = options.workProofStore.ledgerState;
+            } else {
+              ledger = parseWorkProofLedger(await readPreferences(workProofPath), generatedAt);
+            }
+          } catch {
+            // A damaged counters file must not take down the report or be
+            // mistaken for configuration: report it and show server facts.
+            ledger = emptyWorkProofLedger(generatedAt);
+            ledgerState = "unreadable";
+          }
+          let snapshot: WorkProofServerSnapshot | undefined;
+          let server: WorkProofServerReport = { state: "not-configured" };
+          try {
+            const current = await loadOvcliConfig(ovcliPath);
+            if (current.kind === "ready") {
+              const apiKey = await loadOvcliUserKey(ovcliPath);
+              try {
+                snapshot = await fetchWorkProofSnapshot({
+                  url: current.config.url,
+                  apiKey,
+                  account: current.config.account,
+                  user: current.config.user,
+                }, {
+                  limit,
+                  totalTimeoutMs: options.workProofTimeoutMs,
+                  extraSessionIds: ledger.sessions.map((session) => session.sessionId),
+                });
+                server = {
+                  state: "ok",
+                  truncated: snapshot.truncated,
+                  limit,
+                  totalSessions: snapshot.totalSessions,
+                  failed: snapshot.failed,
+                  fetchedAt: snapshot.fetchedAt,
+                };
+              } catch (error) {
+                server = { state: "error", error: error instanceof WorkProofServerError ? error.message : "unreachable" };
+              }
+            }
+          } catch {
+            server = { state: "error", error: "config-unreadable" };
+          }
+          writeJson(res, 200, {
+            ok: true,
+            value: buildWorkProofReport({
+              generatedAt,
+              ledger,
+              ledgerState,
+              recallState: options.workProofRecallAvailable === false ? "unavailable" : "ok",
+              snapshot,
+              server,
+            }),
+          });
+        } catch {
+          writeJson(res, 500, { ok: false, error: "Unable to build the work-proof report" });
+        }
       },
     },
   ];

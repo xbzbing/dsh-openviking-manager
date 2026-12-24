@@ -122,3 +122,53 @@ test("a resumed child of an off parent is admitted before official startup", { t
     await rm(root, { recursive: true, force: true });
   }
 });
+
+
+test("the real official flow feeds the manager work-proof ledger across supported versions", { timeout: 180_000 }, async context => {
+  for (const version of ["1.0.0", "1.0.8", "1.0.12"]) {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "ovm-real-flow-")));
+    await mkdir(join(root, "workspace"));
+    try {
+      const fixture = await extractFlowArtifact(root, version);
+      const result = await new Promise((resolve, reject) => {
+        const child = spawn(process.execPath, [runner, "work-proof"], {
+          cwd: join(root, "workspace"),
+          env: {
+            PATH: process.env.PATH || "",
+            HOME: root, USERPROFILE: root, TMPDIR: root,
+            DSH_HOME: join(root, "dsh"), OPENVIKING_HOME: join(root, "ov"),
+            OPENVIKING_CLI_CONFIG_FILE: join(root, "ov", "ovcli.conf"),
+            OPENVIKING_CONFIG_FILE: join(root, "ov", "ov.conf"),
+            OPENVIKING_HOOK_STATE_DIR: join(root, "hooks"),
+            OPENVIKING_PENDING_DIR: join(root, "pending"),
+            OPENVIKING_STATE_DIR: join(root, "state"),
+            OPENVIKING_DEBUG_LOG: join(root, "logs", "flow.log"),
+            OPENVIKING_INTEGRATION_ROOT: root,
+            OPENVIKING_FLOW_TEST_VERSION: version,
+            OPENVIKING_FLOW_FIXTURE: fixture,
+          },
+          stdio: ["ignore", "pipe", "pipe"],
+          timeout: 45_000,
+        });
+        let stdout = "";
+        let stderr = "";
+        child.stdout.setEncoding("utf8").on("data", chunk => { stdout += chunk; });
+        child.stderr.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
+        child.once("error", reject);
+        child.once("close", (code, signal) => resolve({ code, signal, stdout, stderr }));
+      });
+      assert.equal(result.code, 0, `${version} work-proof: signal=${result.signal}\n${result.stdout}\n${result.stderr}`);
+      const summary = JSON.parse(result.stdout.trim());
+      assert.equal(summary.scenario, "work-proof");
+      assert.equal(summary.officialVersion, version);
+      assert.equal(summary.unknownRequests, 0);
+      assert.equal(summary.forbiddenRequests, 0);
+      assert.ok(summary.assertions.length >= 2, "both observer and reload assertions must run");
+      context.diagnostic(`${version}: ${summary.assertions.join(" | ")}`);
+    } finally {
+      assert.equal(await realpath(root), root);
+      assert.ok(root.startsWith(join(await realpath(tmpdir()), "ovm-real-flow-")));
+      await rm(root, { recursive: true, force: true });
+    }
+  }
+});

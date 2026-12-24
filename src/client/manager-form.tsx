@@ -6,6 +6,7 @@ import { WorkspaceCard, type WorkspacesView } from "./workspace-card.js";
 import { PeerIdCard, type PeerIdView } from "./peer-id-card.js";
 import { IsolationCard, type RecallScopeView } from "./isolation-card.js";
 import { CommitTuningCard } from "./commit-tuning-card.js";
+import { WorkProofCard } from "./work-proof-card.js";
 import { AdminIdentityForm } from "./admin-identity-form.js";
 import { InputPillCard } from "./input-pill-card.js";
 import { ManagerHeader, type VersionView } from "./manager-header.js";
@@ -1000,6 +1001,7 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
     )}
     <CommitTuningCard apiPrefix={apiPrefix} fetchFn={fetchFn} t={t} disabled={busy || initializing}
       onReloaded={refreshPreferences} />
+    <WorkProofCard apiPrefix={apiPrefix} fetchFn={fetchFn} t={t} />
     {recallTuning === undefined ? null : (
       <TuningCard
         view={recallTuning}
