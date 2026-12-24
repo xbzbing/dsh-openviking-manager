@@ -10,8 +10,8 @@ export const managerCss = `
 export const workProofCss = `
 .ovm-workProofHead{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px}
 .ovm-workProofHead h2{margin:0}
-.ovm-workProofHead button{flex:0 0 auto;border:1px solid #1f4038;border-radius:7px;background:transparent;color:#1f4038;padding:7px 12px;font:inherit;font-size:13px;cursor:pointer}
-.ovm-workProofHead button:disabled{opacity:.55;cursor:default}
+.ovm-workProofHead button,.ovm-workProofPagination button{flex:0 0 auto;border:1px solid #1f4038;border-radius:7px;background:transparent;color:#1f4038;padding:7px 12px;font:inherit;font-size:13px;cursor:pointer}
+.ovm-workProofHead button:disabled,.ovm-workProofPagination button:disabled{opacity:.55;cursor:default}
 .ovm-workProofTotals{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:10px;margin:14px 0 10px}
 .ovm-workProofTotals>div{border:1px solid var(--dsw-alias-border-l2,#dce1e6);border-radius:8px;padding:10px 12px;background:var(--dsw-alias-bg-layer-1,#f6f8fa)}
 .ovm-workProofTotals dt{font-size:12px;color:var(--dsw-alias-label-tertiary,#77818b);line-height:1.4}
@@ -22,10 +22,11 @@ export const workProofCss = `
 .ovm-workProofTable th,.ovm-workProofTable td{padding:8px 10px;text-align:left;border-bottom:1px solid var(--dsw-alias-border-l2,#dce1e6);vertical-align:top}
 .ovm-workProofTable thead th{font-size:12px;font-weight:600;color:var(--dsw-alias-label-secondary,#59636e);white-space:nowrap}
 .ovm-workProofTable tbody tr:last-child th,.ovm-workProofTable tbody tr:last-child td{border-bottom:0}
-.ovm-workProofTable tbody th{font-weight:500}
-.ovm-workProofTable code{font-size:12px;word-break:break-all}
+.ovm-workProofTable tbody th{font-weight:500;min-width:144px;max-width:280px;overflow-wrap:anywhere}
 .ovm-workProofTable td{font-variant-numeric:tabular-nums;white-space:nowrap}
 .ovm-workProofNote{display:block;font-size:11px;color:var(--dsw-alias-label-tertiary,#77818b);white-space:normal}
+.ovm-workProofPagination{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:10px;margin-top:12px}
+.ovm-workProofPagination span{font-size:12px;color:var(--dsw-alias-label-secondary,#59636e);font-variant-numeric:tabular-nums}
 .ovm-workProofWarning{margin:10px 0 0;display:block}
 `;
 

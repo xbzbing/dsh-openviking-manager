@@ -19,6 +19,8 @@ export interface WorkProofServerReport {
 
 export interface WorkProofRow {
   sessionId: string;
+  /** DSH's client-visible session title; null when the host has none. */
+  sessionTitle: string | null;
   /** Server cumulative captured-message count; null when not read. */
   messages: number | null;
   /** Server cumulative commit count; null when not read. */
@@ -58,6 +60,7 @@ export interface BuildWorkProofReportInput {
   ledgerState?: WorkProofReport["ledger"]["state"];
   recallState?: WorkProofReport["recall"]["state"];
   snapshot?: WorkProofServerSnapshot;
+  sessionTitles?: ReadonlyMap<string, string>;
   server: WorkProofServerReport;
 }
 
@@ -88,6 +91,7 @@ export function buildWorkProofReport(input: BuildWorkProofReportInput): WorkProo
     if (!active) continue;
     sessions.push({
       sessionId,
+      sessionTitle: input.sessionTitles?.get(sessionId) ?? null,
       messages,
       commits,
       recalls,

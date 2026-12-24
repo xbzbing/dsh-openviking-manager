@@ -11,7 +11,7 @@ import { stripOpenVikingInjectedMessages } from "./ov-prestep.js";
 import { openVikingReadOnlyToolDenialReason, openVikingToolDenialReason } from "./ov-tool-guard.js";
 import { installOpenVikingSessionGate, resolvedOpenVikingAdapter } from "./openviking-gate.js";
 import { restartOfficialOpenViking, type RegistryLike } from "./openviking-restart.js";
-import { registerSessionGateStatus } from "./session-gate-status.js";
+import { getSessionGateStatus, registerSessionGateStatus } from "./session-gate-status.js";
 import {
   installOfficialPolicyGate,
   findAuditedPolicyFiber,
@@ -32,6 +32,7 @@ import { loadSessionModesSync, saveSessionMode } from "./session-mode-preference
 import type { MemoryAdmission, MemoryMode } from "./session-admission.js";
 import { WorkProofStore, resolveWorkProofPath } from "./work-proof-store.js";
 import { installWorkProofObserver } from "./work-proof-observer.js";
+import { workProofTitleServicesOf } from "./work-proof-titles.js";
 
 export const name = "openviking-manager";
 export const inject = ["webServer", "tools"];
@@ -372,7 +373,10 @@ export function apply(ctx: Context): void {
       allowedHosts: allowedHostsOf(host),
       preferencesPath,
       workProofStore: workProof,
-      workProofRecallAvailable: resolvedOpenVikingAdapter.kind === "flow" && resolvedOpenVikingAdapter.workProof,
+      workProofTitleServices: () => workProofTitleServicesOf(host),
+      workProofRecallAvailable: () => resolvedOpenVikingAdapter.kind === "flow"
+        && resolvedOpenVikingAdapter.workProof
+        && getSessionGateStatus().available,
       officialPackageDir: officialConfigBinding?.officialPackageDir,
       commitContext: () => {
         const fiber = activeOfficialFiber();

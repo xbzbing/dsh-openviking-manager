@@ -3,6 +3,7 @@ import type { Translation } from "./i18n.js";
 
 export interface WorkProofRowView {
   sessionId: string;
+  sessionTitle: string | null;
   messages: number | null;
   commits: number | null;
   recalls: number;
@@ -55,6 +56,7 @@ function isObject(value: unknown): value is Record<string, unknown> {
 function isRow(value: unknown): value is WorkProofRowView {
   return isObject(value)
     && typeof value.sessionId === "string" && value.sessionId !== ""
+    && (value.sessionTitle === null || (typeof value.sessionTitle === "string" && value.sessionTitle.trim() !== ""))
     && isNullableCount(value.messages) && isNullableCount(value.commits)
     && isCount(value.recalls) && isCount(value.recallMisses) && isCount(value.recallErrors)
     && isStampOrNull(value.lastActivityAt);
@@ -76,10 +78,7 @@ export function isWorkProofEnvelope(value: unknown): value is { ok: true; value:
   return Array.isArray(view.sessions) && view.sessions.every(isRow);
 }
 
-export function workProofSessionLabel(sessionId: string): string {
-  const id = sessionId.replace(/^dsh-/, "");
-  return id.length > 28 ? `${id.slice(0, 19)}…${id.slice(-8)}` : id;
-}
+export const WORK_PROOF_PAGE_SIZE = 10;
 
 /** Server timestamps are UTC ISO strings; show them in the viewer's local time. */
 export function formatWorkProofStamp(value: string | null): string {
@@ -100,6 +99,7 @@ export function WorkProofCard({ apiPrefix, fetchFn, t }: WorkProofCardProps) {
   const [view, setView] = useState<WorkProofView | undefined>(undefined);
   const [busy, setBusy] = useState(true);
   const [failed, setFailed] = useState(false);
+  const [page, setPage] = useState(0);
   const lease = useRef<{ controller: AbortController; url: string } | undefined>(undefined);
 
   async function request(session: { controller: AbortController; url: string }): Promise<void> {
@@ -123,6 +123,7 @@ export function WorkProofCard({ apiPrefix, fetchFn, t }: WorkProofCardProps) {
     lease.current = session;
     setView(undefined);
     setFailed(false);
+    setPage(0);
     setBusy(true);
     void request(session);
     return () => {
@@ -142,6 +143,9 @@ export function WorkProofCard({ apiPrefix, fetchFn, t }: WorkProofCardProps) {
   const serverOk = view?.server.state === "ok";
   const numberText = (value: number | null): string => (value === null ? "—" : String(value));
   const totalServer = (value: number): string => (serverOk ? String(value) : "—");
+  const pageCount = Math.max(1, Math.ceil((view?.sessions.length ?? 0) / WORK_PROOF_PAGE_SIZE));
+  const currentPage = Math.min(page, pageCount - 1);
+  const pagedSessions = view?.sessions.slice(currentPage * WORK_PROOF_PAGE_SIZE, (currentPage + 1) * WORK_PROOF_PAGE_SIZE) ?? [];
 
   return <section className="ovm-card ovm-workProofCard" aria-label={t("workProofTitle")} aria-busy={busy}>
     <div className="ovm-workProofHead">
@@ -184,12 +188,12 @@ export function WorkProofCard({ apiPrefix, fetchFn, t }: WorkProofCardProps) {
               </tr>
             </thead>
             <tbody>
-              {view.sessions.map((row) => {
+              {pagedSessions.map((row) => {
                 const notes: string[] = [];
                 if (row.recallMisses > 0) notes.push(t("workProofMisses", { count: row.recallMisses }));
                 if (row.recallErrors > 0) notes.push(t("workProofErrors", { count: row.recallErrors }));
                 return <tr key={row.sessionId}>
-                  <th scope="row"><code title={row.sessionId}>{workProofSessionLabel(row.sessionId)}</code></th>
+                  <th scope="row">{row.sessionTitle ?? t("workProofUntitled")}</th>
                   <td>{numberText(row.messages)}</td>
                   <td>{numberText(row.commits)}</td>
                   <td>{row.recalls}{notes.length > 0 ? <span className="ovm-workProofNote">{notes.join(" · ")}</span> : null}</td>
@@ -199,6 +203,13 @@ export function WorkProofCard({ apiPrefix, fetchFn, t }: WorkProofCardProps) {
             </tbody>
           </table>
         </div>}
+      {view.sessions.length > 0 ? <nav className="ovm-workProofPagination" aria-label={t("workProofPagination")}>
+        <button type="button" className="ovm-secondary" disabled={busy || currentPage === 0}
+          onClick={() => setPage(Math.max(0, currentPage - 1))}>{t("workProofPrevious")}</button>
+        <span>{t("workProofPage", { page: currentPage + 1, pages: pageCount, size: WORK_PROOF_PAGE_SIZE })}</span>
+        <button type="button" className="ovm-secondary" disabled={busy || currentPage >= pageCount - 1}
+          onClick={() => setPage(Math.min(pageCount - 1, currentPage + 1))}>{t("workProofNext")}</button>
+      </nav> : null}
       <p className="ovm-hint">{t("workProofSources")}</p>
       <p className="ovm-hint">{t("workProofSince", { time: formatWorkProofStamp(view.since) })}</p>
       {view.server.fetchedAt !== undefined ? <p className="ovm-hint">{t("workProofServerTime", { time: formatWorkProofStamp(view.server.fetchedAt) })}</p> : null}

@@ -10,7 +10,10 @@ import { managerFixtureOptions } from "../fixtures/manager-env.mjs";
 
 const path = "/plugins/dsh-openviking-manager/api/work-proof";
 
-async function fixture(t, { sessions = [], details = {}, ovcli = true, keyAccepted = true, workProofRecallAvailable, makeStore } = {}) {
+async function fixture(t, {
+  sessions = [], details = {}, ovcli = true, keyAccepted = true,
+  workProofRecallAvailable, workProofTitleServices, makeStore,
+} = {}) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "ovm-work-proof-api-")));
   const requests = [];
   const ovServer = createServer((req, res) => {
@@ -42,6 +45,7 @@ async function fixture(t, { sessions = [], details = {}, ovcli = true, keyAccept
   const routes = new Map(makeManagerRoutes(managerFixtureOptions(root, {
     ovcliPath: configPath, workProofTimeoutMs: 1500,
     ...(workProofRecallAvailable === undefined ? {} : { workProofRecallAvailable }),
+    ...(workProofTitleServices === undefined ? {} : { workProofTitleServices }),
     ...(store === undefined ? {} : { workProofStore: store }),
   })).map((route) => [route.path, route.handler]));
   const app = createServer((req, res) => {
@@ -114,6 +118,7 @@ test("GET merges server session counters with the local recall ledger and totals
   );
   assert.deepEqual(value.sessions.map((row) => row.sessionId), ["dsh-session-c", "dsh-session-a", "dsh-session-d", "dsh-session-b"]);
   const a = value.sessions.find((row) => row.sessionId === "dsh-session-a");
+  assert.equal(a.sessionTitle, null, "without a host title service the display title stays null");
   assert.deepEqual(
     { messages: a.messages, commits: a.commits, recalls: a.recalls, misses: a.recallMisses, errors: a.recallErrors },
     { messages: 10, commits: 2, recalls: 2, misses: 1, errors: 0 },
@@ -278,4 +283,59 @@ test("a confirmed missing recall observer is reported unavailable without hiding
   assert.deepEqual(response.body.value.recall, { state: "unavailable" });
   assert.equal(response.body.value.totals.messages, 6);
   assert.equal(response.body.value.sessions[0].recalls, 0);
+});
+
+test("GET resolves session titles from the host and leaves missing titles null", async t => {
+  const a = "dsh-session-a";
+  const b = "dsh-session-b";
+  const f = await fixture(t, {
+    sessions: [
+      { session_id: a, mod_time: "2026-12-24T08:00:00Z" },
+      { session_id: b, mod_time: "2026-12-24T07:00:00Z" },
+      { session_id: "dsh-session-deleted", mod_time: "2026-12-24T06:00:00Z" },
+    ],
+    details: {
+      [a]: { total_message_count: 5, commit_count: 1, last_message_at: "2026-12-24T08:00:00Z" },
+      [b]: { total_message_count: 2, commit_count: 0, last_message_at: "2026-12-24T07:00:00Z" },
+      "dsh-session-deleted": { total_message_count: 1, commit_count: 0, last_message_at: "2026-12-24T06:00:00Z" },
+    },
+    workProofTitleServices: () => ({
+      sessionQuery: {
+        listSessions: async () => [
+          { header: { id: "session-a", version: 4 } },
+          { header: { id: "session-b", version: 4 } },
+        ],
+      },
+      sessionProjections: {
+        getProjectionsFromCache(header) {
+          return header.id === "session-a" ? { values: { title: "排查统计报表" } } : undefined;
+        },
+      },
+    }),
+  });
+  const response = await f.request();
+  assert.equal(response.status, 200);
+  const rows = response.body.value.sessions;
+  assert.equal(rows.find((row) => row.sessionId === a).sessionTitle, "排查统计报表");
+  assert.equal(rows.find((row) => row.sessionId === b).sessionTitle, null);
+  assert.equal(rows.find((row) => row.sessionId === "dsh-session-deleted").sessionTitle, null);
+  assert.equal(response.body.value.totals.messages, 8);
+});
+
+test("the host's recall availability check is evaluated per request and failures are unavailable", async t => {
+  let calls = 0;
+  let fail = false;
+  const f = await fixture(t, {
+    workProofRecallAvailable: () => {
+      calls += 1;
+      if (fail) throw new Error("gate unavailable");
+      return true;
+    },
+  });
+  const first = await f.request();
+  assert.deepEqual(first.body.value.recall, { state: "ok" });
+  fail = true;
+  const second = await f.request();
+  assert.deepEqual(second.body.value.recall, { state: "unavailable" });
+  assert.equal(calls, 2);
 });

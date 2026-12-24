@@ -70,6 +70,7 @@ import {
   type WorkProofReport,
   type WorkProofServerReport,
 } from "./work-proof-report.js";
+import { resolveWorkProofSessionTitles, type WorkProofTitleServices } from "./work-proof-titles.js";
 
 export const MANAGER_API_PREFIX = "/plugins/dsh-openviking-manager/api";
 /** Sent when an admin operation is attempted before an OpenViking endpoint is saved. */
@@ -181,10 +182,14 @@ export interface ManagerApiOptions {
   workProofPath?: string;
   /** Total budget for the server session snapshot. Tests use a small value. */
   workProofTimeoutMs?: number;
-  /** Whether the confirmed official flow exposes the recall observer. The
-   * host passes what the audited adapter resolved; only `false` (a confirmed
-   * miss) marks recall counts unavailable. */
-  workProofRecallAvailable?: boolean;
+  /** Whether the confirmed official flow is attached to the running plugin
+   * and exposes the recall observer. A callback lets the host re-check the
+   * live gate identity on every report. Only a confirmed miss marks recall
+   * counts unavailable. */
+  workProofRecallAvailable?: boolean | (() => boolean);
+  /** DSH's session services for resolving display titles. Absent in
+   * standalone fixtures; the report then shows an untitled label. */
+  workProofTitleServices?: () => WorkProofTitleServices;
 }
 
 /** Resolve the two config paths this manager operates on. An explicitly
@@ -1017,17 +1022,41 @@ export function makeManagerRoutes(options: ManagerApiOptions = {}): WebRoute[] {
           } catch {
             server = { state: "error", error: "config-unreadable" };
           }
-          writeJson(res, 200, {
-            ok: true,
-            value: buildWorkProofReport({
-              generatedAt,
-              ledger,
-              ledgerState,
-              recallState: options.workProofRecallAvailable === false ? "unavailable" : "ok",
-              snapshot,
-              server,
-            }),
+          let recallAvailable = true;
+          try {
+            const configured = options.workProofRecallAvailable;
+            recallAvailable = typeof configured === "function" ? configured() === true : configured !== false;
+          } catch {
+            recallAvailable = false;
+          }
+          const report = buildWorkProofReport({
+            generatedAt,
+            ledger,
+            ledgerState,
+            recallState: recallAvailable ? "ok" : "unavailable",
+            snapshot,
+            server,
           });
+          let sessionTitles: ReadonlyMap<string, string> | undefined;
+          if (options.workProofTitleServices) {
+            try {
+              sessionTitles = await resolveWorkProofSessionTitles(
+                report.sessions.map((session) => session.sessionId),
+                options.workProofTitleServices(),
+              );
+            } catch {
+              // Titles are presentation only; a host lookup failure keeps
+              // the counts and falls back to the untitled label.
+            }
+          }
+          const value = sessionTitles === undefined ? report : {
+            ...report,
+            sessions: report.sessions.map((session) => ({
+              ...session,
+              sessionTitle: sessionTitles?.get(session.sessionId) ?? null,
+            })),
+          };
+          writeJson(res, 200, { ok: true, value });
         } catch {
           writeJson(res, 500, { ok: false, error: "Unable to build the work-proof report" });
         }

@@ -10,7 +10,7 @@ const root = fileURLToPath(new URL("../..", import.meta.url));
 const card = (page) => page.getByRole("region", { name: "Call statistics" });
 const stamp = "2026-12-24T00:00:00.000Z";
 
-async function startFixture({ ledger, sessions = [], details = {}, keyAccepted = true, ovcli = true, recallAvailable = true } = {}) {
+async function startFixture({ ledger, sessions = [], details = {}, titles = {}, keyAccepted = true, ovcli = true, recallAvailable = true } = {}) {
   const directory = await realpath(await mkdtemp(join(tmpdir(), "ovm-work-proof-ui-")));
   const ovServer = createServer((req, res) => {
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
@@ -46,7 +46,20 @@ async function startFixture({ ledger, sessions = [], details = {}, keyAccepted =
   }
   const script = await readFile(join(root, "lib", "standalone.js"));
   const { makeManagerRoutes } = await import(join(root, "lib", "manager-api.js"));
-  const routes = new Map(makeManagerRoutes(managerFixtureOptions(directory, { ovcliPath: configPath, workProofTimeoutMs: 1500, workProofRecallAvailable: recallAvailable }))
+  const routes = new Map(makeManagerRoutes(managerFixtureOptions(directory, {
+    ovcliPath: configPath, workProofTimeoutMs: 1500, workProofRecallAvailable: recallAvailable,
+    workProofTitleServices: () => ({
+      sessionQuery: {
+        listSessions: async () => Object.keys(titles).map((sessionId) => ({ header: { id: sessionId.replace(/^dsh-/, ""), version: 4 } })),
+      },
+      sessionProjections: {
+        getProjectionsFromCache(header) {
+          const title = titles[`dsh-${header.id}`] ?? titles[header.id];
+          return title === undefined ? undefined : { values: { title } };
+        },
+      },
+    }),
+  }))
     .map((route) => [route.path, route.handler]));
   const server = createServer((req, res) => {
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
@@ -96,6 +109,7 @@ test("call statistics shows per-session counts, totals and refreshes from real r
       [sessionIdB]: { total_message_count: 3, commit_count: 0, last_message_at: "2026-12-24T07:30:00Z" },
       "dsh-session-empty-row": { total_message_count: 0, commit_count: 0, last_message_at: "2026-12-24T09:00:00Z" },
     },
+    titles: { [sessionIdA]: "排查统计报表" },
   });
   try {
     await page.goto(fixture.url);
@@ -108,16 +122,18 @@ test("call statistics shows per-session counts, totals and refreshes from real r
     await expect(tile("Recalls")).toHaveText("2");
     await expect(tile("Sessions with activity")).toHaveText("2");
 
-    const rowA = report.locator("tbody tr").filter({ hasText: "session-11111111-22…55555555" });
+    const rowA = report.locator("tbody tr").filter({ hasText: "排查统计报表" });
     await expect(rowA.locator("td").nth(0)).toHaveText("10");
     await expect(rowA.locator("td").nth(1)).toHaveText("2");
     await expect(rowA.locator("td").nth(2)).toContainText("2");
     await expect(rowA.locator("td").nth(2)).toContainText("no match 1");
-    await expect(rowA.locator("code")).toHaveAttribute("title", sessionIdA);
-    const rowB = report.locator("tbody tr").filter({ hasText: "session-aaaaaaaa-bb…eeeeeeee" });
+    await expect(rowA).not.toContainText(sessionIdA);
+    const rowB = report.locator("tbody tr").filter({ hasText: "Untitled session" });
     await expect(rowB.locator("td").nth(0)).toHaveText("3");
     await expect(rowB.locator("td").nth(1)).toHaveText("0");
     await expect(rowB.locator("td").nth(2)).toContainText("failed 2");
+    await expect(report.locator("tbody code")).toHaveCount(0);
+    await expect(report.locator("tbody")).not.toContainText("session-");
     await expect(report.getByText("Recall counting started at")).toBeVisible();
     await expect(report.getByText("Captured messages and automatic commits are cumulative server session values")).toBeVisible();
     await expect(page.getByRole("heading", { name: "Connect your memory workspace" })).toBeVisible();
@@ -125,7 +141,7 @@ test("call statistics shows per-session counts, totals and refreshes from real r
     // The report is a live snapshot: a refresh re-reads the server and ledger.
     fixture.details[sessionIdA].total_message_count = 25;
     await report.getByRole("button", { name: "Refresh report" }).click();
-    await expect(report.locator("tbody tr").filter({ hasText: "session-11111111-22…55555555" }).locator("td").nth(0)).toHaveText("25");
+    await expect(report.locator("tbody tr").filter({ hasText: "排查统计报表" }).locator("td").nth(0)).toHaveText("25");
     await expect(tile("Messages captured")).toHaveText("28");
   } finally {
     await fixture.close();
@@ -135,6 +151,7 @@ test("call statistics shows per-session counts, totals and refreshes from real r
 test("a server error still shows local recall counts and explains the gap", async ({ page }) => {
   const fixture = await startFixture({
     keyAccepted: false,
+    titles: { [sessionIdA]: "只有本地召回的会话" },
     ledger: {
       version: 1, since: "2026-12-24T00:00:00.000Z",
       sessions: [{ sessionId: sessionIdA, firstSeenAt: stamp, lastActivityAt: stamp, recallHits: 4, recallMisses: 0, recallErrors: 0 }],
@@ -145,6 +162,8 @@ test("a server error still shows local recall counts and explains the gap", asyn
     const report = card(page);
     await expect(report.locator(".ovm-workProofWarning")).toContainText("Unable to read session statistics from the server (http-401)");
     await expect(report.locator("tbody tr")).toHaveCount(1);
+    await expect(report.locator("tbody tr")).toContainText("只有本地召回的会话");
+    await expect(report.locator("tbody")).not.toContainText(sessionIdA);
     await expect(report.locator("tbody tr").locator("td").nth(0)).toHaveText("—");
     await expect(report.locator("tbody tr").locator("td").nth(1)).toHaveText("—");
     await expect(report.locator("tbody tr").locator("td").nth(2)).toHaveText("4");
@@ -178,10 +197,56 @@ test("a missing recall observer is called out without hiding the server counts",
   try {
     await page.goto(fixture.url);
     const report = card(page);
-    await expect(report.locator(".ovm-workProofWarning")).toContainText("no longer exposes the recall observer");
+    await expect(report.locator(".ovm-workProofWarning")).toContainText("Recall observation is not confirmed on the running official plugin");
     await expect(report.locator("tbody tr").locator("td").nth(0)).toHaveText("9");
     await expect(report.locator("tbody tr").locator("td").nth(2)).toHaveText("0");
     await expect(report.locator("dl > div").filter({ hasText: "Messages captured" }).locator("dd")).toHaveText("9");
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("call statistics shows ten sessions per page and pages through them", async ({ page }) => {
+  const sessions = [];
+  const details = {};
+  const titles = {};
+  for (let index = 0; index < 23; index += 1) {
+    const sessionId = `dsh-session-page-${String(index + 1).padStart(2, "0")}`;
+    const time = `2026-12-24T08:${String(59 - index).padStart(2, "0")}:00Z`;
+    sessions.push({ session_id: sessionId, mod_time: time });
+    details[sessionId] = { total_message_count: index + 1, commit_count: 0, last_message_at: time };
+    titles[sessionId] = `会话 ${index + 1}`;
+  }
+  const fixture = await startFixture({ sessions, details, titles });
+  try {
+    await page.goto(fixture.url);
+    const report = card(page);
+    const nav = report.getByRole("navigation", { name: "Call statistics pages" });
+    await expect(report.locator("tbody tr")).toHaveCount(10);
+    await expect(report.locator("tbody tr").first()).toContainText("会话 1");
+    await expect(report.locator("tbody tr").last()).toContainText("会话 10");
+    await expect(nav).toContainText("Page 1 of 3 · 10 per page");
+    await expect(nav.getByRole("button", { name: "Previous" })).toBeDisabled();
+    await expect(nav.getByRole("button", { name: "Next" })).toBeEnabled();
+    await expect(report.locator("tbody")).not.toContainText("session-page");
+
+    await nav.getByRole("button", { name: "Next" }).click();
+    await expect(report.locator("tbody tr")).toHaveCount(10);
+    await expect(report.locator("tbody tr").first()).toContainText("会话 11");
+    await expect(report.locator("tbody tr").last()).toContainText("会话 20");
+    await expect(nav).toContainText("Page 2 of 3 · 10 per page");
+    await expect(nav.getByRole("button", { name: "Previous" })).toBeEnabled();
+
+    await nav.getByRole("button", { name: "Next" }).click();
+    await expect(report.locator("tbody tr")).toHaveCount(3);
+    await expect(report.locator("tbody tr").first()).toContainText("会话 21");
+    await expect(report.locator("tbody tr").last()).toContainText("会话 23");
+    await expect(nav).toContainText("Page 3 of 3 · 10 per page");
+    await expect(nav.getByRole("button", { name: "Next" })).toBeDisabled();
+
+    await nav.getByRole("button", { name: "Previous" }).click();
+    await expect(report.locator("tbody tr").first()).toContainText("会话 11");
+    await expect(nav).toContainText("Page 2 of 3 · 10 per page");
   } finally {
     await fixture.close();
   }
