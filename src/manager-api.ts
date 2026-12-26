@@ -29,7 +29,7 @@ import {
 } from "./recall-tuning.js";
 import { parseRecallTuningPatch, saveRecallTuning } from "./recall-tuning-persistence.js";
 import type { RestartResult } from "./openviking-restart.js";
-import { probeOpenViking, type OpenVikingConnection } from "./openviking-client.js";
+import { probeOpenViking } from "./openviking-client.js";
 import { createAccount, createUser, listAccounts, listUsers, rotateUserKey } from "./openviking-admin.js";
 import { isSessionOpenVikingEnabled, normalizeSessionId, setOpenVikingEnabled } from "./session-toggle.js";
 import { getSessionGateStatus, type SessionGateStatus } from "./session-gate-status.js";
@@ -50,13 +50,7 @@ import {
   saveUiPreferences,
   type UiPreferences,
 } from "./ui-preferences.js";
-import { resolveWorkProofPath, type WorkProofStore } from "./work-proof-store.js";
-import {
-  parseWorkProofLimit,
-  parseWorkProofPage,
-  MAX_WORK_PROOF_LIMIT,
-} from "./work-proof-server.js";
-import { buildWorkProofView } from "./work-proof-service.js";
+import { buildWorkProofView, type WorkProofOptions } from "./work-proof-service.js";
 import type { WorkProofTitleServices } from "./work-proof-titles.js";
 
 export const MANAGER_API_PREFIX = "/plugins/dsh-openviking-manager/api";
@@ -109,7 +103,10 @@ function uiPreferencesValue(preferences: UiPreferences, status: SessionGateStatu
  * whose workspace layers the applied plugin actually loaded. */
 const HOST_CWD = process.cwd();
 
+type ManagerOperationMetric = "modeChanged" | "modeFailed" | "configSaved" | "configFailed" | "reloadOk" | "reloadFailed";
+
 export interface ManagerApiOptions {
+  recordManagerActivity?: (event: { metric: ManagerOperationMetric; count: number; sessionId?: string }) => void;
   ovcliPath?: string;
   ovconfPath?: string;
   /** Host-injected reload of the official memory plugin. Absent means the
@@ -150,7 +147,7 @@ export interface ManagerApiOptions {
   sessionAdmission?: {
     get(sessionId: string): MemoryAdmission;
     requestedMode?(sessionId: string): MemoryMode | undefined;
-    setMode(sessionId: string, mode: MemoryMode): Promise<void>;
+    setMode(sessionId: string, mode: MemoryMode): Promise<void | boolean>;
   };
   /** Authorities (host names, optionally with a port) this process serves in
    * addition to loopback. The host passes its own bound origin here; a reverse
@@ -160,26 +157,10 @@ export interface ManagerApiOptions {
    * rebinding page reach these routes with the browser's same-origin
    * privileges and read the masked key / write the endpoint. */
   allowedHosts?: string[];
-  /** In-process recall counters written by the official-flow observer.
-   * Without it the route reads the manager-owned ledger file (standalone and
-   * isolated route tests). */
-  workProofStore?: Pick<WorkProofStore, "snapshot" | "ledgerState">;
-  /** Override the ledger path; defaults to
-   * `$DSH_HOME/plugin-data/dsh-openviking-manager/work-proof.json`. */
-  workProofPath?: string;
-  /** Total request budget shared by server reads, titles and archive names. */
+  workProofStore?: WorkProofOptions["store"];
+  workProofNow?: () => Date;
   workProofTimeoutMs?: number;
-  /** Whether the confirmed official flow is attached to the running plugin
-   * and exposes the recall observer. A callback lets the host re-check the
-   * live gate identity on every report. Only a confirmed miss marks recall
-   * counts unavailable. */
-  workProofRecallAvailable?: boolean | (() => boolean);
-  /** DSH's session services for resolving display titles. Absent in
-   * standalone fixtures; the report then shows an untitled label. */
   workProofTitleServices?: () => WorkProofTitleServices;
-  /** Connection resolved by the official plugin (including env and host input),
-   * used for reads and source identity without re-reading ovcli.conf. */
-  workProofConnection?: () => OpenVikingConnection | undefined | Promise<OpenVikingConnection | undefined>;
 }
 
 /** Resolve the two config paths this manager operates on. An explicitly
@@ -294,6 +275,20 @@ function rejectCrossOrigin(req: IncomingMessage, res: ServerResponse, allowedHos
 }
 
 export function makeManagerRoutes(options: ManagerApiOptions = {}): WebRoute[] {
+  const record = (metric: ManagerOperationMetric, sessionId?: string): void => {
+    try { options.recordManagerActivity?.({ metric, count: 1, ...(sessionId === undefined ? {} : { sessionId }) }); }
+    catch { /* A recorder must never affect the operation it observes. */ }
+  };
+  const persistConfig = async <T>(write: () => Promise<T>): Promise<T> => {
+    try {
+      const saved = await write();
+      record("configSaved");
+      return saved;
+    } catch (error) {
+      record("configFailed");
+      throw error;
+    }
+  };
   const env = options.env ?? process.env;
   const allowedHosts = normalizedAllowedHosts([
     ...(options.allowedHosts ?? []),
@@ -301,7 +296,6 @@ export function makeManagerRoutes(options: ManagerApiOptions = {}): WebRoute[] {
   ]);
   const { ovcliPath, ovconfPath } = resolvePaths(options, env);
   const preferencesPath = options.preferencesPath ?? resolveUiPreferencesPath(env);
-  const workProofPath = options.workProofPath ?? resolveWorkProofPath(env);
   const workspaceValuesFor = (project: MemoryProject): WorkspaceKnobValues => {
     return project.resolvedWorkspace ?? {};
   };
@@ -376,7 +370,9 @@ export function makeManagerRoutes(options: ManagerApiOptions = {}): WebRoute[] {
     return { plan, commit: { ...commit, revision: fingerprint }, fileRevision: file.revision };
   };
   const reload = new ManagerReloadState({ sample: async cwd => (await planFor(cwd)).plan,
-    restart: options.restartMemoryPlugin, timeoutMs: options.restartTimeoutMs ?? RESTART_TIMEOUT_MS });
+    restart: options.restartMemoryPlugin, timeoutMs: options.restartTimeoutMs ?? RESTART_TIMEOUT_MS,
+    onDispatchResult: result => record(result.restarted ? "reloadOk" : "reloadFailed"),
+  });
   const runtimeStateFor = async (cwd: string) => reload.state((await planFor(cwd)).plan);
   const officialOptions = async (): Promise<OfficialSettingsOptions> => {
     const context = options.commitContext?.();
@@ -437,7 +433,8 @@ export function makeManagerRoutes(options: ManagerApiOptions = {}): WebRoute[] {
         return sample.fileRevision;
       },
       readJson, writeJson, refuse: (req, res) => rejectCrossOrigin(req, res, allowedHosts),
-      restart: req => reload.restart(cwdOf(req)), isRestarting: () => reload.isRestarting(), onSaved: () => { mutationEpoch++; },
+      restart: req => reload.restart(cwdOf(req)), isRestarting: () => reload.isRestarting(),
+      onSaved: () => { mutationEpoch++; record("configSaved"); }, onSaveFailed: () => record("configFailed"),
     }),
     {
       kind: "exact",
@@ -483,7 +480,7 @@ export function makeManagerRoutes(options: ManagerApiOptions = {}): WebRoute[] {
             return;
           }
           const before = await loadOvcliConfig(ovcliPath);
-          const config = await saveOvcliConfig(ovcliPath, { url, account, user, ...(apiKey === undefined ? {} : { apiKey }) });
+          const config = await persistConfig(() => saveOvcliConfig(ovcliPath, { url, account, user, ...(apiKey === undefined ? {} : { apiKey }) }));
           // A blank key preserves the stored one only while the endpoint
           // origin stays the same. Tell the UI when the save retired it, so the
           // empty masked field is explained instead of looking like data loss.
@@ -625,10 +622,12 @@ export function makeManagerRoutes(options: ManagerApiOptions = {}): WebRoute[] {
             writeJson(res, 409, { ok: false, code: "session-mode-unsupported", error: "Read-only mode requires the official OpenViking 1.0.8+ policy service", value: sessionValue(sessionId) });
             return;
           }
+          let changed = isSessionOpenVikingEnabled(sessionId) !== (nextMode !== "off");
           if (options.sessionAdmission) {
             try {
-              await options.sessionAdmission.setMode(sessionId, nextMode);
+              changed = (await options.sessionAdmission.setMode(sessionId, nextMode)) !== false;
             } catch (error) {
+              record("modeFailed", sessionId);
               // The mode is already on disk; only the runtime table could not be
               // re-read. Reporting a plain save failure would hide the write and
               // contradict the file, so answer with the state the runtime keeps
@@ -641,6 +640,7 @@ export function makeManagerRoutes(options: ManagerApiOptions = {}): WebRoute[] {
             }
           }
           setOpenVikingEnabled(sessionId, nextMode !== "off");
+          if (changed) record("modeChanged", sessionId);
           try { options.onSessionModeChanged?.(sessionId); } catch { /* best-effort live policy notification */ }
           // Sample capability and runtime after the awaited set: a provider
           // can disappear while the save is pending. Do not advertise a mode
@@ -697,7 +697,7 @@ export function makeManagerRoutes(options: ManagerApiOptions = {}): WebRoute[] {
           return;
         }
         try {
-          const saved = await saveUiPreferences(preferencesPath, patch);
+          const saved = await persistConfig(() => saveUiPreferences(preferencesPath, patch));
           try {
             options.onPreferencesSaved?.(saved);
           } catch {
@@ -777,7 +777,7 @@ export function makeManagerRoutes(options: ManagerApiOptions = {}): WebRoute[] {
             return;
           }
           const cwd = cwdOf(req);
-          await saveRecallScope(ovcliPath, scope);
+          await persistConfig(() => saveRecallScope(ovcliPath, scope));
           await writeSavedPlan(res, () => scopeView(cwd));
         } catch (error) {
           writeJson(res, 400, { ok: false, error: error instanceof Error ? error.message : "Unable to save the memory isolation setting" });
@@ -806,7 +806,7 @@ export function makeManagerRoutes(options: ManagerApiOptions = {}): WebRoute[] {
           // after the value domain of config-schema has been checked.
           const patch = parseRecallTuningPatch(await readJson(req));
           const cwd = cwdOf(req);
-          await saveRecallTuning(ovcliPath, patch);
+          await persistConfig(() => saveRecallTuning(ovcliPath, patch));
           await writeSavedPlan(res, () => tuningView(cwd));
         } catch (error) {
           writeJson(res, 400, { ok: false, error: error instanceof Error ? error.message : "Unable to save the recall tuning settings" });
@@ -836,7 +836,7 @@ export function makeManagerRoutes(options: ManagerApiOptions = {}): WebRoute[] {
           const body = await readJson(req);
           const peerId = normalizePeerId(stringAt(body, "peerId"));
           const cwd = cwdOf(req);
-          await savePeerId(ovcliPath, peerId);
+          await persistConfig(() => savePeerId(ovcliPath, peerId));
           await writeSavedPlan(res, () => peerView(cwd));
         } catch (error) {
           writeJson(res, 400, { ok: false, error: error instanceof Error ? error.message : "Unable to save the actor peer id" });
@@ -889,7 +889,7 @@ export function makeManagerRoutes(options: ManagerApiOptions = {}): WebRoute[] {
           const body = await readJson(req);
           const value = normalizePeerSource((body as Record<string, unknown> | null)?.peerSource);
           const cwd = cwdOf(req);
-          await savePeerSource(ovcliPath, value);
+          await persistConfig(() => savePeerSource(ovcliPath, value));
           await writeSavedPlan(res, async () => {
             const project = await readProject(cwd);
             return { ...await peerSourceView(ovcliPath, { ...await officialOptions(), env, workspace: peerSourceWorkspaceFor(project) }), ...await runtimeStateFor(cwd) };
@@ -956,13 +956,19 @@ export function makeManagerRoutes(options: ManagerApiOptions = {}): WebRoute[] {
         }
         try {
           const url = new URL(req.url ?? "/", "http://localhost");
-          const limit = parseWorkProofLimit(url.searchParams.get("limit"));
-          if (limit === undefined) {
-            writeJson(res, 400, { ok: false, error: `limit must be an integer from 1 to ${MAX_WORK_PROOF_LIMIT}` });
+          const params = url.searchParams;
+          if ([...params.keys()].some(key => key !== "range" && key !== "page" && key !== "cwd") || params.getAll("range").length > 1 || params.getAll("page").length > 1) {
+            writeJson(res, 400, { ok: false, error: "invalid activity report parameters" });
             return;
           }
-          const page = parseWorkProofPage(url.searchParams.get("page"));
-          if (page === undefined) {
+          const range = params.get("range") ?? "today";
+          if (range !== "today" && range !== "7d") {
+            writeJson(res, 400, { ok: false, error: "range must be today or 7d" });
+            return;
+          }
+          const rawPage = params.get("page") ?? "1";
+          const page = Number(rawPage);
+          if (!/^\d+$/.test(rawPage) || !Number.isSafeInteger(page) || page < 1) {
             writeJson(res, 400, { ok: false, error: "page must be a positive integer" });
             return;
           }
@@ -975,14 +981,11 @@ export function makeManagerRoutes(options: ManagerApiOptions = {}): WebRoute[] {
           let value: Awaited<ReturnType<typeof buildWorkProofView>>;
           try {
             value = await buildWorkProofView({
-              ovcliPath,
-              workProofPath,
+              now: options.workProofNow,
               timeoutMs: options.workProofTimeoutMs,
               store: options.workProofStore,
-              recallAvailable: options.workProofRecallAvailable,
               titleServices: options.workProofTitleServices,
-              connection: options.workProofConnection,
-            }, { limit, page, signal: controller.signal });
+            }, { range, page, signal: controller.signal });
           } finally {
             res.off("close", abort);
             req.off("aborted", abort);

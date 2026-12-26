@@ -1,69 +1,38 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFile } from "node:fs/promises";
-import {
-  FLOW_CONTRACT_FILES,
-  WORK_PROOF_CONTRACT_FILES,
-  verifySharedFlowSources,
-  verifyWorkProofContract,
-  verifyWorkProofSources,
-} from "../../lib/openviking-flow-contract.js";
+import { FLOW_CONTRACT_FILES, WORK_PROOF_CONTRACT_FILES, verifySharedFlowSources, verifyWorkProofContract, verifyWorkProofSources } from "../../lib/openviking-flow-contract.js";
 
 const base = new URL("../../node_modules/@openviking/dsh-memory-plugin/", import.meta.url);
-const FLOW = "shared/flow/index.mjs";
-const PROMPT = "shared/flow/prompt.mjs";
-const [flow, prompt] = await Promise.all([
-  readFile(new URL(FLOW, base), "utf8"),
-  readFile(new URL(PROMPT, base), "utf8"),
-]);
-const sharedFiles = Object.fromEntries(await Promise.all(FLOW_CONTRACT_FILES.map(async (file) => [file, await readFile(new URL(file, base), "utf8")])));
-const files = { [FLOW]: flow, [PROMPT]: prompt };
-const compatible = { kind: "compatible", contract: "shared-flow-read-v1" };
+const flow = "shared/flow/index.mjs", prompt = "shared/flow/prompt.mjs", capture = "shared/flow/capture.mjs", commit = "shared/flow/commit.mjs";
+const files = Object.fromEntries(await Promise.all([...new Set([...FLOW_CONTRACT_FILES, ...WORK_PROOF_CONTRACT_FILES])].map(async name => [name, await readFile(new URL(name, base), "utf8")])));
+const yes = { capture: true, commit: true, recall: true, skip: true };
+const no = { capture: false, commit: false, recall: false, skip: false };
 
-test("the installed official package exposes the work-proof observer", () => {
-  assert.equal(verifyWorkProofSources(files), true);
-  assert.equal(verifyWorkProofContract(new URL("index.mjs", base).href), true);
-  assert.deepEqual([...WORK_PROOF_CONTRACT_FILES], [FLOW, PROMPT]);
-  assert.deepEqual([...FLOW_CONTRACT_FILES], ["index.mjs", "host.mjs", FLOW], "the capability probe stays out of the gate contract");
+test("installed official module provides independently audited observer fields", () => {
+  assert.deepEqual(verifyWorkProofSources(files), yes);
+  assert.deepEqual(verifyWorkProofContract(new URL("index.mjs", base).href), yes);
+  assert.deepEqual(verifyWorkProofContract("https://example.invalid/index.mjs"), no);
 });
-
-test("removing host.observe hides recall statistics without disabling the session gate", () => {
-  const mutated = flow.replace("host.observe(ctx, ctx.outcome)", "host.observer(ctx, ctx.outcome)");
-  assert.notEqual(mutated, flow);
-  assert.equal(verifyWorkProofSources({ ...files, [FLOW]: mutated }), false);
-  assert.deepEqual(verifySharedFlowSources({ ...sharedFiles, [FLOW]: mutated }), compatible, "the gate contract does not depend on recall observation");
+test("observer ABI drift disables statistics, never the shared-flow session gate", () => {
+  for (const [before, after] of [["host.observe(ctx, ctx.outcome)", "host.observe(other, ctx.outcome)"], ["nativeSessionId: nativeId", "sourceSessionId: nativeId"]]) {
+    const mutated = { ...files, [flow]: files[flow].replace(before, after) + "\nfunction decoy(){host.observe(ctx, ctx.outcome)}" };
+    assert.notEqual(mutated[flow], files[flow]);
+    assert.deepEqual(verifyWorkProofSources(mutated), no);
+    assert.equal(verifySharedFlowSources(mutated).kind, "compatible");
+  }
 });
-
-test("removing the prompt recall outcome hides recall statistics", () => {
-  const mutated = prompt.replace("ctx.outcome.recall =", "ctx.review.recall =");
-  assert.notEqual(mutated, prompt);
-  assert.equal(verifyWorkProofSources({ ...files, [PROMPT]: mutated }), false);
-  assert.deepEqual(verifySharedFlowSources(sharedFiles), compatible);
-});
-
-test("a missing or unparseable work-proof module is unavailable without throwing", () => {
-  assert.equal(verifyWorkProofSources({ ...files, [FLOW]: undefined }), false);
-  assert.equal(verifyWorkProofSources({ ...files, [PROMPT]: undefined }), false);
-  assert.equal(verifyWorkProofSources({ ...files, [FLOW]: "not javascript {" }), false);
-  assert.equal(verifyWorkProofSources({ ...files, [PROMPT]: "not javascript {" }), false);
-  assert.equal(verifyWorkProofContract("https://example.invalid/index.mjs"), false);
-});
-
-test("a lookalike observe call outside runStage is not capability evidence", () => {
-  const withoutObserve = flow.replace("host.observe(ctx, ctx.outcome)", "host.observer(ctx, ctx.outcome)");
-  const decoy = `${withoutObserve}\nfunction elsewhere() { host.observe(ctx, ctx.outcome); }\n`;
-  assert.equal(verifyWorkProofSources({ ...files, [FLOW]: decoy }), false);
-});
-
-test("observe must receive the same runStage context and outcome, not lookalike arguments", () => {
-  const otherArgs = flow.replace("host.observe(ctx, ctx.outcome)", "host.observe({}, { recall: {} })");
-  assert.notEqual(otherArgs, flow);
-  assert.equal(verifyWorkProofSources({ ...files, [FLOW]: otherArgs }), false);
-});
-
-test("a recall assignment outside promptSubmit is not evidence for the prompt stage", () => {
-  const without = prompt.replace("ctx.outcome.recall =", "ctx.review.recall =");
-  const decoy = `${without}\nfunction elsewhere(ctx) { ctx.outcome.recall = {}; }\n`;
-  assert.notEqual(without, prompt);
-  assert.equal(verifyWorkProofSources({ ...files, [PROMPT]: decoy }), false);
+test("a missing, unparseable or lookalike outcome disables only its own capability", () => {
+  for (const [module, before, after, expected] of [
+    [prompt, "ctx.outcome.recall =", "ctx.other.recall =", { recall: false }],
+    [flow, "ctx.outcome.skip = skip", "ctx.outcome.skip = false", { skip: false }],
+    [capture, "queued: result.queued, failed: result.failed, held: unsettled };", "queued: result.failed, failed: result.failed, held: unsettled };", { capture: false }],
+    [commit, "if (committed.ok) ctx.outcome.committed = true", "if (committed.pendingQueued) ctx.outcome.committed = true", { commit: false }],
+  ]) {
+    const changed = files[module].replace(before, after);
+    assert.notEqual(changed, files[module]);
+    assert.deepEqual(verifyWorkProofSources({ ...files, [module]: changed }), { ...yes, ...expected });
+  }
+  assert.deepEqual(verifyWorkProofSources({ ...files, [prompt]: "invalid {" }), { ...yes, recall: false });
+  assert.deepEqual(verifyWorkProofSources({ ...files, [commit]: undefined }), { ...yes, commit: false });
 });

@@ -30,10 +30,10 @@ import { sharedFlowPolicy, type FlowPolicy } from "./openviking-flow-gate.js";
 import { officialConfigBinding } from "./openviking-config-bindings.js";
 import { loadSessionModesSync, saveSessionMode } from "./session-mode-preferences.js";
 import type { MemoryAdmission, MemoryMode } from "./session-admission.js";
-import { WorkProofStore, resolveWorkProofPath } from "./work-proof-store.js";
+import { ActivityStore } from "./activity-store.js";
+import type { ActivityCapabilities, ActivityInput, ActivityReason } from "./activity-types.js";
 import { installWorkProofObserver, type WorkProofObserverHandle } from "./work-proof-observer.js";
 import { workProofTitleServicesOf } from "./work-proof-titles.js";
-import { resolveWorkProofOfficialConnection } from "./work-proof-connection.js";
 
 export const name = "openviking-manager";
 export const inject = ["webServer", "tools"];
@@ -160,13 +160,11 @@ function rememberAgentsOf(host: HostContext): McpToolAgent[] {
 export function apply(ctx: Context): void {
   const host = ctx as unknown as HostContext;
   const preferencesPath = resolveUiPreferencesPath();
-  // Counters only: the observer records recall outcomes as the official flow
-  // runs; message and commit totals come from the server when the report is
-  // read. No prompt or message text ever enters this file.
-  const workProof = new WorkProofStore(resolveWorkProofPath(), {
-    onError: (error) => host.logger?.warn?.("openviking-manager: could not persist work-proof counters", error),
-  });
-  host.effect(() => () => workProof.dispose(), "openviking-manager: flush work-proof counters");
+  const activity = new ActivityStore();
+  const recordActivity = (input: ActivityInput) => {
+    try { activity.record(input); } catch { /* Telemetry must not change the observed operation. */ }
+  };
+  host.effect(() => () => activity.dispose(), "openviking-manager: flush local activity counters");
   // Read once before the admission registry exists: a malformed or missing
   // file falls back to the defaults, which keep every session full until the
   // user picks a per-session mode.
@@ -222,6 +220,18 @@ export function apply(ctx: Context): void {
     } catch { return undefined; }
   };
   let workProofObserver: WorkProofObserverHandle | undefined;
+  const noCoverage: ActivityCapabilities = { capture: false, recall: false, commit: false, skip: false };
+  const supportedCoverage = resolvedOpenVikingAdapter.kind === "flow" ? resolvedOpenVikingAdapter.workProof : noCoverage;
+  let lastCoverage: ActivityCapabilities | undefined;
+  const sampleCoverage = () => {
+    const active = workProofObserver?.isInstalled() === true && activeOfficialFiber() !== undefined;
+    const coverage = active ? supportedCoverage : noCoverage;
+    if (lastCoverage !== coverage) {
+      activity.setCoverage(coverage);
+      lastCoverage = coverage;
+    }
+    return active;
+  };
   const officialHostContext = () => {
     const fiber = activeOfficialFiber();
     if (!officialConfigBinding?.plugin || !fiber) return undefined;
@@ -237,19 +247,26 @@ export function apply(ctx: Context): void {
     };
   };
   host.effect(() => {
-    if (resolvedOpenVikingAdapter.kind !== "flow" || !resolvedOpenVikingAdapter.workProof) return;
+    if (resolvedOpenVikingAdapter.kind !== "flow" || !Object.values(resolvedOpenVikingAdapter.workProof).some(Boolean)) {
+      sampleCoverage();
+      return;
+    }
     try {
-      const handle = installWorkProofObserver(resolvedOpenVikingAdapter.host, workProof, {
-        // Only the one active official fiber may attribute its generated recall
-        // contexts to this manager. A declared-but-pending fiber is not enough.
-        isActive: () => activeOfficialFiber() !== undefined,
+      const handle = installWorkProofObserver(resolvedOpenVikingAdapter.host, { record: recordActivity }, {
+        capabilities: resolvedOpenVikingAdapter.workProof,
+        isActive: sampleCoverage,
+        onOwnershipChange: () => { if (workProofObserver) sampleCoverage(); },
       });
       workProofObserver = handle;
+      sampleCoverage();
+      const offStatus = host.on("internal/status", () => { sampleCoverage(); });
       return () => {
+        offStatus();
         if (workProofObserver === handle) workProofObserver = undefined;
         handle.dispose();
       };
     } catch (error) {
+      sampleCoverage();
       host.logger?.warn?.("openviking-manager: could not install the work-proof observer", error);
     }
   }, "openviking-manager: observe official flow outcomes");
@@ -401,27 +418,16 @@ export function apply(ctx: Context): void {
       workspacePaths: () => workspacePathsOf(host),
       allowedHosts: allowedHostsOf(host),
       preferencesPath,
-      workProofStore: workProof,
+      workProofStore: { snapshot: () => { sampleCoverage(); return activity.snapshot(); } },
+      recordManagerActivity: recordActivity,
       workProofTitleServices: () => workProofTitleServicesOf(host),
-      workProofConnection: async () => {
-        const live = officialHostContext();
-        if (!live || !officialConfigBinding?.entry) return undefined;
-        // Resolve on every read: Cordis restarts a fiber in place, so object
-        // identity or a cached connection cannot prove which config is active.
-        const fresh = await resolveWorkProofOfficialConnection(officialConfigBinding.entry, live.input, live.cwd);
-        return fresh === null ? undefined : fresh;
-      },
-      workProofRecallAvailable: () => resolvedOpenVikingAdapter.kind === "flow"
-        && resolvedOpenVikingAdapter.workProof === true
-        && workProofObserver?.isInstalled() === true
-        && activeOfficialFiber() !== undefined,
       officialPackageDir: officialConfigBinding?.officialPackageDir,
       commitContext: officialHostContext,
       sessionAdmission: {
         get: id => policyFor(id, "agent/created"),
         requestedMode: id => admission.requestedMode(id),
         setMode: async (id, mode) => {
-          await saveSessionMode(preferencesPath, id, mode);
+          const changed = await saveSessionMode(preferencesPath, id, mode);
           try {
             // The file is already durable. This read repairs and publishes the
             // runtime table, proving what the next step will enforce. A failed
@@ -432,6 +438,7 @@ export function apply(ctx: Context): void {
             for (const [sessionId, selected] of Object.entries(loaded)) configuredModes.set(sessionId, selected);
             preferenceError = false;
           } catch (error) { preferenceError = true; throw error; }
+          return changed;
         },
       },
       onPreferencesSaved: (preferences) => {
@@ -606,15 +613,19 @@ export function apply(ctx: Context): void {
     if (id) admission.observeSession(exec.agent?.session ?? { id });
     const policy = id ? policyFor(id, "session/event") : undefined;
     const enabled = isOpenVikingEnabledForActiveStep(exec.agent?.id);
+    const onDenial = (denial: string | undefined, reason: ActivityReason) => {
+      if (denial) recordActivity({ metric: "toolDenied", count: 1, ...(id ? { sessionId: id } : {}), reason, stage: "tool" });
+      return denial;
+    };
     // A session that is off, or the manager's MCP level off, closes the surface
     // first; the MCP level still governs the remaining four-level policy.
-    if (!enabled || policy?.mode === "off") return openVikingToolDenialReason(exec.name, false, mcpPolicy.mode);
-    if (mcpPolicy.mode === "off") return openVikingToolDenialReason(exec.name, true, "off");
+    if (!enabled || policy?.mode === "off") return onDenial(openVikingToolDenialReason(exec.name, false, mcpPolicy.mode), "off");
+    if (mcpPolicy.mode === "off") return onDenial(openVikingToolDenialReason(exec.name, true, "off"), "off");
     if (!id) return undefined;
     if (policy?.mode === "read-only") {
       const denied = openVikingReadOnlyToolDenialReason(exec.name, exec.definition);
-      if (denied) return denied;
+      if (denied) return onDenial(denied, "readOnly");
     }
-    return openVikingToolDenialReason(exec.name, true, mcpPolicy.mode);
+    return onDenial(openVikingToolDenialReason(exec.name, true, mcpPolicy.mode), mcpPolicy.mode === "read-only" ? "readOnly" : "other");
   }), "openviking-manager: gate OpenViking MCP tools");
 }

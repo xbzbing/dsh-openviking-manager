@@ -18,6 +18,7 @@ interface RouteOptions {
   restart(req: IncomingMessage): Promise<RestartResult>;
   isRestarting(): boolean;
   onSaved(): void;
+  onSaveFailed(): void;
 }
 
 /** File saves and reload acknowledgements are separate outcomes. A save holds
@@ -51,7 +52,11 @@ export function makeCommitTuningRoute(options: RouteOptions): WebRoute {
           if (options.isRestarting()) return { blocked: "restart-in-progress" } as const;
           if ((await options.read(req)).kind !== "ready") return { blocked: "commit-tuning-unavailable" } as const;
           const fileRevision = await options.fileRevision(req, revision);
-          const save = await saveCommitTuning(options.configPath, values, fileRevision, options.officialPackageDir());
+          const packageDir = options.officialPackageDir();
+          const save = await saveCommitTuning(options.configPath, values, fileRevision, packageDir).catch(error => {
+            if (!(error instanceof RevisionConflictError)) options.onSaveFailed();
+            throw error;
+          });
           if (save.changed) options.onSaved();
           return { save };
         });

@@ -1,5 +1,6 @@
 import { readFileSync, statSync } from "node:fs";
 import { parse } from "acorn";
+import type { ActivityCapabilities } from "./activity-types.js";
 
 export type ContractResult =
   | { kind: "compatible"; contract: "shared-flow-read-v1" }
@@ -199,11 +200,13 @@ function verifyFlow(source: string | undefined): void {
 }
 
 const PROMPT = "shared/flow/prompt.mjs";
+const CAPTURE = "shared/flow/capture.mjs";
+const COMMIT = "shared/flow/commit.mjs";
 
 /** Files read by the non-blocking work-proof capability probe. Deliberately
  * separate from FLOW_CONTRACT_FILES: a missing recall observation point must
  * only hide recall statistics, never take the session gate down with it. */
-export const WORK_PROOF_CONTRACT_FILES = Object.freeze([FLOW, PROMPT]);
+export const WORK_PROOF_CONTRACT_FILES = Object.freeze([FLOW, PROMPT, CAPTURE, COMMIT]);
 
 function callsHostObserve(run: Ast): boolean {
   const hostName = run.params?.[0]?.type === "Identifier" ? run.params[0].name as string : undefined;
@@ -226,64 +229,68 @@ function callsHostObserve(run: Ast): boolean {
       || node.init?.type !== "ObjectExpression") return;
     const keys = new Set((node.init.properties ?? []).map((property: Ast) =>
       property.key?.name ?? property.key?.value));
-    if (keys.has("outcome") && keys.has("cfg")) bound = true;
+    if (keys.has("outcome") && keys.has("stage") && keys.has("nativeSessionId")) bound = true;
   }, []);
   return bound;
 }
 
-function assignsRecallOutcome(tree: Ast): boolean {
-  let prompt: Ast;
-  try {
-    prompt = moduleDeclaration(tree, "promptSubmit");
-  } catch {
-    return false;
-  }
-  if (!isFunction(prompt)) return false;
-  const contextName = prompt.params?.[0]?.type === "Identifier" ? prompt.params[0].name as string : undefined;
-  if (contextName === undefined) return false;
+function member(node: Ast | undefined, key: string): Ast | undefined {
+  return node?.type === "MemberExpression" && !node.computed && node.property?.name === key ? node.object : undefined;
+}
+
+function identifier(node: Ast | undefined, name: string): boolean {
+  return node?.type === "Identifier" && node.name === name;
+}
+
+function hasOutcome(fn: Ast, ctxName: string, field: string, accept: (value: Ast, parents: readonly Ast[]) => boolean): boolean {
   let found = false;
-  walk(prompt, (node) => {
-    if (node.type !== "AssignmentExpression" || node.left?.type !== "MemberExpression" || node.left.computed) return;
-    if (node.left.property?.name !== "recall" || node.left.object?.type !== "MemberExpression" || node.left.object.computed) return;
-    if (node.left.object.property?.name === "outcome"
-      && node.left.object.object?.type === "Identifier"
-      && node.left.object.object.name === contextName) found = true;
+  walk(fn, (node, parents) => {
+    if (node.type === "AssignmentExpression" && node.operator === "=" && identifier(member(member(node.left, field), "outcome"), ctxName)
+      && accept(node.right, parents)) found = true;
   }, []);
   return found;
 }
 
-/** Non-executing capability probe for the work-proof observer: the shared
- * flow must call `host.observe(...)` inside `runStage` and the prompt stage
- * must write `outcome.recall`. Only tell whether recall counting can work;
- * the session gate never consults this result. */
-export function verifyWorkProofSources(files: Record<string, string | undefined>): boolean {
-  try {
-    const flow = files[FLOW];
-    const prompt = files[PROMPT];
-    if (flow === undefined || prompt === undefined) return false;
-    const run = moduleDeclaration(parseModule(flow), "runStage");
-    if (!isFunction(run)) return false;
-    return callsHostObserve(run) && assignsRecallOutcome(parseModule(prompt));
-  } catch {
-    return false;
-  }
+function declaration(source: string | undefined, name: string): Ast | undefined {
+  if (source === undefined) return undefined;
+  try { return moduleDeclaration(parseModule(source), name); } catch { return undefined; }
+}
+
+export function verifyWorkProofSources(files: Record<string, string | undefined>): ActivityCapabilities {
+  const capabilities = { capture: false, recall: false, commit: false, skip: false };
+  const run = declaration(files[FLOW], "runStage");
+  if (!run || !isFunction(run) || !callsHostObserve(run)) return capabilities;
+  capabilities.skip = hasOutcome(run, "ctx", "skip", value => identifier(value, "skip"));
+  const prompt = declaration(files[PROMPT], "promptSubmit");
+  capabilities.recall = !!prompt && hasOutcome(prompt, prompt.params?.[0]?.name, "recall", value => value.type === "ObjectExpression" &&
+    value.properties.some((property: Ast) => property.type === "SpreadElement")) &&
+    hasOutcome(run, "ctx", "context", value => identifier(member(value, "context"), "output"));
+  const capture = declaration(files[CAPTURE], "captureTurns");
+  capabilities.capture = !!capture && hasOutcome(capture, capture.params?.[0]?.name, "capture", value => {
+    if (value.type !== "ObjectExpression") return false;
+    const field = (name: string) => value.properties.find((property: Ast) => !property.computed && property.key?.name === name)?.value;
+    return identifier(field("sent"), "sent") && identifier(member(field("queued"), "queued"), "result");
+  });
+  const commit = declaration(files[COMMIT], "commitWhenDue");
+  capabilities.commit = !!commit && hasOutcome(commit, commit.params?.[0]?.name, "committed", (value, parents) => {
+    const guard = parents.at(-2);
+    return value.type === "Literal" && value.value === true && guard?.type === "IfStatement" && guard.consequent === parents.at(-1)
+      && identifier(member(guard.test, "ok"), "committed");
+  });
+  return capabilities;
 }
 
 /** Bounded file read for `verifyWorkProofSources`; never evaluates JS. */
-export function verifyWorkProofContract(entry: string): boolean {
-  try {
-    const files: Record<string, string | undefined> = {};
-    let size = 0;
-    for (const file of WORK_PROOF_CONTRACT_FILES) {
+export function verifyWorkProofContract(entry: string): ActivityCapabilities {
+  const files: Record<string, string | undefined> = {};
+  for (const file of WORK_PROOF_CONTRACT_FILES) {
+    try {
       const url = new URL(file, entry);
       const bytes = statSync(url).size;
-      if (bytes > 1_000_000 || (size += bytes) > 2_000_000) return false;
-      files[file] = readFileSync(url, "utf8");
-    }
-    return verifyWorkProofSources(files);
-  } catch {
-    return false;
+      if (bytes <= 1_000_000) files[file] = readFileSync(url, "utf8");
+    } catch { /* Independent optional data source. */ }
   }
+  return verifyWorkProofSources(files);
 }
 
 /** Nonexecuting package verification; no official import happens on failure. */

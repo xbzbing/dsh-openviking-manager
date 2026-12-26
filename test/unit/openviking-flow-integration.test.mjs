@@ -124,8 +124,8 @@ test("a resumed child of an off parent is admitted before official startup", { t
 });
 
 
-test("the real official flow feeds the manager work-proof ledger across supported versions", { timeout: 180_000 }, async context => {
-  for (const version of ["1.0.0", "1.0.8", "1.0.12"]) {
+test("the real official flow feeds local instance metrics across supported versions", { timeout: 180_000 }, async context => {
+  for (const version of ["1.0.0", "1.0.1", "1.0.2", "1.0.8", "1.0.12"]) {
     const root = await realpath(await mkdtemp(join(tmpdir(), "ovm-real-flow-")));
     await mkdir(join(root, "workspace"));
     try {
@@ -136,6 +136,7 @@ test("the real official flow feeds the manager work-proof ledger across supporte
           env: {
             PATH: process.env.PATH || "",
             HOME: root, USERPROFILE: root, TMPDIR: root,
+            OVM_STATS_SLOT: "local-flow-fixture",
             DSH_HOME: join(root, "dsh"), OPENVIKING_HOME: join(root, "ov"),
             OPENVIKING_CLI_CONFIG_FILE: join(root, "ov", "ovcli.conf"),
             OPENVIKING_CONFIG_FILE: join(root, "ov", "ov.conf"),

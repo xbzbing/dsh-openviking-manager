@@ -1,120 +1,86 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {
-  RECALL_CONTEXT_MARKER,
-  installWorkProofObserver,
-  recallOutcomeOf,
-} from "../../lib/work-proof-observer.js";
-import { workProofSourceIdOfConnection } from "../../lib/work-proof-source.js";
+import { activityOf, installWorkProofObserver } from "../../lib/work-proof-observer.js";
 
-const cfg = { baseUrl: "http://ov.example:1933/", account: "acct", user: "alice" };
-const sourceId = workProofSourceIdOfConnection({ url: cfg.baseUrl, account: cfg.account, user: cfg.user });
-const ctx = { sessionId: "dsh-session-a", stage: "prompt", cfg };
-const hit = { sessionId: "dsh-session-a", sourceId, recall: "hit" };
+const caps = { capture: true, recall: true, commit: true, skip: true };
+const ctx = { nativeSessionId: "local-id", sessionId: "remote-id", stage: "prompt" };
+const context = "<openviking-context>\nRelevant context from OpenViking. Some private context\n</openviking-context>";
+const record = (metric, count = 1, extra = {}) => ({ sessionId: "local-id", metric, count, ...extra });
 
-test("classifies generated recall outcomes from the official observer fields", () => {
-  assert.deepEqual(recallOutcomeOf(ctx, { recall: { stage: "server_assembled", contentCount: 1 } }), hit);
-  assert.deepEqual(recallOutcomeOf(ctx, { recall: { stage: "ranked", contentCount: 3 } }), hit);
-  assert.deepEqual(recallOutcomeOf(ctx, { recall: { stage: "server_assembled", contentCount: 0 } }), hit);
-  assert.deepEqual(recallOutcomeOf(ctx, { recall: { stage: "ranked", contentCount: 0 } }), hit);
-  assert.deepEqual(recallOutcomeOf(ctx, { recall: { stage: "no_results", contentCount: 0 } }), { ...hit, recall: "miss" });
-  assert.deepEqual(recallOutcomeOf(ctx, { recall: { stage: "filtered_out", contentCount: 0 } }), { ...hit, recall: "miss" });
-  assert.deepEqual(recallOutcomeOf(ctx, { recall: { stage: "request_rejected", contentCount: 0 } }), { ...hit, recall: "error" });
-  assert.deepEqual(recallOutcomeOf(ctx, { recall: { stage: "error", contentCount: 0 } }), { ...hit, recall: "error" });
-  assert.deepEqual(recallOutcomeOf(ctx, { recall: { stage: "ranked", error: "timeout", contentCount: 0 } }), { ...hit, recall: "error" });
+test("records local capture message counts and confirmed boundary commits, without guessing failures", () => {
+  const outcome = { capture: { sent: 2, queued: 3, failed: 8 }, committed: true };
+  assert.deepEqual(activityOf({ ...ctx, stage: "compactSoon" }, outcome, caps), [record("sent", 2), record("queued", 3), record("commitCompact")]);
+  assert.deepEqual(activityOf({ ...ctx, stage: "end" }, { committed: true }, caps), [record("commitEnd")]);
+  assert.deepEqual(activityOf({ ...ctx, stage: "turnEnd" }, { capture: { sent: -1, queued: 0.5 }, committed: true }, caps), []);
+  assert.deepEqual(activityOf({ ...ctx, stage: "end" }, { pendingQueued: true, error: "private response" }, caps), []);
+  assert.deepEqual(activityOf(ctx, outcome, caps), []);
+  assert.deepEqual(activityOf({ ...ctx, stage: "end", nativeSessionId: undefined }, outcome, caps), [], "never infer native id from remote name");
+  assert.deepEqual(activityOf({ ...ctx, stage: "end" }, outcome, { ...caps, capture: false }), [record("commitEnd")]);
 });
 
-test("the metric is generation: a generated block remains counted after cancellation or an off switch", () => {
-  const aborted = { ...ctx, payload: { signal: AbortSignal.abort() }, cfg: { ...cfg, enabled: false } };
-  assert.deepEqual(recallOutcomeOf(aborted, { recall: { stage: "ranked", contentCount: 2 } }), hit);
+test("separates fresh recall outcomes, generated cached context and deliberate non-attempts", () => {
+  for (const [stage, metric] of [["ranked", "recallHit"], ["server_assembled", "recallHit"], ["filtered_out", "recallMiss"], ["no_results", "recallMiss"], ["error", "recallError"], ["request_rejected", "recallError"]]) {
+    assert.deepEqual(activityOf(ctx, { recall: { stage }, context }, caps), [record(metric)]);
+  }
+  assert.deepEqual(activityOf(ctx, { recall: { stage: "ranked", error: "private response" } }, caps), [record("recallError")]);
+  assert.deepEqual(activityOf(ctx, { context }, caps), [record("recallCache")]);
+  const wrapped = `<openviking-context source="session-start">\n${context}\n</openviking-context>`;
+  assert.deepEqual(activityOf(ctx, { context: wrapped }, caps), [], "quoted marker in profile/archive is not cache reuse");
+  assert.deepEqual(activityOf(ctx, { context: `${wrapped}\n\n${context}` }, caps), [record("recallCache")]);
+  for (const stage of ["disabled", "no_query", "unknown"]) assert.deepEqual(activityOf(ctx, { recall: { stage }, context }, caps), []);
+  assert.deepEqual(activityOf(ctx, { context }, { ...caps, recall: false }), []);
+  assert.deepEqual(activityOf({ ...ctx, stage: "start" }, { context }, caps), []);
 });
 
-test("deliberate non-attempts, unsourced events and unrelated stages are not counted", () => {
-  assert.equal(recallOutcomeOf(ctx, { recall: { stage: "disabled" } }), undefined);
-  assert.equal(recallOutcomeOf(ctx, { recall: { stage: "no_query" } }), undefined);
-  assert.equal(recallOutcomeOf(ctx, { recall: { stage: "something-new" } }), undefined);
-  assert.equal(recallOutcomeOf(ctx, { skip: "openviking-manager-disabled" }), undefined);
-  assert.equal(recallOutcomeOf(ctx, { capture: { sent: 2, queued: 0, failed: 0, held: 0 } }), undefined);
-  assert.equal(recallOutcomeOf(ctx, { committed: true }), undefined);
-  assert.equal(recallOutcomeOf({ ...ctx, stage: "start" }, { context: `<openviking-context source="session-start">profile only</openviking-context>` }), undefined);
-  assert.equal(recallOutcomeOf({ sessionId: "dsh-session-a" }, { recall: { stage: "ranked", contentCount: 1 } }), undefined, "without official cfg there is no source identity");
-  assert.equal(recallOutcomeOf({ ...ctx, cfg: { baseUrl: "" } }, { recall: { stage: "ranked", contentCount: 1 } }), undefined);
-  assert.equal(recallOutcomeOf({ ...ctx, sessionId: "" }, { recall: { stage: "ranked", contentCount: 1 } }), undefined);
-  assert.equal(recallOutcomeOf({ ...ctx, sessionId: "x".repeat(513) }, { recall: { stage: "ranked", contentCount: 1 } }), undefined);
-  assert.equal(recallOutcomeOf(null, { recall: { stage: "ranked", contentCount: 1 } }), undefined);
+test("only explicit flow skips count, once, with allowlisted stage and reason", () => {
+  for (const [skip, reason] of [["openviking-manager-disabled", "off"], ["openviking-manager-read-only", "readOnly"], ["disabled", "disabled"], ["subagent", "subagent"], ["bypass", "bypass"], ["unconfigured", "unconfigured"], ["private upstream text", "other"]]) {
+    assert.deepEqual(activityOf(ctx, { skip, recall: { stage: "ranked" } }, caps), [record("skip", 1, { stage: "prompt", reason })]);
+  }
+  assert.deepEqual(activityOf({ ...ctx, stage: "untrusted stage" }, { skip: "disabled" }, caps), [record("skip", 1, { stage: "other", reason: "disabled" })]);
+  assert.deepEqual(activityOf(ctx, { skip: "bypass" }, { ...caps, skip: false }), []);
 });
 
-test("a cached generated recall block without a fresh recall result still counts as a hit", () => {
-  const context = `<openviking-context>\n${RECALL_CONTEXT_MARKER}\n- memory one\n</openviking-context>`;
-  assert.deepEqual(recallOutcomeOf(ctx, { context }), hit);
-  assert.deepEqual(
-    recallOutcomeOf(ctx, { recall: { stage: "no_results", contentCount: 0 }, context: "<openviking-context source=\"session-start\">profile</openviking-context>" }),
-    { ...hit, recall: "miss" },
-    "a fresh recall outcome wins over the generated-context fallback",
-  );
-  assert.equal(recallOutcomeOf({ ...ctx, stage: undefined }, { context }), undefined);
-  assert.equal(recallOutcomeOf({ ...ctx, stage: "start" }, { context }), undefined);
-  assert.equal(
-    recallOutcomeOf(ctx, { context: `<openviking-context source="session-start">\n${RECALL_CONTEXT_MARKER}\n</openviking-context>` }),
-    undefined,
-    "a sourced context block is not the recall-core template",
-  );
-  assert.equal(
-    recallOutcomeOf(ctx, { context: `<openviking-context>\nA profile quoting ${RECALL_CONTEXT_MARKER}\n</openviking-context>` }),
-    undefined,
-  );
-});
-
-test("installs on the shared host, checks active ownership and restores exactly its own slot", () => {
-  const calls = [];
-  const host = { read: () => ({}), observe: (c, o) => { calls.push(["previous", c, o]); return "previous-result"; } };
-  const original = host.observe;
-  const recorded = [];
+test("observes only a live owned slot, preserves the previous observer, never blocks official flow", () => {
+  const calls = []; const rows = [];
+  const previous = function(...args) { calls.push([this, ...args]); return 123; };
+  const host = { observe: previous };
   let active = true;
-  const observer = installWorkProofObserver(host, { record: (observation) => recorded.push(observation) }, { isActive: () => active });
-  assert.notEqual(host.observe, original);
+  const observer = installWorkProofObserver(host, { record(input) { rows.push(input); throw Error("disk full"); } }, { capabilities: caps, isActive: () => active });
+  const wrapper = host.observe;
   assert.equal(observer.isInstalled(), true);
-  assert.equal(host.observe(ctx, { recall: { stage: "ranked", contentCount: 1 } }), "previous-result");
-  assert.deepEqual(calls.map((entry) => entry[0]), ["previous"]);
-  assert.deepEqual(recorded, [hit], "the previous observer's answer and arguments are preserved");
+  const outcome = { recall: { stage: "ranked" } };
+  assert.equal(host.observe(ctx, outcome), 123);
+  assert.deepEqual(rows, [record("recallHit")]);
+  assert.deepEqual(calls, [[host, ctx, outcome]]);
   active = false;
-  host.observe(ctx, { recall: { stage: "ranked", contentCount: 1 } });
-  assert.equal(recorded.length, 1, "a pending or replaced official instance records nothing");
+  host.observe(ctx, outcome);
   active = true;
-  observer.dispose();
+  host.observe = (...args) => wrapper.call(host, ...args);
   assert.equal(observer.isInstalled(), false);
-  assert.equal(host.observe, original);
-  host.observe(ctx, { recall: { stage: "ranked", contentCount: 1 } });
-  assert.equal(recorded.length, 1);
+  host.observe(ctx, outcome);
+  const replacement = host.observe;
+  observer.dispose();
+  assert.equal(host.observe, replacement);
+  assert.deepEqual(rows, [record("recallHit")]);
   assert.equal(calls.length, 3);
+  const clean = {};
+  const only = installWorkProofObserver(clean, { record() {} }, { capabilities: caps, isActive() { throw Error("registry unavailable"); } });
+  assert.doesNotThrow(() => clean.observe(ctx, outcome));
+  only.dispose();
+  assert.equal("observe" in clean, false);
 });
 
-test("removes its property when there was no observer, and never overwrites a later replacement", () => {
-  const host = { read: () => ({}) };
-  const observer = installWorkProofObserver(host, { record() {} });
-  assert.equal(typeof host.observe, "function");
-  observer.dispose();
-  assert.equal("observe" in host, false);
-  assert.equal(observer.isInstalled(), false);
-
-  const host2 = { read: () => ({}) };
-  const observer2 = installWorkProofObserver(host2, { record() {} });
-  const replacement = () => "later";
-  host2.observe = replacement;
-  assert.equal(observer2.isInstalled(), false, "a later writer means the manager no longer owns observation");
-  observer2.dispose();
-  assert.equal(host2.observe, replacement);
-});
-
-test("a throwing recorder or activity probe never breaks the flow or the chained observer", () => {
-  let chained = 0;
-  const host = { read: () => ({}), observe: () => { chained += 1; } };
-  const observer = installWorkProofObserver(host, { record() { throw new Error("disk full"); } });
-  assert.doesNotThrow(() => host.observe(ctx, { recall: { stage: "ranked", contentCount: 1 } }));
-  assert.equal(chained, 1);
-  observer.dispose();
-  const observer2 = installWorkProofObserver(host, { record() {} }, { isActive: () => { throw new Error("gate gone"); } });
-  assert.doesNotThrow(() => host.observe(ctx, { recall: { stage: "ranked", contentCount: 1 } }));
-  assert.equal(chained, 2);
-  observer2.dispose();
+test("two managers sharing an official host disable ambiguous attribution until one remains", () => {
+  const host = { observe() { return 123; } };
+  const original = host.observe; const rowsA = []; const rowsB = [];
+  const add = rows => installWorkProofObserver(host, { record: row => rows.push(row) }, { capabilities: caps });
+  const first = add(rowsA); const second = add(rowsB);
+  assert.equal(first.isInstalled(), false); assert.equal(second.isInstalled(), false);
+  assert.equal(host.observe(ctx, { context }), 123);
+  assert.deepEqual([rowsA, rowsB], [[], []]);
+  first.dispose();
+  assert.equal(second.isInstalled(), true);
+  host.observe(ctx, { context });
+  assert.deepEqual(rowsB, [record("recallCache")]);
+  second.dispose(); assert.equal(host.observe, original);
 });

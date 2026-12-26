@@ -2,14 +2,15 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   resolveWorkProofSessionTitles,
-  workProofDshSessionId,
   workProofTitleServicesOf,
 } from "../../lib/work-proof-titles.js";
 
-test("only OpenViking's dsh-prefixed ids map back to DSH session ids", () => {
-  assert.equal(workProofDshSessionId("dsh-session-abc"), "session-abc");
-  assert.equal(workProofDshSessionId("session-abc"), undefined);
-  assert.equal(workProofDshSessionId("dsh-"), undefined);
+test("a native id that begins with dsh- must not match a different session", async () => {
+  const titles = await resolveWorkProofSessionTitles(["dsh-session-abc"], {
+    sessionQuery: { listSessions: async () => [{ header: { id: "session-abc" } }] },
+    sessionProjections: { getProjectionsFromCache: () => ({ values: { title: "wrong session" } }) },
+  });
+  assert.deepEqual([...titles], []);
 });
 
 test("resolves live and cold session titles from the host projections", async () => {
@@ -18,7 +19,7 @@ test("resolves live and cold session titles from the host projections", async ()
   const coldHeader = { id: "session-cold", version: 3 };
   const calls = [];
   const titles = await resolveWorkProofSessionTitles(
-    ["dsh-session-live", "dsh-session-cold", "dsh-session-missing", "not-a-dsh-session"],
+    ["session-live", "session-cold", "session-missing"],
     {
       sessionQuery: {
         listSessions: async () => [
@@ -45,15 +46,15 @@ test("resolves live and cold session titles from the host projections", async ()
     },
   );
   assert.deepEqual([...titles], [
-    ["dsh-session-live", "排查报表"],
-    ["dsh-session-cold", "核对召回"],
+    ["session-live", "排查报表"],
+    ["session-cold", "核对召回"],
   ]);
   assert.deepEqual(calls, ["live", "cache:session-cold"]);
 });
 
 test("a failed or empty title never hides another title or throws", async () => {
   const titles = await resolveWorkProofSessionTitles(
-    ["dsh-session-broken", "dsh-session-empty", "dsh-session-fallback", "dsh-session-cached"],
+    ["session-broken", "session-empty", "session-fallback", "session-cached"],
     {
       sessionQuery: {
         listSessions: async () => [
@@ -78,11 +79,11 @@ test("a failed or empty title never hides another title or throws", async () => 
       },
     },
   );
-  assert.deepEqual([...titles], [["dsh-session-cached", "live title"]]);
+  assert.deepEqual([...titles], [["session-cached", "live title"]]);
 });
 
 test("a session whose live title snapshot errored may use its cached title", async () => {
-  const titles = await resolveWorkProofSessionTitles(["dsh-session-a"], {
+  const titles = await resolveWorkProofSessionTitles(["session-a"], {
     sessionQuery: { listSessions: async () => [{ header: { id: "session-a" } }] },
     sessions: { get: () => ({ id: "session-a" }) },
     sessionProjections: {
@@ -90,7 +91,7 @@ test("a session whose live title snapshot errored may use its cached title", asy
       getProjectionsFromCache: () => ({ values: { title: "cached title" } }),
     },
   });
-  assert.deepEqual([...titles], [["dsh-session-a", "cached title"]]);
+  assert.deepEqual([...titles], [["session-a", "cached title"]]);
 });
 
 test("missing services, listing failures and malformed records yield untitled data", async () => {
@@ -125,9 +126,9 @@ test("reflection reads optional services without making any a hard dependency", 
   });
 });
 
-test("a cold cache miss reads the authoritative local title before any archive fallback", async () => {
+test("a cold cache miss reads the authoritative local title", async () => {
   const readings = [];
-  const titles = await resolveWorkProofSessionTitles(["dsh-session-cold", "dsh-session-missing"], {
+  const titles = await resolveWorkProofSessionTitles(["session-cold", "session-missing"], {
     sessionQuery: {
       listSessions: async () => [{ header: { id: "session-cold" } }, { header: { id: "session-missing" } }],
       readTitleSnapshots: async (ids, signal) => {
@@ -142,7 +143,7 @@ test("a cold cache miss reads the authoritative local title before any archive f
     sessionProjections: { getProjectionsFromCache: () => undefined },
   });
   assert.deepEqual(readings, [["session-cold", "session-missing"]]);
-  assert.deepEqual([...titles], [["dsh-session-cold", "本地权威标题"]]);
+  assert.deepEqual([...titles], [["session-cold", "本地权威标题"]]);
 });
 
 test("local title resolution stays inside its deadline when a host lookup hangs", async () => {
