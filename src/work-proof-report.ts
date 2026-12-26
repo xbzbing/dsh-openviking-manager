@@ -1,194 +1,66 @@
-import type { WorkProofLedger } from "./work-proof-store.js";
-import type { WorkProofServerSnapshot } from "./work-proof-server.js";
+import {
+  ACTIVITY_METRICS, type ActivityCounts, type ActivityGroup, type ActivityMetric, type ActivityMetricValue,
+  type ActivityRange, type ActivitySnapshot, type ActivityView,
+} from "./activity-types.js";
 
-export type WorkProofServerState = "ok" | "not-configured" | "error";
+export const WORK_PROOF_PAGE_SIZE = 10;
 
-export interface WorkProofServerReport {
-  state: WorkProofServerState;
-  /** Short safe reason: unreachable, budget-exhausted, http-401, invalid-response. */
-  error?: string;
-  truncated?: boolean;
-  /** The recent-session window requested from the server list. */
-  limit?: number;
-  /** Sessions the server listed before the report applied its limit. */
-  totalSessions?: number;
-  /** Candidates whose detail could not be read. */
-  failed?: number;
-  /** Other clients' sessions on the same account, excluded from this report. */
-  ignoredSessions?: number;
-  fetchedAt?: string;
+const flowGroups: Partial<Record<ActivityMetric, ActivityGroup>> = {
+  sent: "capture", queued: "capture", recallHit: "recall", recallCache: "recall", recallMiss: "recall",
+  recallError: "recall", commitCompact: "commit", commitEnd: "commit", skip: "skip",
+};
+
+function localDate(date: Date): string {
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
 }
 
-export interface WorkProofRow {
-  sessionId: string;
-  /** DSH's client-visible session title; null when the host has none. */
-  sessionTitle: string | null;
-  /** Server cumulative captured-message count; null when not read. */
-  messages: number | null;
-  /** Server cumulative commit count; null when not read. */
-  commits: number | null;
-  /** Generated recall contexts recorded locally; null when the ledger is unreadable. */
-  recalls: number | null;
-  recallMisses: number | null;
-  recallErrors: number | null;
-  lastActivityAt: string | null;
+function metric(value: number, complete: boolean): ActivityMetricValue {
+  if (complete) return { state: "complete", value };
+  return value > 0 ? { state: "partial", value } : { state: "unavailable", value: null };
 }
 
-export type WorkProofTotalState = "complete" | "partial" | "unavailable";
-
-export interface WorkProofMetricTotal {
-  state: WorkProofTotalState;
-  /** Known lower bound, or null when no value is known. */
-  value: number | null;
+function addCounts(target: ActivityCounts, counts: ActivityCounts): void {
+  for (const key of ACTIVITY_METRICS) {
+    const value = counts[key];
+    if (value !== undefined) target[key] = (target[key] ?? 0) + value;
+  }
 }
 
-export interface WorkProofTotals {
-  sessions: WorkProofMetricTotal;
-  messages: WorkProofMetricTotal;
-  commits: WorkProofMetricTotal;
-  recalls: WorkProofMetricTotal;
-  recallMisses: WorkProofMetricTotal;
-  recallErrors: WorkProofMetricTotal;
-}
-
-export interface WorkProofReport {
-  generatedAt: string;
-  /** When the local recall ledger was first created. */
-  since: string;
-  ledger: { state: "ok" | "unreadable"; truncated: boolean };
-  /** Whether the installed official flow currently exposes the observer. A
-   * miss means recorded values are incomplete, not a confirmed zero. */
-  recall: { state: "ok" | "unavailable" };
-  /** Local rows belong to this connection, or are unscoped because no
-   * connection is configured. Rows from other sources never join server data. */
-  scope: { kind: "current" | "unscoped"; excludedSessions: number };
-  server: WorkProofServerReport;
-  totals: WorkProofTotals;
-  sessions: WorkProofRow[];
-}
-
-export interface BuildWorkProofReportInput {
-  generatedAt: string;
-  ledger: WorkProofLedger;
-  ledgerState?: WorkProofReport["ledger"]["state"];
-  recallState?: WorkProofReport["recall"]["state"];
-  snapshot?: WorkProofServerSnapshot;
-  sessionTitles?: ReadonlyMap<string, string>;
-  sourceId?: string;
-  server: WorkProofServerReport;
-}
-
-const stampValue = (value: string | null): number => (value === null ? 0 : Date.parse(value) || 0);
-
-function latestStamp(a: string | null, b: string | null): string | null {
-  if (a === null) return b;
-  if (b === null) return a;
-  return stampValue(b) > stampValue(a) ? b : a;
-}
-
-const totalOf = (state: WorkProofTotalState, value: number | null): WorkProofMetricTotal => ({ state, value });
-
-function serverTotal(
-  server: WorkProofServerReport,
-  snapshot: WorkProofServerSnapshot | undefined,
-  field: "messages" | "commits",
-): WorkProofMetricTotal {
-  if (server.state !== "ok" || snapshot === undefined) return totalOf("unavailable", null);
-  let known = 0;
-  let knownRows = 0;
-  let unknownRows = 0;
-  for (const session of snapshot.sessions) {
-    const value = session[field];
-    if (value === null) unknownRows += 1;
-    else {
-      known += value;
-      knownRows += 1;
+export function buildWorkProofReport(snapshot: ActivitySnapshot, now: Date, range: ActivityRange, requestedPage: number): ActivityView {
+  const end = localDate(now);
+  const start = range === "today" ? end : localDate(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 6));
+  const days = snapshot.days.filter(({ day }) => day >= start && day <= end);
+  const counts: ActivityCounts = {};
+  const rows = new Map<string, ActivityView["sessions"][number]>();
+  const incomplete = new Set(days.flatMap(day => day.incomplete));
+  const managementComplete = !days.some(day => day.managementIncomplete);
+  const sessionDetailsTruncated = days.some(day => day.truncated);
+  for (const day of days) {
+    addCounts(counts, day.counts);
+    for (const { sessionId, lastAt, counts: contribution } of day.sessions) {
+      const row = rows.get(sessionId) ?? { sessionId, lastAt, title: null, counts: {} };
+      addCounts(row.counts, contribution);
+      if (row.lastAt < lastAt) row.lastAt = lastAt;
+      rows.set(sessionId, row);
     }
   }
-  const incomplete = unknownRows > 0 || snapshot.failed > 0 || snapshot.truncated;
-  if (knownRows === 0 && (unknownRows > 0 || snapshot.failed > 0)) return totalOf("unavailable", null);
-  if (incomplete) return totalOf("partial", known);
-  return totalOf("complete", known);
-}
-
-/** Join the two evidence sources without inventing numbers: server metadata
- * owns message/commit totals, the local ledger owns generated-recall counts.
- * Unknown values stay null; only a confirmed zero-only session is omitted. */
-export function buildWorkProofReport(input: BuildWorkProofReportInput): WorkProofReport {
-  const scoped = input.sourceId === undefined
-    ? input.ledger.sessions
-    : input.ledger.sessions.filter((session) => session.sourceId === input.sourceId);
-  const excludedSessions = input.ledger.sessions.length - scoped.length;
-  const localById = new Map(scoped.map((session) => [session.sessionId, session]));
-  const remoteById = new Map((input.snapshot?.sessions ?? []).map((session) => [session.sessionId, session]));
-  const sessions: WorkProofRow[] = [];
-  const readable = input.ledgerState !== "unreadable";
-  const add = (sessionId: string, local: ReturnType<typeof localById.get>, remote: ReturnType<typeof remoteById.get>): void => {
-    const recalls = readable ? local?.recallHits ?? 0 : null;
-    const recallMisses = readable ? local?.recallMisses ?? 0 : null;
-    const recallErrors = readable ? local?.recallErrors ?? 0 : null;
-    const messages = remote?.messages ?? null;
-    const commits = remote?.commits ?? null;
-    const knownPositive = (messages ?? 0) > 0 || (commits ?? 0) > 0;
-    const localPositive = readable && local !== undefined
-      && (local.recallHits + local.recallMisses + local.recallErrors) > 0;
-    const unknown = remote !== undefined && (messages === null || commits === null);
-    if (!knownPositive && !localPositive && !unknown) return;
-    sessions.push({
-      sessionId,
-      sessionTitle: input.sessionTitles?.get(sessionId) ?? null,
-      messages,
-      commits,
-      recalls,
-      recallMisses,
-      recallErrors,
-      lastActivityAt: latestStamp(remote?.lastActivityAt ?? null, local?.lastActivityAt ?? null),
-    });
-  };
-  const joined = new Set<string>();
-  for (const sessionId of remoteById.keys()) {
-    add(sessionId, localById.get(sessionId), remoteById.get(sessionId));
-    joined.add(sessionId);
-  }
-  for (const local of scoped) {
-    if (!joined.has(local.sessionId)) add(local.sessionId, local, undefined);
-  }
-  sessions.sort((a, b) => {
-    const byTime = stampValue(b.lastActivityAt) - stampValue(a.lastActivityAt);
-    return byTime !== 0 ? byTime : a.sessionId.localeCompare(b.sessionId);
-  });
-  const recallTotal = (field: "recallHits" | "recallMisses" | "recallErrors"): WorkProofMetricTotal => {
-    if (!readable) return totalOf("unavailable", null);
-    const value = scoped.reduce((sum, session) => sum + session[field], 0);
-    const incomplete = input.recallState !== "ok" || input.ledger.truncated;
-    if (incomplete) {
-      if (input.recallState !== "ok" && value === 0) return totalOf("unavailable", null);
-      return totalOf("partial", value);
-    }
-    return totalOf("complete", value);
-  };
-  const totals: WorkProofTotals = {
-    sessions: (() => {
-      const uncertain = !readable || input.server.state === "error"
-        || (input.server.state === "ok" && ((input.snapshot?.failed ?? 0) > 0 || input.snapshot?.truncated === true));
-      if (!uncertain) return totalOf("complete", sessions.length);
-      return sessions.length > 0 ? totalOf("partial", sessions.length) : totalOf("unavailable", null);
-    })(),
-    messages: serverTotal(input.server, input.snapshot, "messages"),
-    commits: serverTotal(input.server, input.snapshot, "commits"),
-    recalls: recallTotal("recallHits"),
-    recallMisses: recallTotal("recallMisses"),
-    recallErrors: recallTotal("recallErrors"),
-  };
-
+  const healthy = snapshot.health === "ok";
+  const groupComplete = (group?: ActivityGroup): boolean => healthy &&
+    (group === undefined ? managementComplete : (snapshot.capabilities[group] && !incomplete.has(group)));
+  const totals = Object.fromEntries(ACTIVITY_METRICS.map(key => [key, metric(counts[key] ?? 0, groupComplete(flowGroups[key]))])) as ActivityView["totals"];
+  totals.commits = metric((counts.commitCompact ?? 0) + (counts.commitEnd ?? 0), groupComplete("commit"));
+  totals.sessions = metric(rows.size, healthy && managementComplete && !sessionDetailsTruncated && !incomplete.size && Object.values(snapshot.capabilities).every(Boolean));
+  const sessions = [...rows.values()].sort((a, b) => b.lastAt.localeCompare(a.lastAt) || a.sessionId.localeCompare(b.sessionId));
+  const pageSize = WORK_PROOF_PAGE_SIZE;
+  const totalPages = Math.max(1, Math.ceil(sessions.length / pageSize));
+  const page = Math.min(requestedPage, totalPages);
+  const recent = snapshot.recent.filter(event => {
+    const day = localDate(new Date(event.at));
+    return day >= start && day <= end;
+  }).sort((a, b) => b.at.localeCompare(a.at));
   return {
-    generatedAt: input.generatedAt,
-    since: input.ledger.since,
-    ledger: { state: input.ledgerState ?? "ok", truncated: input.ledger.truncated },
-    recall: { state: input.recallState ?? "ok" },
-    scope: { kind: input.sourceId === undefined ? "unscoped" : "current", excludedSessions },
-    server: input.server,
-    totals,
-    sessions,
+    range, generatedAt: now.toISOString(), since: snapshot.since, slot: snapshot.slot, health: snapshot.health,
+    capabilities: snapshot.capabilities, totals, sessions: sessions.slice((page - 1) * pageSize, page * pageSize),
+    recent, sessionDetailsTruncated, page, pageSize, totalPages,
   };
 }

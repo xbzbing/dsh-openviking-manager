@@ -5,6 +5,7 @@
 import { readFileSync } from "node:fs";
 import { wrapOpenVikingFlow, type FlowHost, type FlowPolicy } from "./openviking-flow-gate.js";
 import { verifySharedFlowContract, verifyWorkProofContract } from "./openviking-flow-contract.js";
+import type { ActivityCapabilities } from "./activity-types.js";
 import type { RegistryLike } from "./openviking-restart.js";
 import type { SessionGateReason, SessionGateStatus } from "./session-gate-status.js";
 
@@ -16,9 +17,8 @@ type Adapter =
     plugin: unknown;
     host: FlowHost;
     version?: string;
-    /** Whether the audited shared flow exposes the in-process recall observer.
-     * This is reporting-only capability: the session gate never depends on it. */
-    workProof: boolean;
+    /** Independent local observations; the session gate never depends on them. */
+    workProof: ActivityCapabilities;
   }
   | { kind: "unavailable"; reason: SessionGateReason; version?: string };
 

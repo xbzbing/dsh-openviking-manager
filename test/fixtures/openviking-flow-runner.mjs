@@ -737,11 +737,22 @@ async function workProof() {
     kind: "enter", messages: [user(value)],
   });
   const flush = () => harness.serial("session/flush", agent.session);
-  const ledgerFile = join(process.env.DSH_HOME, "plugin-data", "dsh-openviking-manager", "work-proof.json");
-  const readLedger = async () => JSON.parse(await readFile(ledgerFile, "utf8"));
+  const ledgerFile = join(process.env.DSH_HOME, "plugin-data", "dsh-openviking-manager", "activity-v1", Buffer.from(process.env.OVM_STATS_SLOT).toString("hex"), "ledger.json");
+  const readLocalCounts = async () => {
+    const ledger = JSON.parse(await readFile(ledgerFile, "utf8"));
+    assert.doesNotMatch(JSON.stringify(ledger), /RECALL_SENTINEL|integration-dummy-key|work proof (first|second) prompt/);
+    const totals = {};
+    for (const day of ledger.days) {
+      for (const row of day.sessions) {
+        assert.equal(row.sessionId, id, "only the native DSH id, never the upstream name");
+        for (const [metric, value] of Object.entries(row.counts)) totals[metric] = (totals[metric] ?? 0) + value;
+      }
+    }
+    return totals;
+  };
   try {
     const { verifyWorkProofContract } = await import("../../lib/openviking-flow-contract.js");
-    assert.equal(verifyWorkProofContract(entry), true, "the capability probe admits this official flow");
+    assert.deepEqual(verifyWorkProofContract(entry), { capture: true, recall: true, commit: true, skip: true });
     assert.equal(host.observe, undefined, "official host starts without an observer");
     loadManager();
     assert.equal(typeof host.observe, "function", "manager installs its flow observer");
@@ -749,25 +760,33 @@ async function workProof() {
     const first = await prompt("work proof first prompt");
     assert.match(text(first.messages.at(-1)), /RECALL_SENTINEL/);
     await prompt("work proof second prompt");
+    const freshQueries = count("/search/search");
+    await new Promise(resolve => setTimeout(resolve, 550));
+    const cached = await prompt("work proof second prompt");
+    assert.match(text(cached.messages.at(-1)), /RECALL_SENTINEL/);
+    assert.equal(count("/search/search"), freshQueries, "the repeated prompt reused the official cache");
     await harness.serial("session/event", agent.session, { type: "user/message", time: 1000, data: user("captured for work proof") });
     await flush();
+    await stage("session/dispose", id);
     await agent.dispose();
     await managerScope.dispose();
     assert.equal(host.observe, undefined, "manager disposal restores the host observer slot");
-    const ledger = await readLedger();
-    const row = ledger.sessions.find((session) => session.sessionId === `dsh-${id}`);
-    assert.ok(row, "ledger records the real official session id");
-    assert.equal(row.recallHits, 2);
-    assert.equal(row.recallMisses, 0);
-    assert.equal(row.recallErrors, 0);
-    mark("real official prompt outcomes feed the manager work-proof ledger and disposal flushes it");
+    const totals = await readLocalCounts();
+    assert.equal(totals.recallHit, 2);
+    assert.equal(totals.recallCache, 1);
+    assert.equal(totals.sent, 1);
+    assert.equal(totals.commitEnd, 1);
+    assert.equal(count("/commit"), 1);
+    mark("real local capture, cached/fresh recall and confirmed boundary commit feed the instance ledger");
     loadManager();
     await prompt("work proof prompt after manager reload");
     await managerScope.dispose();
-    const after = await readLedger();
-    const reloaded = after.sessions.find((session) => session.sessionId === `dsh-${id}`);
-    assert.equal(reloaded.recallHits, 3, "reload keeps earlier counts and appends new observations");
-    mark("manager reload reloads the ledger and keeps counting");
+    const after = await readLocalCounts();
+    assert.equal(after.recallHit, 3);
+    assert.equal(after.recallCache, 1);
+    assert.equal(after.sent, 1);
+    assert.equal(after.commitEnd, 1);
+    mark("manager reload retains only counters from its local stable slot");
   } finally {
     enabled(id, true); finish(id);
     await agent.dispose();

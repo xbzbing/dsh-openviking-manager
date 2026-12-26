@@ -1,104 +1,111 @@
 import type { FlowHost } from "./openviking-flow-gate.js";
-import type { WorkProofObservation } from "./work-proof-store.js";
-import { workProofSourceIdOfFlowContext } from "./work-proof-source.js";
+import type { ActivityCapabilities, ActivityInput, ActivityReason, ActivityStage } from "./activity-types.js";
 
-/** Host extension read by the official shared flow after every non-tool stage:
- * `host.observe(ctx, outcome)` receives what the stage actually did. Only the
- * in-process DSH host reaches it; hook-script hosts never do. */
+const sharedSlot = Symbol.for("dsh-openviking-manager.activity-observer.v1");
+interface Owner { observe(ctx: unknown, outcome: unknown): void; changed?: () => void }
+interface Dispatch { owners: Set<Owner>; wrapper: NonNullable<ObservedFlowHost["observe"]>; previous?: ObservedFlowHost["observe"] }
 export interface ObservedFlowHost extends FlowHost {
   observe?: (ctx: unknown, outcome: unknown) => unknown;
+  [sharedSlot]?: Dispatch;
 }
+export interface WorkProofObserverHandle { isInstalled(): boolean; dispose(): void }
 
-export interface WorkProofRecorder {
-  record(observation: WorkProofObservation): void;
-}
-
-export interface WorkProofObserverHandle {
-  isInstalled(): boolean;
-  dispose(): void;
-}
-
-/** The official recall-core template begins with this sentence inside the
- * injected context block. It is only read to recognise a cached recall block
- * that was delivered without a fresh `outcome.recall`; nothing is stored. */
-export const RECALL_CONTEXT_MARKER = "Relevant context from OpenViking.";
-const RECALL_CONTEXT_OPENING = `<openviking-context>\n${RECALL_CONTEXT_MARKER}`;
-
+const skips: ReadonlyMap<string, ActivityReason> = new Map([
+  ["openviking-manager-disabled", "off"], ["openviking-manager-read-only", "readOnly"], ["disabled", "disabled"],
+  ["unconfigured", "unconfigured"], ["bypass", "bypass"], ["subagent", "subagent"],
+]);
+const stages: ReadonlyMap<string, ActivityStage> = new Map([
+  ["start", "start"], ["prompt", "prompt"], ["compactSoon", "compact"], ["compacted", "compact"],
+  ["turnEnd", "capture"], ["end", "end"], ["toolCall", "tool"], ["toolResult", "tool"],
+]);
 function recordOf(value: unknown): Record<string, unknown> | undefined {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : undefined;
+  return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 }
 
-function positiveCount(value: unknown): number {
-  return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
+function hasCachedBlock(context: unknown): boolean {
+  if (typeof context !== "string") return false;
+  let depth = 0;
+  for (const match of context.matchAll(/^<openviking-context(?: [^\n<>]*)?>\r?$|^<\/openviking-context>\r?$/gm)) {
+    if (match[0].startsWith("</")) { depth = Math.max(0, depth - 1); continue; }
+    if (depth++ === 0 && match[0] === "<openviking-context>" && context.startsWith("\nRelevant context from OpenViking.", match.index + match[0].length)) return true;
+  }
+  return false;
 }
 
-/** What one official flow stage generated for recall. This is deliberately a
- * generation count: the official observer runs before its caller appends the
- * message and before the model sees it, so a later cancel or off switch can
- * still discard a generated block. */
-export function recallOutcomeOf(ctx: unknown, outcome: unknown): WorkProofObservation | undefined {
-  const context = recordOf(ctx);
-  const result = recordOf(outcome);
-  if (!context || !result) return undefined;
-  const sessionId = context.sessionId;
-  if (typeof sessionId !== "string" || sessionId === "" || sessionId.length > 512) return undefined;
-  const sourceId = workProofSourceIdOfFlowContext(ctx);
-  if (sourceId === undefined) return undefined;
-
-  const recall = recordOf(result.recall);
-  if (recall) {
-    const stage = typeof recall.stage === "string" ? recall.stage : "";
-    if (recall.error || stage === "request_rejected" || stage === "error") return { sessionId, sourceId, recall: "error" };
-    if (positiveCount(recall.contentCount) > 0 || stage === "server_assembled" || stage === "ranked") {
-      return { sessionId, sourceId, recall: "hit" };
+export function activityOf(ctx: unknown, outcome: unknown, caps: ActivityCapabilities): ActivityInput[] {
+  const context = recordOf(ctx), result = recordOf(outcome);
+  const sessionId = context?.nativeSessionId, stage = context?.stage;
+  if (!result || typeof sessionId !== "string" || !sessionId.trim() || sessionId.length > 512 || typeof stage !== "string") return [];
+  if (typeof result.skip === "string" && result.skip) return caps.skip
+    ? [{ sessionId, metric: "skip", count: 1, reason: skips.get(result.skip) ?? "other", stage: stages.get(stage) ?? "other" }] : [];
+  const rows: ActivityInput[] = [];
+  if (stage === "turnEnd" || stage === "end" || stage === "compactSoon") {
+    const capture = caps.capture ? recordOf(result.capture) : undefined;
+    for (const metric of ["sent", "queued"] as const) {
+      const count = capture?.[metric];
+      if (typeof count === "number" && Number.isSafeInteger(count) && count > 0) rows.push({ sessionId, metric, count });
     }
-    if (stage === "no_results" || stage === "filtered_out") return { sessionId, sourceId, recall: "miss" };
-    // "disabled" and "no_query" are deliberate non-attempts, not recall outcomes.
-    return undefined;
+    if (caps.commit && result.committed === true && stage !== "turnEnd") {
+      rows.push({ sessionId, metric: stage === "end" ? "commitEnd" : "commitCompact", count: 1 });
+    }
   }
-  // The official prompt stage reuses its cached recall block for a repeated
-  // prompt without calling recall-core again. The block reaching the model is
-  // still a recalled context injection, so count it as a hit — but only the
-  // prompt stage and only the recall-core template without a `source=`
-  // attribute: a session-start profile or archive quoting the same sentence
-  // must not look like a recall.
-  if (context.stage === "prompt" && typeof result.context === "string" && result.context.includes(RECALL_CONTEXT_OPENING)) {
-    return { sessionId, sourceId, recall: "hit" };
+  if (caps.recall && stage === "prompt") {
+    const recall = recordOf(result.recall);
+    if (recall) {
+      const label = recall.stage;
+      const metric = recall.error || label === "error" || label === "request_rejected" ? "recallError"
+        : label === "ranked" || label === "server_assembled" ? "recallHit"
+        : label === "filtered_out" || label === "no_results" ? "recallMiss" : undefined;
+      if (metric) rows.push({ sessionId, metric, count: 1 });
+    } else if (result.recall === undefined && hasCachedBlock(result.context)) rows.push({ sessionId, metric: "recallCache", count: 1 });
   }
-  return undefined;
+  return rows;
 }
 
-/** Install the observer on the shared official host. The wrapper is additive:
- * it chains an existing `observe` implementation and restores the host on
- * dispose only while it still owns the slot. Observation failures must never
- * break the memory flow, so everything is swallowed here. */
-export function installWorkProofObserver(
-  host: ObservedFlowHost,
-  recorder: WorkProofRecorder,
-  options: { isActive?: () => boolean } = {},
-): WorkProofObserverHandle {
-  const previous = typeof host.observe === "function" ? host.observe : undefined;
-  let disposed = false;
-  const wrapper = function (this: ObservedFlowHost, ctx: unknown, outcome: unknown): unknown {
+function dispatchFor(host: ObservedFlowHost): Dispatch {
+  if (host[sharedSlot]) return host[sharedSlot];
+  const previous = host.observe;
+  const owners = new Set<Owner>();
+  function wrapper(this: ObservedFlowHost, ctx: unknown, outcome: unknown): unknown {
     try {
-      if (!disposed && options.isActive?.() !== false) {
-        const observation = recallOutcomeOf(ctx, outcome);
-        if (observation) recorder.record(observation);
-      }
-    } catch { /* counting must not fail the official stage */ }
+      if (host.observe === wrapper && owners.size === 1) owners.values().next().value?.observe(ctx, outcome);
+    } catch { /* The official flow never depends on telemetry. */ }
     return previous?.call(this, ctx, outcome);
+  }
+  const dispatch = { previous, owners, wrapper };
+  Object.defineProperty(host, sharedSlot, { configurable: true, value: dispatch });
+  try { host.observe = wrapper; } catch (error) { delete host[sharedSlot]; throw error; }
+  return dispatch;
+}
+
+function notify(dispatch: Dispatch): void {
+  for (const owner of dispatch.owners) { try { owner.changed?.(); } catch { /* independent telemetry consumers */ } }
+}
+
+export function installWorkProofObserver(
+  host: ObservedFlowHost, recorder: { record(input: ActivityInput): void },
+  options: { capabilities: ActivityCapabilities; isActive?: () => boolean; onOwnershipChange?: () => void },
+): WorkProofObserverHandle {
+  const dispatch = dispatchFor(host);
+  const owner: Owner = {
+    changed: options.onOwnershipChange,
+    observe(ctx, outcome) {
+      if (options.isActive?.() === false) return;
+      for (const input of activityOf(ctx, outcome, options.capabilities)) recorder.record(input);
+    },
   };
-  host.observe = wrapper;
+  dispatch.owners.add(owner);
+  notify(dispatch);
   return {
-    isInstalled: () => !disposed && host.observe === wrapper,
+    isInstalled: () => dispatch.owners.size === 1 && dispatch.owners.has(owner) && host.observe === dispatch.wrapper,
     dispose() {
-      if (disposed) return;
-      disposed = true;
-      if (host.observe !== wrapper) return;
-      if (previous === undefined) delete host.observe;
-      else host.observe = previous;
+      if (!dispatch.owners.delete(owner)) return;
+      if (dispatch.owners.size > 0) { notify(dispatch); return; }
+      if (host.observe === dispatch.wrapper) {
+        if (dispatch.previous === undefined) delete host.observe;
+        else host.observe = dispatch.previous;
+      }
+      if (host[sharedSlot] === dispatch) delete host[sharedSlot];
     },
   };
 }

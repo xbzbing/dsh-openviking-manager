@@ -14,6 +14,7 @@ export class ManagerReloadState {
     sample(cwd: string): Promise<ReloadPlan>;
     restart?: () => Promise<RestartResult>;
     timeoutMs: number;
+    onDispatchResult?: (result: RestartResult) => void;
   }) {}
 
   isRestarting(): boolean { return this.attempt !== undefined; }
@@ -60,7 +61,11 @@ export class ManagerReloadState {
       }, budget);
       timer.unref?.();
     });
-    try { return await Promise.race([operation, timeout]); }
+    try {
+      const result = await Promise.race([operation, timeout]);
+      if (attempt.dispatched) this.options.onDispatchResult?.(result);
+      return result;
+    }
     finally { if (timer) clearTimeout(timer); }
     // Only an already-dispatched timeout retains its fence until settlement.
   }

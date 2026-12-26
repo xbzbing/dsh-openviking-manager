@@ -48,14 +48,14 @@ export function loadSessionModesSync(path: string): Record<string, SessionMemory
 /** Persist only a user's explicit override in the manager-owned file. Full
  * removes that override; runtime subagent rules still independently apply.
  * Serializes cooperating writers, not a cross-process compare-and-swap. */
-export async function saveSessionMode(path: string, id: string, mode: SessionMemoryMode): Promise<void> {
+export async function saveSessionMode(path: string, id: string, mode: SessionMemoryMode): Promise<boolean> {
   if (!validId(id)) throw new PreferencesError("Session id must be a nonempty trimmed string of at most 512 characters");
   if (!validMode(mode)) throw new PreferencesError("Session mode must be full, read-only, or off");
   const target = resolve(path);
-  await withConfigMutation(target, async () => {
+  return withConfigMutation(target, async () => {
     const root = await readPreferences(target);
     const stored = modesFrom(root);
-    if (mode === "full" ? !Object.hasOwn(stored, id) : Object.hasOwn(stored, id) && stored[id] === mode) return;
+    if (mode === "full" ? !Object.hasOwn(stored, id) : Object.hasOwn(stored, id) && stored[id] === mode) return false;
     // Own data properties, including __proto__, instead of prototype setters.
     // Unknown root/mode fields survive intact, including other sessions'
     // read-only choices (the runtime decides whether their policy is available).
@@ -65,5 +65,6 @@ export async function saveSessionMode(path: string, id: string, mode: SessionMem
     next.sessionModes = ownProperties(entries);
     modesFrom(next);
     await writePreferences(target, next);
+    return true;
   });
 }

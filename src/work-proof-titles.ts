@@ -1,5 +1,4 @@
-/** Read display names for the report from the host's session services. The
- * official memory plugin keys OpenViking sessions as `dsh-<DSH session id>`.
+/** Read display names for native DSH session ids from local host services.
  * Titles are optional display data: a host without the services or a session
  * without a title yields no entry, never an ID masquerading as a name. */
 
@@ -33,15 +32,6 @@ interface ReflectingHost {
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-/** OpenViking prefixes DSH IDs with `dsh-`; only those sessions can resolve
- * a DSH title. The reverse mapping is intentionally conservative: normalized
- * IDs with escape suffixes are not guessed, they simply show as untitled. */
-export function workProofDshSessionId(sessionId: string): string | undefined {
-  if (!sessionId.startsWith("dsh-")) return undefined;
-  const id = sessionId.slice("dsh-".length);
-  return id === "" ? undefined : id;
 }
 
 function titleFromSnapshot(snapshot: unknown): string | null {
@@ -90,11 +80,7 @@ export async function resolveWorkProofSessionTitles(
   const signal = options.signal === undefined ? timeout : AbortSignal.any([options.signal, timeout]);
   if (signal.aborted) return titles;
 
-  const wanted = new Map<string, string>();
-  for (const sessionId of sessionIds) {
-    const dshId = workProofDshSessionId(sessionId);
-    if (dshId !== undefined) wanted.set(dshId, sessionId);
-  }
+  const wanted = new Set(sessionIds);
   if (wanted.size === 0) return titles;
 
   let listed: unknown;
@@ -110,8 +96,8 @@ export async function resolveWorkProofSessionTitles(
     if (!isObject(record) || !isObject(record.header)) continue;
     const header = record.header;
     if (typeof header.id !== "string") continue;
-    const sessionId = wanted.get(header.id);
-    if (sessionId === undefined) continue;
+    const sessionId = header.id;
+    if (!wanted.has(sessionId)) continue;
     try {
       let snapshot: unknown;
       const live = services.sessions?.get?.(header.id);
@@ -130,26 +116,26 @@ export async function resolveWorkProofSessionTitles(
   }
   // A cold cache miss is not proof that the session has no title. Newer hosts
   // expose an authoritative, bounded title read over the logical session log.
-  const missing = [...wanted.entries()].filter(([, sessionId]) => !titles.has(sessionId));
+  const missing = [...wanted].filter(sessionId => !titles.has(sessionId));
   const readTitles = services.sessionQuery?.readTitleSnapshots;
   if (missing.length > 0 && typeof readTitles === "function" && !signal.aborted) {
     try {
       const results = await withinSignal(
-        Promise.resolve(readTitles.call(services.sessionQuery, missing.map(([id]) => id), signal)),
+        Promise.resolve(readTitles.call(services.sessionQuery, missing, signal)),
         signal,
       );
       if (Array.isArray(results)) {
-        const byDshId = new Map(missing);
+        const requested = new Set(missing);
         for (const result of results) {
           if (!isObject(result) || result.status !== "fulfilled" || typeof result.sessionId !== "string") continue;
-          const sessionId = byDshId.get(result.sessionId);
-          if (sessionId === undefined || !isObject(result.value)) continue;
+          const sessionId = result.sessionId;
+          if (!requested.has(sessionId) || !isObject(result.value)) continue;
           const title = titleFromSnapshotText(result.value.title);
           if (title !== null) titles.set(sessionId, title);
         }
       }
     } catch {
-      // Fall back to archive names without delaying or failing the report.
+      // The name stays unknown; never fetch an OpenViking archive.
     }
   }
   return titles;

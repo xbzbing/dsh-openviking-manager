@@ -30,6 +30,20 @@ test("historical screenshots are labelled and English details retain remember po
   assert.match(read("docs/details/DETAIL.en.md"), /No remember \(the default\).*long-term memory does not depend on MCP/);
 });
 
+test("current statistics docs describe the local instance, not the former server counters", () => {
+  for (const [path, scope] of [
+    ["README.md", /本实例|当前 DSH 实例/],
+    ["README.en.md", /this DSH instance/i],
+    ["docs/details/DETAIL.zh.md", /本实例|当前 DSH 实例/],
+    ["docs/details/DETAIL.en.md", /this DSH instance/i],
+  ]) {
+    const body = read(path);
+    assert.match(body, scope, path);
+    assert.doesNotMatch(body, /`total_message_count`|`commit_count`/, path);
+    if (path.startsWith("README")) assert.ok(body.includes("OVM_STATS_SLOT"), path);
+  }
+});
+
 
 test("the docs keep off available independently of read-only capability", () => {
   for (const [path, phrase] of [

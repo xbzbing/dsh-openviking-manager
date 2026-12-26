@@ -117,6 +117,33 @@ test("the installed official adapter is resolvable; missing peers must fail", ()
   assert.equal(typeof resolvedOpenVikingAdapter.host.read, "function");
 });
 
+test("the mounted local report loses coverage when the official observer loses ownership", async t => {
+  const fixture = createHost();
+  const runtime = { name: "openviking-memory", fibers: [{ state: 2 }] };
+  fixture.host.registry = { get: key => key === resolvedOpenVikingAdapter.plugin ? runtime : undefined, forEach: visit => visit(runtime) };
+  const flowHost = resolvedOpenVikingAdapter.host;
+  const previous = flowHost.observe;
+  apply(fixture.host);
+  t.after(() => { fixture.dispose(); if (previous === undefined) delete flowHost.observe; else flowHost.observe = previous; });
+  const route = fixture.routes.find(candidate => candidate.path.endsWith("/work-proof"));
+  const server = createServer(route.handler);
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); });
+  const read = async () => (await (await fetch(`http://127.0.0.1:${server.address().port}${route.path}`)).json()).value;
+  const first = await read();
+  assert.equal(first.capabilities.capture, true);
+  assert.equal(first.totals.toolDenied.value, 0);
+  assert.match(fixture.guard()({ name: "mcp__openviking__remember", agent: { id: "local-a" } }), /disabled/i);
+  assert.equal(fixture.guard()({ name: "mcp__other__search", agent: { id: "local-a" } }), undefined);
+  flowHost.observe = () => {};
+  const next = await read();
+  assert.equal(next.capabilities.capture, false);
+  assert.equal(next.totals.sent.state, "unavailable");
+  assert.notEqual(next.totals.modeChanged.state, "unavailable");
+  assert.equal(next.totals.toolDenied.value, 1);
+  assert.equal(next.recent.find(event => event.metric === "toolDenied")?.stage, "tool");
+});
+
 test("commit tuning stays readable when the official entry mounts without a config block", async () => {
   const root = mkdtempSync(join(tmpdir(), "dsh-ovm-apply-commit-"));
   const configPath = join(root, "ovcli.conf");
