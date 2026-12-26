@@ -1,4 +1,4 @@
-import { closeSync, constants, lstatSync, mkdirSync, openSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, constants, lstatSync, mkdirSync, openSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -69,6 +69,20 @@ function add(target: ActivityCounts, input: ActivityInput): void {
   target[input.metric] = Math.min(Number.MAX_SAFE_INTEGER, (target[input.metric] ?? 0) + input.count);
 }
 
+/** A crash between these two steps leaves the previous marker (or only a
+ * recognizable temporary file), never a partially written canonical marker. */
+function writeRunningMarker(marker: string, startedAt: string, uncertainFrom?: string): void {
+  const temporary = `${marker}.tmp`;
+  const value = uncertainFrom === undefined ? { startedAt } : { startedAt, uncertainFrom };
+  try {
+    writeFileSync(temporary, JSON.stringify(value), { mode: 0o600, flag: "w", flush: true });
+    renameSync(temporary, marker);
+  } catch (error) {
+    try { unlinkSync(temporary); } catch { /* best-effort cleanup */ }
+    throw error;
+  }
+}
+
 export interface ActivityStoreOptions {
   env?: NodeJS.ProcessEnv;
   now?: () => Date;
@@ -88,6 +102,8 @@ export class ActivityStore {
   private prunedDay?: string;
   private path?: string;
   private marker?: string;
+  private readonly processStartedAt: string;
+  private uncertainFrom?: string;
   private lock?: DatabaseSync;
   private dirty = false;
   private timer?: NodeJS.Timeout;
@@ -99,6 +115,7 @@ export class ActivityStore {
     this.now = options.now ?? (() => new Date());
     this.delay = options.flushDelayMs ?? 200;
     const now = this.now(); this.since = now.toISOString();
+    this.processStartedAt = this.since;
     const env = options.env ?? process.env;
     const name = env.OVM_STATS_SLOT;
     this.slot = name ? "stable" : "runtime";
@@ -130,22 +147,54 @@ export class ActivityStore {
         lastAt = data.lastAt;
       }
       const marker = join(dir, "running.json");
-      if (regular(marker)) {
-        const { startedAt } = readPreferencesSync(marker);
-        if (!isStamp(startedAt)) throw Error();
-        if (!lastAt) this.since = startedAt;
-        const from = activityDayKey(new Date(lastAt && lastAt > startedAt ? lastAt : startedAt));
+      let markerStartedAt: string | undefined;
+      let inheritedUncertainty: string | undefined;
+      let unclean = regular(marker);
+      if (unclean) {
+        try {
+          const saved = readPreferencesSync(marker);
+          if (isStamp(saved.startedAt)
+            && (saved.uncertainFrom === undefined || isStamp(saved.uncertainFrom))) {
+            markerStartedAt = saved.startedAt;
+            inheritedUncertainty = saved.uncertainFrom as string | undefined;
+          }
+        } catch {
+          // An interrupted marker write is itself evidence of an unclean exit.
+        }
+      }
+      if (regular(`${marker}.tmp`)) unclean = true;
+      let uncertainFrom: string | undefined;
+      if (unclean) {
+        // Without a trustworthy start time or durable snapshot, bound the
+        // uncertain interval by everything this slot can still report.
+        const inferred = markerStartedAt === undefined
+          ? lastAt ?? dayOffset(now, 1 - DAYS).toISOString()
+          : lastAt && lastAt > markerStartedAt ? lastAt : markerStartedAt;
+        uncertainFrom = inheritedUncertainty === undefined || inferred < inheritedUncertainty
+          ? inferred : inheritedUncertainty;
+        let fromDay = activityDayKey(new Date(uncertainFrom));
         const today = activityDayKey(now);
+        if (fromDay > today) {
+          fromDay = today;
+          uncertainFrom = this.processStartedAt;
+        }
+        if (!lastAt) {
+          // A valid marker may carry an earlier unresolved gap through
+          // uncertainFrom; an unreadable marker has no trustworthy start.
+          this.since = markerStartedAt === undefined ? this.processStartedAt : uncertainFrom;
+          lastAt = uncertainFrom;
+        }
         for (let offset = 1 - DAYS; offset <= 0; offset++) {
           const day = activityDayKey(dayOffset(now, offset));
-          if (day >= from || day === today) this.bucket(day).managementIncomplete = true;
+          if (day >= fromDay) this.bucket(day).managementIncomplete = true;
         }
-        lastAt ??= startedAt;
         this.changed();
-      } else {
-        writeFileSync(marker, JSON.stringify({ startedAt: now.toISOString() }), { mode: 0o600, flag: "wx", flush: true });
       }
+      // Persist the unresolved gap alongside the new start time. A second
+      // crash before the first ledger flush must not lose that earlier gap.
+      writeRunningMarker(marker, this.processStartedAt, uncertainFrom);
       this.marker = marker;
+      this.uncertainFrom = uncertainFrom;
       if (lastAt) { this.coverageFrom = activityDayKey(new Date(lastAt)); this.advance(now); }
     } catch {
       if (this.health !== "conflict") this.health = "unreadable";
@@ -249,6 +298,12 @@ export class ActivityStore {
         this.dirty = false;
         try {
           await writePreferences(path, { version: 1, since: this.since, lastAt: this.now().toISOString(), days: this.days, recent: this.recent });
+          if (this.uncertainFrom !== undefined && this.marker !== undefined) {
+            // The ledger now contains every management gap; only then may the
+            // marker stop carrying the earlier unresolved watermark.
+            writeRunningMarker(this.marker, this.processStartedAt);
+            this.uncertainFrom = undefined;
+          }
           this.health = "ok";
         } catch { this.health = "writeError"; this.dirty = true; break; }
       }

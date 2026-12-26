@@ -16,6 +16,16 @@ async function fixture(t, slot) {
   return { home, env, root: join(home, "plugin-data", "dsh-openviking-manager") };
 }
 
+function slotDirectory(root, slot) {
+  return join(root, "activity-v1", Buffer.from(slot).toString("hex"));
+}
+
+function unflushedStore(env, at) {
+  const moduleUrl = new URL("../../lib/activity-store.js", import.meta.url).href;
+  const script = `import {ActivityStore} from ${JSON.stringify(moduleUrl)}; new ActivityStore({now:()=>new Date(${JSON.stringify(at.toISOString())}),flushDelayMs:60000}); process.exit(0);`;
+  return fork("", [], { execArgv: ["--input-type=module", "--eval", script], env: { ...process.env, ...env }, silent: true });
+}
+
 test("implicit stores sharing a home never share counters or create files", async t => {
   const { env, home } = await fixture(t);
   const a = new ActivityStore({ env }); const b = new ActivityStore({ env });
@@ -175,3 +185,178 @@ for (const inFlight of [false, true]) {
     await next.dispose();
   });
 }
+
+for (const [kind, contents] of [["empty", ""], ["invalid", '{"startedAt":"not-a-time"}']]) {
+  test(`a ${kind} running marker recovers as an unclean interval and is atomically rewritten`, async t => {
+    const { env, root } = await fixture(t, "marker-recovery");
+    const directory = slotDirectory(root, env.OVM_STATS_SLOT);
+    const marker = join(directory, "running.json");
+    let clock = new Date(2026, 0, 5, 20);
+    const first = new ActivityStore({ env, now: () => clock });
+    first.setCoverage(all);
+    first.record({ metric: "configSaved", count: 1 });
+    await first.flush();
+    await first.dispose();
+
+    await writeFile(marker, contents);
+    clock = new Date(2026, 0, 6, 10);
+    const recovered = new ActivityStore({ env, now: () => clock, flushDelayMs: 60_000 });
+    const snapshot = recovered.snapshot();
+    assert.equal(snapshot.health, "ok", "a corrupt recovery marker must not make the slot permanently unreadable");
+    assert.equal(snapshot.days.find(day => day.day === "2026-01-05")?.counts.configSaved, 1);
+    for (const day of ["2026-01-05", "2026-01-06"]) {
+      assert.equal(snapshot.days.find(item => item.day === day)?.managementIncomplete, true);
+    }
+    assert.deepEqual(JSON.parse(await readFile(marker, "utf8")), {
+      startedAt: clock.toISOString(), uncertainFrom: new Date(2026, 0, 5, 20).toISOString(),
+    });
+    await assert.rejects(stat(`${marker}.tmp`), { code: "ENOENT" });
+    await recovered.flush();
+    assert.deepEqual(JSON.parse(await readFile(marker, "utf8")), { startedAt: clock.toISOString() });
+    await recovered.dispose();
+    await assert.rejects(stat(marker), { code: "ENOENT" });
+  });
+}
+
+test("a corrupt marker without a ledger leaves uncertainty instead of reporting an exact zero", async t => {
+  const { env, root } = await fixture(t, "marker-only");
+  const directory = slotDirectory(root, env.OVM_STATS_SLOT);
+  const marker = join(directory, "running.json");
+  await mkdir(directory, { recursive: true });
+  await writeFile(marker, "");
+  const clock = new Date(2026, 0, 7, 10);
+  const recovered = new ActivityStore({ env, now: () => clock, flushDelayMs: 60_000 });
+  recovered.setCoverage(all);
+  const snapshot = recovered.snapshot();
+  assert.equal(snapshot.health, "ok");
+  assert.equal(snapshot.days.length, 7);
+  assert.ok(snapshot.days.every(day => day.managementIncomplete === true && day.incomplete.length === 4));
+  assert.deepEqual(JSON.parse(await readFile(marker, "utf8")), {
+    startedAt: clock.toISOString(), uncertainFrom: new Date(2026, 0, 1, 12).toISOString(),
+  });
+  await recovered.flush();
+  assert.deepEqual(JSON.parse(await readFile(marker, "utf8")), { startedAt: clock.toISOString() });
+  await recovered.dispose();
+});
+
+test("recovery updates the marker start and clears its gap watermark only after a durable flush", async t => {
+  const { env, root } = await fixture(t, "marker-refresh");
+  const marker = join(slotDirectory(root, env.OVM_STATS_SLOT), "running.json");
+  let clock = new Date(2026, 0, 5, 20);
+  const first = new ActivityStore({ env, now: () => clock });
+  first.setCoverage(all);
+  first.record(unit);
+  await first.flush();
+  await first.dispose();
+
+  await writeFile(marker, JSON.stringify({ startedAt: new Date(2026, 0, 4, 9).toISOString() }));
+  clock = new Date(2026, 0, 7, 10);
+  const recovered = new ActivityStore({ env, now: () => clock, flushDelayMs: 60_000 });
+  assert.equal(recovered.snapshot().health, "ok");
+  assert.deepEqual(JSON.parse(await readFile(marker, "utf8")), {
+    startedAt: clock.toISOString(), uncertainFrom: new Date(2026, 0, 5, 20).toISOString(),
+  });
+  await recovered.flush();
+  assert.deepEqual(JSON.parse(await readFile(marker, "utf8")), { startedAt: clock.toISOString() });
+  await recovered.dispose();
+});
+
+test("a leftover marker temporary file is treated as an interrupted startup", async t => {
+  const { env, root } = await fixture(t, "marker-temp");
+  const directory = slotDirectory(root, env.OVM_STATS_SLOT);
+  const marker = join(directory, "running.json");
+  await mkdir(directory, { recursive: true });
+  await writeFile(`${marker}.tmp`, JSON.stringify({ startedAt: new Date(2026, 0, 4, 9).toISOString() }));
+  const clock = new Date(2026, 0, 7, 10);
+  const recovered = new ActivityStore({ env, now: () => clock, flushDelayMs: 60_000 });
+  const snapshot = recovered.snapshot();
+  assert.equal(snapshot.health, "ok");
+  assert.ok(snapshot.days.every(day => day.managementIncomplete === true && day.incomplete.length === 4));
+  assert.deepEqual(JSON.parse(await readFile(marker, "utf8")), {
+    startedAt: clock.toISOString(), uncertainFrom: new Date(2026, 0, 1, 12).toISOString(),
+  });
+  await assert.rejects(stat(`${marker}.tmp`), { code: "ENOENT" });
+  await recovered.dispose();
+});
+
+test("an unresolved gap survives a second crash before the first recovery ledger flush", async t => {
+  const { env, root } = await fixture(t, "marker-watermark");
+  const marker = join(slotDirectory(root, env.OVM_STATS_SLOT), "running.json");
+  let clock = new Date(2026, 0, 4, 20);
+  const initial = new ActivityStore({ env, now: () => clock });
+  initial.setCoverage(all);
+  initial.record({ metric: "configSaved", count: 1 });
+  await initial.flush();
+  await initial.dispose();
+  await writeFile(marker, JSON.stringify({ startedAt: clock.toISOString() }));
+
+  const recoveryStart = new Date(2026, 0, 6, 10);
+  const child = unflushedStore(env, recoveryStart);
+  assert.equal((await once(child, "exit"))[0], 0);
+  assert.deepEqual(JSON.parse(await readFile(marker, "utf8")), {
+    startedAt: recoveryStart.toISOString(), uncertainFrom: clock.toISOString(),
+  });
+
+  const recovered = new ActivityStore({ env, now: () => new Date(2026, 0, 7, 10), flushDelayMs: 60_000 });
+  const snapshot = recovered.snapshot();
+  assert.equal(snapshot.health, "ok");
+  for (const day of ["2026-01-04", "2026-01-05", "2026-01-06", "2026-01-07"]) {
+    assert.equal(snapshot.days.find(item => item.day === day)?.managementIncomplete, true, day);
+  }
+  await recovered.flush();
+  assert.deepEqual(JSON.parse(await readFile(marker, "utf8")), { startedAt: new Date(2026, 0, 7, 10).toISOString() });
+  await recovered.dispose();
+});
+
+test("without a durable ledger, repeated unflushed startups keep the earliest trustworthy since", async t => {
+  const { env, root } = await fixture(t, "marker-since");
+  const directory = slotDirectory(root, env.OVM_STATS_SLOT);
+  const marker = join(directory, "running.json");
+  const firstAt = new Date(2026, 0, 4, 20);
+  const secondAt = new Date(2026, 0, 6, 10);
+  assert.equal((await once(unflushedStore(env, firstAt), "exit"))[0], 0);
+  assert.deepEqual(JSON.parse(await readFile(marker, "utf8")), { startedAt: firstAt.toISOString() });
+  assert.equal((await once(unflushedStore(env, secondAt), "exit"))[0], 0);
+  assert.deepEqual(JSON.parse(await readFile(marker, "utf8")), {
+    startedAt: secondAt.toISOString(), uncertainFrom: firstAt.toISOString(),
+  });
+
+  const clock = new Date(2026, 0, 7, 10);
+  const recovered = new ActivityStore({ env, now: () => clock, flushDelayMs: 60_000 });
+  const snapshot = recovered.snapshot();
+  assert.equal(snapshot.health, "ok");
+  assert.equal(snapshot.since, firstAt.toISOString());
+  for (const day of ["2026-01-04", "2026-01-05", "2026-01-06", "2026-01-07"]) {
+    assert.equal(snapshot.days.find(item => item.day === day)?.managementIncomplete, true, day);
+  }
+  assert.deepEqual(JSON.parse(await readFile(marker, "utf8")), {
+    startedAt: clock.toISOString(), uncertainFrom: firstAt.toISOString(),
+  });
+  await recovered.flush();
+  assert.deepEqual(JSON.parse(await readFile(marker, "utf8")), { startedAt: clock.toISOString() });
+  const ledger = JSON.parse(await readFile(join(directory, "ledger.json"), "utf8"));
+  assert.equal(ledger.since, firstAt.toISOString());
+  await recovered.dispose();
+});
+
+test("a clock rolled back behind the marker still marks the restart day uncertain", async t => {
+  const { env, root } = await fixture(t, "marker-clock-rollback");
+  const marker = join(slotDirectory(root, env.OVM_STATS_SLOT), "running.json");
+  let clock = new Date(2026, 0, 10, 12);
+  const future = new ActivityStore({ env, now: () => clock });
+  future.setCoverage(all);
+  future.record(unit);
+  await future.flush();
+  await future.dispose();
+  await writeFile(marker, JSON.stringify({ startedAt: clock.toISOString() }));
+
+  clock = new Date(2026, 0, 7, 10);
+  const recovered = new ActivityStore({ env, now: () => clock, flushDelayMs: 60_000 });
+  const snapshot = recovered.snapshot();
+  assert.equal(snapshot.health, "ok");
+  assert.equal(snapshot.days.find(day => day.day === "2026-01-07")?.managementIncomplete, true);
+  assert.deepEqual(JSON.parse(await readFile(marker, "utf8")), {
+    startedAt: clock.toISOString(), uncertainFrom: clock.toISOString(),
+  });
+  await recovered.dispose();
+});
