@@ -56,7 +56,7 @@ test("client source imports Harness Client packages only for types", () => {
   assert.deepEqual(external.filter(isHarnessClient), [], "dsh.client.external must not name a Harness Client package");
 });
 
-test("the shipped client bundle requests only React module seeds", () => {
+test("the shipped client bundle requests only React and ReactDOM module seeds", () => {
   const bundle = readFileSync(`${root}lib/client.js`, "utf8");
   let loaded;
   runInNewContext(bundle, { window: { __ModuleLoader__: { load: (value) => { loaded = value; } } } });
@@ -65,5 +65,5 @@ test("the shipped client bundle requests only React module seeds", () => {
     requested.add(name);
     return {};
   });
-  assert.deepEqual([...requested].sort(), ["react", "react/jsx-runtime"]);
+  assert.deepEqual([...requested].sort(), ["react", "react-dom", "react/jsx-runtime"]);
 });

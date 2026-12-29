@@ -90,7 +90,7 @@ for (const [setting, title, field, newValue, key, reread] of [
     const path = `/plugins/dsh-openviking-manager/api/${setting === "scope" ? "recall-scope" : setting === "tuning" ? "recall-tuning" : setting === "peer" ? "recall-peer" : "peer-source"}`;
     const response = page.waitForResponse(value => value.request().method() === "PUT" && new URL(value.url()).pathname === path);
     if (setting === "scope") await region.getByRole("tab", { name: field }).click();
-    else if (setting === "source") { await region.getByRole("button", { name: "Peer source", exact: true }).click(); await region.getByRole("menuitem", { name: field, exact: true }).click(); }
+    else if (setting === "source") { await region.getByRole("button", { name: "Peer source", exact: true }).click(); await page.getByRole("menuitem", { name: field, exact: true }).click(); }
     else await region.getByRole("button", { name: setting === "tuning" ? "Save recall tuning" : "Save peer id" }).click();
     const saved = await response;
     expect(saved.status()).toBe(200);
@@ -177,10 +177,10 @@ test("a workspace from a real missing-host getter is unconfirmed, not isolated o
     await expect(row).not.toContainText("Isolated");
     const filter = region.getByRole("button", { name: "Filter workspaces by status" });
     await filter.click();
-    await region.getByRole("menuitem", { name: "Isolated", exact: true }).click();
+    await page.getByRole("menuitem", { name: "Isolated", exact: true }).click();
     await expect(row).toHaveCount(0);
     await filter.click();
-    await region.getByRole("menuitem", { name: "Unconfirmed", exact: true }).click();
+    await page.getByRole("menuitem", { name: "Unconfirmed", exact: true }).click();
     await expect(row.locator(".ovm-tag")).toHaveText("Unconfirmed");
     expect(f.requests.filter(request => request.method === "PUT")).toEqual([]);
   } finally { await f.close(); }

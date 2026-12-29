@@ -13,10 +13,10 @@ const result = await build({
   format: "cjs",
   platform: "browser",
   target: ["es2022"],
-  // React stays external: the shell provides it, and bundling a second copy
-  // would drift from the host's own version. The client bundle loads no
-  // Harness Client package.
-  external: ["react", "react/jsx-runtime"],
+  // React and ReactDOM stay external: the shell provides both, and bundling
+  // second copies would drift from the host's own version. The client bundle
+  // loads no Harness Client package.
+  external: ["react", "react/jsx-runtime", "react-dom"],
   jsx: "automatic",
   write: false,
   logLevel: "info",

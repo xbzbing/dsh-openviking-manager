@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useId, useRef } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent, ReactNode } from "react";
+import { createPortal } from "react-dom";
 
 /** One selectable row of a local {@link Menu}. Only the surface this plugin
  * actually renders is kept, so the controls stay small and independent of the
@@ -30,10 +31,41 @@ function menuButtons(container: HTMLElement | null): HTMLButtonElement[] {
   return Array.from(container?.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]:not(:disabled)') ?? []);
 }
 
-/** An anchored dropdown menu implemented locally. The interaction follows the
- * host's menu: the trigger keeps focus when the list opens, arrow keys walk the
- * enabled rows, Escape and outside presses close it, and a selection returns
- * focus to the trigger when the owner unmounts the list. */
+function anchorControl(root: HTMLElement | null, remembered: HTMLElement | null): HTMLElement | null {
+  if (remembered !== null && remembered.isConnected && !(remembered as HTMLButtonElement).disabled) return remembered;
+  return root?.querySelector<HTMLElement>("button:not(:disabled)") ?? null;
+}
+
+const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+/** The control a Tab press should land on when the menu leaves the tab order.
+ * Menu rows live in a body portal, so they must be excluded explicitly. */
+function adjacentFocusTarget(anchor: HTMLElement | null, menu: HTMLElement | null, backward: boolean): HTMLElement | null {
+  if (anchor === null) return null;
+  const candidates = Array.from(document.querySelectorAll<HTMLElement>(FOCUSABLE)).filter((element) => {
+    if (menu?.contains(element) === true) return false;
+    if (element.closest("[hidden], [inert]") !== null) return false;
+    if (element.getAttribute("aria-hidden") === "true") return false;
+    if (element.tabIndex < 0) return false;
+    if (getComputedStyle(element).visibility === "hidden") return false;
+    return element.getClientRects().length > 0;
+  });
+  const index = candidates.indexOf(anchor);
+  if (index === -1) return null;
+  return candidates[index + (backward ? -1 : 1)] ?? null;
+}
+
+function samePlacement(previous: CSSProperties | undefined, next: CSSProperties): boolean {
+  return previous !== undefined && previous.top === next.top && previous.bottom === next.bottom
+    && previous.left === next.left && previous.maxHeight === next.maxHeight;
+}
+
+/** An anchored dropdown menu implemented locally. The list is portaled to the
+ * document body and fixed-positioned so docked composer containers cannot clip
+ * it. The trigger keeps focus when the list opens, arrow keys walk enabled
+ * rows, Escape and outside presses close it, Tab/Shift+Tab leave without
+ * selecting, and a selection returns focus to the trigger when the owner
+ * unmounts the list. */
 export function Menu(props: {
   open: boolean;
   anchor: ReactNode;
@@ -49,6 +81,7 @@ export function Menu(props: {
   const rootRef = useRef<HTMLSpanElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLElement | null>(null);
+  const [position, setPosition] = useState<CSSProperties>();
   const openRef = useRef(open);
   openRef.current = open;
   const onCloseRef = useRef(onClose);
@@ -64,18 +97,61 @@ export function Menu(props: {
   }, [open]);
 
   const refocusAnchor = useCallback(() => {
-    const remembered = triggerRef.current;
-    const target = remembered !== null && remembered.isConnected && !(remembered as HTMLButtonElement).disabled
-      ? remembered
-      : rootRef.current?.querySelector<HTMLButtonElement>("button:not(:disabled)") ?? null;
-    target?.focus();
+    anchorControl(rootRef.current, triggerRef.current)?.focus();
   }, []);
+
+  useLayoutEffect(() => {
+    if (!open) {
+      setPosition(undefined);
+      return;
+    }
+    const menu = listRef.current;
+    const anchor = anchorControl(rootRef.current, triggerRef.current);
+    if (menu === null || anchor === null) return;
+    const update = () => {
+      const rect = anchor.getBoundingClientRect();
+      const box = menu.getBoundingClientRect();
+      const gap = 4;
+      const margin = 8;
+      const viewportWidth = window.innerWidth;
+      const viewportHeight = window.innerHeight;
+      const spaceAbove = rect.top - gap - margin;
+      const spaceBelow = viewportHeight - rect.bottom - gap - margin;
+      let above = side === "top";
+      if (above && box.height > spaceAbove && spaceBelow > spaceAbove) above = false;
+      else if (!above && box.height > spaceBelow && spaceAbove > spaceBelow) above = true;
+      const available = Math.max(0, above ? spaceAbove : spaceBelow);
+      const maxLeft = Math.max(margin, viewportWidth - margin - box.width);
+      const left = Math.min(Math.max(align === "end" ? rect.right - box.width : rect.left, margin), maxLeft);
+      const next: CSSProperties = {
+        position: "fixed",
+        left,
+        maxHeight: Math.min(available, Math.max(0, viewportHeight - margin * 2)),
+        visibility: "visible",
+        zIndex: 1100,
+      };
+      if (above) next.bottom = viewportHeight - rect.top + gap;
+      else next.top = rect.bottom + gap;
+      setPosition((previous) => samePlacement(previous, next) ? previous : next);
+    };
+    update();
+    window.addEventListener("resize", update);
+    window.addEventListener("scroll", update, true);
+    const observer = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(update);
+    observer?.observe(menu);
+    observer?.observe(anchor);
+    return () => {
+      window.removeEventListener("resize", update);
+      window.removeEventListener("scroll", update, true);
+      observer?.disconnect();
+    };
+  }, [open, side, align, items, selectedId]);
 
   useEffect(() => {
     if (!open) return;
     const onPointerDown = (event: PointerEvent) => {
       if (!(event.target instanceof Node)) return;
-      if (rootRef.current?.contains(event.target) === true) return;
+      if (rootRef.current?.contains(event.target) === true || listRef.current?.contains(event.target) === true) return;
       onCloseRef.current();
     };
     const onKeyDown = (event: KeyboardEvent) => {
@@ -91,29 +167,18 @@ export function Menu(props: {
         return;
       }
       if (event.key === "Tab") {
-        if (event.shiftKey) {
+        const trigger = anchorControl(rootRef.current, triggerRef.current);
+        const target = adjacentFocusTarget(trigger, listRef.current, event.shiftKey);
+        if (target !== null) {
           event.preventDefault();
           onCloseRef.current();
-          refocusAnchor();
+          target.focus();
           return;
         }
-        if (insideList) {
-          const row = active instanceof Element ? active.closest<HTMLButtonElement>('button[role="menuitem"]') : null;
-          if (row === null) return;
-          event.preventDefault();
-          if (row.disabled) {
-            onCloseRef.current();
-            refocusAnchor();
-          } else {
-            row.click();
-          }
-          return;
-        }
-        const first = menuButtons(listRef.current)[0];
-        if (first !== undefined) {
-          event.preventDefault();
-          first.focus();
-        }
+        // At the end of the document, continue from the trigger with the
+        // browser's native Tab traversal instead of trapping focus in the menu.
+        onCloseRef.current();
+        trigger?.focus();
         return;
       }
       if (event.key !== "ArrowDown" && event.key !== "ArrowUp" && event.key !== "Home" && event.key !== "End") return;
@@ -151,8 +216,8 @@ export function Menu(props: {
   return (
     <span ref={rootRef} className="ovm-menuRoot">
       {anchor}
-      {open ? (
-        <div ref={listRef} id={menuId} className="ovm-menuList" role="menu" data-align={align} data-side={side}>
+      {open ? createPortal(
+        <div ref={listRef} id={menuId} className="ovm-menuList" role="menu" style={position ?? { visibility: "hidden" }}>
           {items.map((item) => {
             const selected = item.id === selectedId;
             return (
@@ -162,6 +227,7 @@ export function Menu(props: {
                 role="menuitem"
                 className="ovm-menuItem"
                 disabled={item.disabled}
+                aria-current={selected ? "true" : undefined}
                 data-selected-fill={selected && selection === "fill" ? "true" : undefined}
                 onClick={() => choose(item)}
               >
@@ -174,7 +240,8 @@ export function Menu(props: {
               </button>
             );
           })}
-        </div>
+        </div>,
+        document.body,
       ) : null}
     </span>
   );

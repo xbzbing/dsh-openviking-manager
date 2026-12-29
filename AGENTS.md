@@ -24,6 +24,7 @@
 
 - Node.js ESM + TypeScript；`src/` 是运行时源码，`lib/` 是构建产物，**不入库**。
 - 浏览器入口在 `src/client/index.tsx`（包导出 `./client`）；CSS 在 `src/client/styles.ts`，沿用 DSH 设计 token、原生可访问控件和响应式栅格。
+- 客户端不得在运行时加载 Harness Client 包（包括 `@deepseek-ai/dsh-client-ui-primitives`）：`src/client` 只能以 `import type` 引用它们，`dsh.client.inject` 只保留激活顺序声明。下拉与分段控件由 `src/client/controls.tsx` 本地实现，只保留实际使用的菜单/分段控件表面，并沿用宿主 `--dsw-alias-*` token。
 - UI 文案必须走 `src/client/i18n.ts` 的 `TranslationKey`。字典按语言拆分：`zh.ts` 是 key 唯一真源（`TranslationKey = keyof typeof zh`），`en.ts` 必须覆盖同一组 key；新增 key 先改 `zh.ts` 再补 `en.ts`。在 DSH 中跟随 `ctx.locale`。
 - `npm run build` 先清空再生成 `lib/`；不要提交 `lib/` 或 `.tgz`。
 - 架构决策记录在 `docs/decisions/`；实施规格统一放在 `docs/local/specs/`，不入库，不在仓库根目录另建能力规划文件。

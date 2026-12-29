@@ -47,9 +47,10 @@ test.beforeAll(async () => {
     stdin: { resolveDir: root, loader: "tsx", contents: [
       'import * as React from "react";',
       'import * as jsxRuntime from "react/jsx-runtime";',
+      'import * as ReactDOM from "react-dom";',
       'import { createRoot } from "react-dom/client";',
       'import { createTranslation } from "./src/client/i18n.ts";',
-      'const seeds = { react: React, "react/jsx-runtime": jsxRuntime };',
+      'const seeds = { react: React, "react/jsx-runtime": jsxRuntime, "react-dom": ReactDOM };',
       'window.__ModuleLoader__ = { load({ id, factory }) {',
       '  const imports = []; const plugin = factory(name => { imports.push(name); if (!(name in seeds)) throw new Error("Unexpected external: " + name); return seeds[name]; });',
       '  const registered = []; let dictionaries;',
@@ -151,7 +152,7 @@ for (const [width, productionLoader] of [[320, false], [1440, false], [1440, tru
       await expect(page.locator("html")).toHaveAttribute("data-react-version", "19.3.1");
       if (productionLoader) {
         await expect(page.locator("html")).toHaveAttribute("data-registered-slots", "plugins.bundle.config,conversation.input.left");
-        await expect(page.locator("html")).toHaveAttribute("data-react-imports", "react,react/jsx-runtime");
+        await expect(page.locator("html")).toHaveAttribute("data-react-imports", "react,react-dom,react/jsx-runtime");
       }
       await expect(card(page).getByLabel("Commit token threshold", { exact: true })).toHaveValue("200000");
       await expect(card(page).getByLabel("Idle commit delay (seconds)", { exact: true })).toHaveValue("600");
@@ -222,7 +223,7 @@ test("production loader requests the host React and JSX runtime, not the isolate
   runInNewContext(client, { window: { __ModuleLoader__: { load: value => { loaded = value; } } } });
   expect(loaded.id).toBe("dsh-openviking-manager");
   loaded.factory(name => { requests.push(name); return {}; });
-  expect(new Set(requests)).toEqual(new Set(["react", "react/jsx-runtime"]));
+  expect(new Set(requests)).toEqual(new Set(["react", "react-dom", "react/jsx-runtime"]));
   expect(client).not.toContain("react19-deps");
   expect(client).not.toContain("review-repros/react19");
 });

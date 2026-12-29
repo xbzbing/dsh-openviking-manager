@@ -575,6 +575,28 @@ test("off mode is a short dash, not a label, in a compact composer pill", async 
   } finally { await fixture.close(); }
 });
 
+test("portals the session menu out of a clipped composer container", async ({ page }) => {
+  const fixture = await startManagerFixture({ showInputToggle: true });
+  await page.route("**/session-toggle**", route => route.fulfill({ json: { ok: true, value: {
+    sessionId: "standalone-session", enabled: true, available: true, mode: "full", canRead: true, canWrite: true,
+  } } }));
+  try {
+    await page.goto(fixture.url);
+    // The composer row uses layout containment and the slot contract requires
+    // fixed overlays to portal to the document body.
+    await page.addStyleTag({ content: "#root{position:relative;height:52px;overflow:hidden}" });
+    const toggle = page.getByRole("button", { name: "Toggle OpenViking memory for this session" });
+    await toggle.click();
+    const menu = page.getByRole("menu");
+    await expect(menu).toBeVisible();
+    expect(await menu.evaluate((element) => element.parentElement === document.body && element.closest("#root") === null)).toBe(true);
+    await page.getByRole("menuitem", { name: "Off", exact: true }).click();
+    await expect(menu).toHaveCount(0);
+  } finally {
+    await fixture.close();
+  }
+});
+
 
 test("hides the composer pill by default and shows it once the setting turns it on", async ({ page }) => {
   const fixture = await startManagerFixture();
@@ -975,6 +997,7 @@ test("limits the MCP tools from the configuration page, defaulting to no remembe
     await level.focus();
     await page.keyboard.press("ArrowDown");
     await expect(page.getByRole("menu")).toBeVisible();
+    await expect(page.getByRole("menuitem", { name: "No remember", exact: true })).toHaveAttribute("aria-current", "true");
     await page.keyboard.press("Enter");
     await expect(page.getByRole("menu")).toHaveCount(0);
     // Closing the list must not silently pick a row.
@@ -999,6 +1022,51 @@ test("limits the MCP tools from the configuration page, defaulting to no remembe
     // The stored level survives a reload.
     await page.reload();
     await expect(page.getByRole("region", { name: "MCP tools" }).getByRole("button", { name: "OpenViking MCP tools the model may call" })).toHaveAttribute("data-value", "read-only");
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("Tab and Shift+Tab leave an open menu without selecting a row", async ({ page }) => {
+  const fixture = await startManagerFixture();
+  try {
+    await page.goto(fixture.url);
+    const card = page.getByRole("region", { name: "MCP tools" });
+    const level = card.getByRole("button", { name: "OpenViking MCP tools the model may call" });
+    await expect(level).toHaveAttribute("data-value", "no-remember");
+    const before = await readFile(fixture.preferencesPath, "utf8").catch(() => null);
+    const focusState = () => page.evaluate(() => ({
+      onTrigger: document.activeElement?.id === "ovm-mcp-tools",
+      inMenu: document.activeElement?.closest('[role="menu"]') !== null,
+    }));
+
+    // Tab on the trigger leaves the menu and moves to the next control in one press.
+    await level.focus();
+    await page.keyboard.press("ArrowDown");
+    await expect(page.getByRole("menu")).toBeVisible();
+    await page.keyboard.press("Tab");
+    await expect(page.getByRole("menu")).toHaveCount(0);
+    expect(await focusState()).toEqual({ onTrigger: false, inMenu: false });
+    await expect(level).toHaveAttribute("data-value", "no-remember");
+
+    // Tab on a focused row closes the menu without activating it.
+    await level.click();
+    await expect(page.getByRole("menu")).toBeVisible();
+    await page.keyboard.press("ArrowDown");
+    await expect(page.getByRole("menuitem").first()).toBeFocused();
+    await page.keyboard.press("Tab");
+    await expect(page.getByRole("menu")).toHaveCount(0);
+    expect(await focusState()).toEqual({ onTrigger: false, inMenu: false });
+    await expect(level).toHaveAttribute("data-value", "no-remember");
+
+    // Shift+Tab from the trigger also leaves in one press instead of closing into the trigger.
+    await level.click();
+    await expect(page.getByRole("menu")).toBeVisible();
+    await page.keyboard.press("Shift+Tab");
+    await expect(page.getByRole("menu")).toHaveCount(0);
+    expect(await focusState()).toEqual({ onTrigger: false, inMenu: false });
+    await expect(level).toHaveAttribute("data-value", "no-remember");
+    expect(await readFile(fixture.preferencesPath, "utf8").catch(() => null)).toBe(before);
   } finally {
     await fixture.close();
   }
