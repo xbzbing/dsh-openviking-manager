@@ -65,7 +65,7 @@ for (const [source, label] of [["host", "from loaded host configuration"], ["ov.
       if (source !== "env") {
         const saved = page.waitForResponse(value => value.request().method() === "PUT" && new URL(value.url()).pathname.endsWith("/peer-source"));
         await trigger.click();
-        await card.getByRole("menuitem", { name: /Repository first/ }).click();
+        await page.getByRole("menuitem", { name: /Repository first/ }).click();
         expect((await saved).status()).toBe(200);
         await expect(trigger).toContainText("Repository first");
         expect(JSON.parse(await readFile(f.ovcliPath, "utf8")).plugin.dsh.peerSource).toEqual(rule);

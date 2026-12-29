@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { IconChevronDownOutlineRegular, Menu, type MenuItem } from "@deepseek-ai/dsh-client-ui-primitives";
+import { ChevronDownIcon, Menu, type MenuItem } from "./controls.js";
 import type { Translation, TranslationKey } from "./i18n.js";
 import { RISK_KEYS } from "./view-keys.js";
 
@@ -110,7 +110,7 @@ export function WorkspaceCard(props: { view: WorkspacesView; t: Translation }) {
                         onClick={() => setFilterOpen(!filterOpen)}
                       >
                         <span>{currentFilter}</span>
-                        <IconChevronDownOutlineRegular size={14} />
+                        <ChevronDownIcon size={14} />
                       </button>
                     )}
                   />

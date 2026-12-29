@@ -73,7 +73,7 @@ test("isolation is on by default, written on first load, and reloaded automatica
     // pins `actor` once and reloads — the switch ends up on.
     await expect(isolated).toHaveAttribute("aria-selected", "true");
 
-    // The platform control wires each tab to `<id>-<value>-panel`; both panels
+    // The segmented control wires each tab to `<id>-<value>-panel`; both panels
     // must exist and only the selected one may be exposed.
     const panelFor = async (tab) => page.locator(`#${await tab.getAttribute("aria-controls") ?? "missing"}`);
     await expect(await panelFor(isolated)).toBeVisible();

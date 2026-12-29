@@ -28,9 +28,6 @@ async function startFixture(componentOnly = false) {
     peerSource: ["{git_remote}", "{git_root}", "{cwd}"],
   } }), { mode: 0o600 });
   const script = componentOnly ? (await build({ absWorkingDir: root, bundle: true, write: false, platform: "browser", format: "iife", jsx: "automatic",
-    // The card renders platform primitives; without a shell the harness uses
-    // the same shim the shipped standalone bundle uses.
-    alias: { "@deepseek-ai/dsh-client-ui-primitives": join(root, "src/client/primitives.shim.tsx") },
     stdin: { resolveDir: root, loader: "tsx", contents: [
       'import { useState } from "react";',
       'import { createRoot } from "react-dom/client";',

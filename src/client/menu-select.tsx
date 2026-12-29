@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { IconChevronDownOutlineRegular, Menu, type MenuItem } from "@deepseek-ai/dsh-client-ui-primitives";
+import { ChevronDownIcon, Menu, type MenuItem } from "./controls.js";
 
 export interface MenuSelectOption {
   value: string;
@@ -64,7 +64,7 @@ export function MenuSelect(props: {
           onClick={() => setOpen((value) => !value)}
           onKeyDown={(event) => {
             // A collapsed menu button opens from the keyboard like a native
-            // select: ArrowDown/ArrowUp reveal the list, and the platform Menu
+            // select: ArrowDown/ArrowUp reveal the list, and the local Menu
             // takes over focus from there.
             if (!usable || open || (event.key !== "ArrowDown" && event.key !== "ArrowUp")) return;
             event.preventDefault();
@@ -72,7 +72,7 @@ export function MenuSelect(props: {
           }}
         >
           <span className="ovm-selectValue">{current?.label ?? ""}</span>
-          <IconChevronDownOutlineRegular size={14} />
+          <ChevronDownIcon size={14} />
         </button>
       )}
     />

@@ -1,6 +1,5 @@
 import { createServer } from "node:http";
 import { build } from "esbuild";
-import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test, expect } from "@playwright/test";
 
@@ -21,9 +20,6 @@ test.beforeAll(async () => {
       '</>; }',
       'createRoot(document.getElementById("root")).render(<Harness />);',
     ].join("\n") },
-    // The shell provides the platform primitives; this harness has no shell,
-    // so the same shim the shipped standalone bundle uses stands in.
-    alias: { "@deepseek-ai/dsh-client-ui-primitives": join(root, "src/client/primitives.shim.tsx") },
     bundle: true, write: false, jsx: "automatic", platform: "browser", format: "iife",
   });
   script = result.outputFiles[0].text;

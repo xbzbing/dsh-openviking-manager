@@ -13,9 +13,10 @@ const result = await build({
   format: "cjs",
   platform: "browser",
   target: ["es2022"],
-  // Platform seeds stay external: the shell provides them, and bundling a
-  // second copy would drift from the host's own version.
-  external: ["react", "react/jsx-runtime", "@deepseek-ai/dsh-client-ui-primitives"],
+  // React and ReactDOM stay external: the shell provides both, and bundling
+  // second copies would drift from the host's own version. The client bundle
+  // loads no Harness Client package.
+  external: ["react", "react/jsx-runtime", "react-dom"],
   jsx: "automatic",
   write: false,
   logLevel: "info",
@@ -41,10 +42,6 @@ await build({
   format: "iife",
   platform: "browser",
   target: ["es2022"],
-  // The fixture has no module loader and no shell, so the platform seeds the
-  // shipped bundle keeps external cannot resolve there. It is aliased to a shim
-  // that renders the same accessible controls, for this build only.
-  alias: { "@deepseek-ai/dsh-client-ui-primitives": join(root, "src", "client", "primitives.shim.tsx") },
   jsx: "automatic",
   outfile: join(root, "lib", "standalone.js"),
   logLevel: "info",

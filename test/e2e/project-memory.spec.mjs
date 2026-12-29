@@ -123,7 +123,7 @@ test("the card warns when the rule leaves non-repository directories sharing spa
 
     // Choosing the recommendation writes its templates and clears the warning.
     await trigger.click();
-    await card.getByRole("menuitem", { name: /Repository first/ }).click();
+    await page.getByRole("menuitem", { name: /Repository first/ }).click();
     await expect(trigger).toContainText("Repository first");
     await expect(card.getByRole("alert").filter({ hasText: "shares the user-level space" })).toHaveCount(0);
     expect(JSON.parse(await readFile(fixture.configPath, "utf8")).plugin.dsh.peerSource).toEqual(RULE);
@@ -183,29 +183,31 @@ test("the workspace list says which directories share one namespace", async ({ p
       await search.fill("");
       await expect(card.locator("li")).toHaveCount(3);
 
-      // The status filter is the shell's menu, not a native select; "All
+      // The status filter is the plugin's menu, not a native select; "All
       // statuses" resets it.
       const filter = card.getByRole("button", { name: "Filter workspaces by status" });
       await filter.click();
-      await card.getByRole("menuitem", { name: "Shared" }).click();
+      await page.getByRole("menuitem", { name: "Shared" }).click();
+      // Choosing a row closes the menu and returns focus to its trigger.
+      await expect(filter).toBeFocused();
       await expect(filter).toContainText("Shared");
       await expect(card.locator("li")).toHaveCount(2);
       await expect(card.locator(".ovm-tag")).toHaveText(["Shared", "Shared"]);
       await filter.click();
-      await card.getByRole("menuitem", { name: "Isolated" }).click();
+      await page.getByRole("menuitem", { name: "Isolated" }).click();
       await expect(card.locator("li")).toHaveCount(1);
       await expect(card).toContainText(playground);
       await filter.click();
-      await card.getByRole("menuitem", { name: "User-level space" }).click();
+      await page.getByRole("menuitem", { name: "User-level space" }).click();
       await expect(card.locator("li")).toHaveCount(0);
       await expect(card).toContainText("No workspace is in this state");
       await filter.click();
-      await card.getByRole("menuitem", { name: "All statuses" }).click();
+      await page.getByRole("menuitem", { name: "All statuses" }).click();
       await expect(card.locator("li")).toHaveCount(3);
 
       // Search and status compose instead of replacing one another.
       await filter.click();
-      await card.getByRole("menuitem", { name: "Shared" }).click();
+      await page.getByRole("menuitem", { name: "Shared" }).click();
       await search.fill("checkout-b");
       await expect(card.locator("li")).toHaveCount(1);
       await expect(card).toContainText("checkout-b");

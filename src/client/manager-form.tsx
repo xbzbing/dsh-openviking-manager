@@ -157,7 +157,7 @@ export function ManagerForm({ apiPrefix = "/plugins/dsh-openviking-manager/api",
   const [verifyResult, setVerifyResult] = useState("");
   /** Server version from the same /health call that fed the probe. */
   const [verifyVersion, setVerifyVersion] = useState("");
-  /** The rule dropdown is the platform Menu, which is controlled. */
+  /** The rule dropdown is the shared Menu, which is controlled. */
   const [ruleMenuOpen, setRuleMenuOpen] = useState(false);
   // The status line has two kinds of writer: what the user just did, and the
   // first-load pass reloading the plugin behind their back. The background one
