@@ -25,6 +25,7 @@ export const workProofCss = `
 .ovm-workProofTable tbody th{font-weight:500;min-width:144px;max-width:280px;overflow-wrap:anywhere}
 .ovm-workProofTable td{font-variant-numeric:tabular-nums;white-space:nowrap}
 .ovm-activityControls,.ovm-shell .ovm-activityControls label{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.ovm-activityRange{display:inline-flex;flex-wrap:wrap;align-items:center;gap:8px}.ovm-activityControls .ovm-activityRange>label{color:var(--dsw-alias-label-secondary,#59636e);font-size:13px;white-space:nowrap}.ovm-activityControls .ovm-activityRangeSelect{width:auto;min-width:112px;height:32px;padding:0 9px}
 .ovm-workProofCard h3{margin:18px 0 6px;font-size:15px}
 .ovm-activityCoverage,.ovm-activityRecent{display:grid;gap:4px}
 .ovm-activityDetails{margin-top:12px}

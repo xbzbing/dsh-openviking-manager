@@ -2,6 +2,7 @@ import { Fragment, useEffect, useState } from "react";
 import type { ActivityEvent, ActivityGroup, ActivityRange, ActivityView } from "../activity-types.js";
 import type { Translation, TranslationKey } from "./i18n.js";
 import { formatStamp, isWorkProofEnvelope, labels, metricText, recentEntries, rowMetric } from "./activity-view.js";
+import { MenuSelect } from "./menu-select.js";
 
 const primary = ["sessions", "sent", "recallHit", "commits"] as const;
 const secondary = ["queued", "recallCache", "recallMiss", "recallError", "commitCompact", "commitEnd", "skip"] as const;
@@ -109,9 +110,16 @@ export function WorkProofCard({ apiPrefix, fetchFn, t }: WorkProofCardProps) {
 
   return <section className="ovm-card ovm-workProofCard" aria-label={t("workProofTitle")} aria-busy={busy}>
     <div className="ovm-workProofHead"><h2>{t("workProofTitle")}</h2><div className="ovm-activityControls">
-      <label>{t("activityPeriod")}<select value={query.range} onChange={event => setQuery({ range: event.target.value === "7d" ? "7d" : "today", page: 1 })}>
-        <option value="today">{t("activityToday")}</option><option value="7d">{t("activityWeek")}</option>
-      </select></label><button type="button" className="ovm-secondary" disabled={busy} onClick={() => setQuery({ ...query, page: failed ? query.page : view?.page ?? query.page })}>
+      <div className="ovm-activityRange"><label htmlFor="ovm-activity-range">{t("activityPeriod")}</label>
+        <MenuSelect
+          id="ovm-activity-range"
+          className="ovm-activityRangeSelect"
+          label={t("activityPeriod")}
+          value={query.range}
+          options={[{ value: "today", label: t("activityToday") }, { value: "7d", label: t("activityWeek") }]}
+          onChange={(value) => setQuery({ range: value === "7d" ? "7d" : "today", page: 1 })}
+        /></div>
+      <button type="button" className="ovm-secondary" disabled={busy} onClick={() => setQuery({ ...query, page: failed ? query.page : view?.page ?? query.page })}>
         {busy ? t("workProofLoading") : t("workProofRefresh")}</button></div></div>
     <p className="ovm-hint">{t("workProofIntro")}</p>
     {failed ? <p className="ovm-warning ovm-workProofWarning" aria-live="polite">{t("workProofError")}</p> : null}
