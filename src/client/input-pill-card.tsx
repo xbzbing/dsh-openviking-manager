@@ -1,4 +1,4 @@
-import { SegmentedControl } from "@deepseek-ai/dsh-client-ui-primitives";
+import { SegmentedControl } from "./controls.js";
 import type { Translation } from "./i18n.js";
 
 /** The composer pill control's two choices, in render order: each owns a panel id. */

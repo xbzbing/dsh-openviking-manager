@@ -18,5 +18,4 @@ export function assertReact19Dependencies() {
 export const runtimeAliases = {
   react: join(modules, "react"),
   "react-dom": join(modules, "react-dom"),
-  "@deepseek-ai/dsh-client-ui-primitives": join(root, "src/client/primitives.shim.tsx"),
 };

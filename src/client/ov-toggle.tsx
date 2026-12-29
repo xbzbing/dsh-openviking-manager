@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState } from "react";
 import type { Translate } from "@deepseek-ai/dsh-client-ui-slots";
-import { IconChevronDownOutlineRegular, Menu, type MenuItem } from "@deepseek-ai/dsh-client-ui-primitives";
+import { ChevronDownIcon, Menu, type MenuItem } from "./controls.js";
 import type { TranslationKey } from "./i18n.js";
 import { isMemoryMode, parseSessionModes, SESSION_MODE_ORDER, type MemoryMode } from "./session-mode.js";
 import { useShowInputToggle } from "./ui-preferences.js";
@@ -292,7 +292,7 @@ export function OpenVikingToggle({ sessionId, t, apiPrefix = DEFAULT_TOGGLE_API_
           >
             <span className="ovm-ovToggleDot" aria-hidden="true" />
             <span className="ovm-ovToggleLabel">{t("toggleLabel")}</span>
-            <IconChevronDownOutlineRegular size={12} className="ovm-ovToggleChevron" />
+            <ChevronDownIcon size={12} className="ovm-ovToggleChevron" />
           </button>
         )}
       />

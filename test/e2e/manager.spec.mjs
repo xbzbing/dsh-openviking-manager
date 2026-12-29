@@ -513,19 +513,23 @@ test("collapses the toggle to a dot when the screen or the composer row gets nar
     const toggle = page.getByRole("button", { name: "Toggle OpenViking memory for this session" });
     const label = toggle.locator(".ovm-ovToggleLabel");
     const dot = toggle.locator(".ovm-ovToggleDot");
+    const chevron = toggle.locator(".ovm-ovToggleChevron");
 
     await expect(label).toBeVisible();
+    await expect(chevron).toBeVisible();
     const fullWidth = (await toggle.boundingBox())?.width ?? 0;
 
     // Narrow window: the word is dropped and only the state dot stays.
     await page.setViewportSize({ width: 420, height: 820 });
     await expect(label).toBeHidden();
+    await expect(chevron).toBeHidden();
     await expect(dot).toBeVisible();
     expect(Math.round((await toggle.boundingBox())?.width ?? 0)).toBe(28);
 
     // A wide window brings the word back.
     await page.setViewportSize({ width: 1280, height: 720 });
     await expect(label).toBeVisible();
+    await expect(chevron).toBeVisible();
 
     // A squeezed size container (the composer row narrowed by open sidebars)
     // collapses the pill without any change to the window size.
@@ -533,11 +537,13 @@ test("collapses the toggle to a dot when the screen or the composer row gets nar
     const root = page.locator("#root");
     await root.evaluate((element) => { element.style.width = "380px"; });
     await expect(label).toBeHidden();
+    await expect(chevron).toBeHidden();
     await expect(dot).toBeVisible();
     expect((await toggle.boundingBox())?.width ?? 0).toBeLessThan(fullWidth);
 
     await root.evaluate((element) => { element.style.width = "900px"; });
     await expect(label).toBeVisible();
+    await expect(chevron).toBeVisible();
   } finally {
     await fixture.close();
   }
@@ -973,8 +979,16 @@ test("limits the MCP tools from the configuration page, defaulting to no remembe
     await expect(page.getByRole("menu")).toHaveCount(0);
     // Closing the list must not silently pick a row.
     await expect(level).toHaveAttribute("data-value", "no-remember");
+    await expect(level).toBeFocused();
     // The card says the automatic pipeline is HTTP, not MCP.
     await expect(card.getByText(/long-term memory does not depend on MCP/)).toBeVisible();
+
+    // Escape closes the open menu and returns focus to its trigger.
+    await level.click();
+    await expect(page.getByRole("menu")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(page.getByRole("menu")).toHaveCount(0);
+    await expect(level).toBeFocused();
 
     await level.click();
     await page.getByRole("menuitem", { name: "Read-only", exact: true }).click();

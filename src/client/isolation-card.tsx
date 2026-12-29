@@ -1,4 +1,4 @@
-import { SegmentedControl } from "@deepseek-ai/dsh-client-ui-primitives";
+import { SegmentedControl } from "./controls.js";
 import type { Translation } from "./i18n.js";
 import { RuntimeStateNotice } from "./runtime-state-notice.js";
 import { SOURCE_KEYS, isConfigSource, isConfigRuntimeState, type ConfigSource, type ConfigRuntimeState } from "./view-keys.js";
@@ -48,7 +48,7 @@ export function IsolationCard(props: {
         ]}
         onChange={(next: string) => void onScopeChange(next === "actor")}
       />
-      {/* The platform control marks each tab with `aria-controls="<id>-<value>-panel"`
+      {/* The segmented control marks each tab with `aria-controls="<id>-<value>-panel"`
           and leaves the panel to its owner, so both exist here and the inactive
           one stays hidden; otherwise every tab carries a dangling reference. */}
       {ISOLATION_MODES.map((mode) => (

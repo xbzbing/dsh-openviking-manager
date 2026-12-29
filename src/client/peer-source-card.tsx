@@ -1,8 +1,4 @@
-import {
-  IconChevronDownOutlineRegular,
-  Menu,
-  type MenuItem,
-} from "@deepseek-ai/dsh-client-ui-primitives";
+import { ChevronDownIcon, Menu, type MenuItem } from "./controls.js";
 import type { Translation, TranslationKey } from "./i18n.js";
 import { RuntimeStateNotice } from "./runtime-state-notice.js";
 import { SOURCE_KEYS, isConfigSource, isConfigRuntimeState, type ConfigSource, type ConfigRuntimeState } from "./view-keys.js";
@@ -105,7 +101,7 @@ export function PeerSourceCard(props: {
               onClick={() => onOpenChange(!open)}
             >
               <span>{current.label}</span>
-              <IconChevronDownOutlineRegular size={14} />
+              <ChevronDownIcon size={14} />
             </button>
           )}
         />
