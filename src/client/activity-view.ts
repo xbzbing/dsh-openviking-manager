@@ -1,4 +1,7 @@
-import { ACTIVITY_METRICS, ACTIVITY_REASONS, ACTIVITY_STAGES, type ActivityMetricValue, type ActivityView } from "../activity-types.js";
+import {
+  ACTIVITY_METRICS, ACTIVITY_REASONS, ACTIVITY_STAGES,
+  type ActivityEvent, type ActivityMetricValue, type ActivityView,
+} from "../activity-types.js";
 import type { TranslationKey } from "./i18n.js";
 
 export const labels = {
@@ -50,4 +53,18 @@ export function formatStamp(value: string): string {
   const date = new Date(value);
   const pad = (part: number) => String(part).padStart(2, "0");
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+/** Recent events are an append-only feed of single observations, so a normal
+ * conversation can fill it with one "message sent" row per turn. Fold events
+ * that a reader cannot tell apart at the displayed minute precision into one
+ * row with the summed count, keeping the newest-first order of first sight. */
+export function recentEntries(events: readonly ActivityEvent[]): ActivityEvent[] {
+  const rows = new Map<string, ActivityEvent>();
+  for (const event of events) {
+    const key = [formatStamp(event.at), event.metric, event.sessionId ?? "", event.stage ?? "", event.reason ?? ""].join("\u0000");
+    const current = rows.get(key);
+    rows.set(key, current === undefined ? event : { ...current, count: current.count + event.count });
+  }
+  return [...rows.values()];
 }

@@ -36,6 +36,10 @@ export const workProofCss = `
 .ovm-activityBreakdown dd{margin:0;font-variant-numeric:tabular-nums}
 .ovm-activitySession{border:0;background:transparent;color:inherit;cursor:pointer;font:inherit;text-align:left;padding:0;overflow-wrap:anywhere}
 .ovm-activityRecent{list-style:none;padding:0;margin:6px 0;font-size:12px}
+.ovm-activityRecent li+li{border-top:1px solid var(--dsw-alias-border-l2,#dce1e6)}
+.ovm-activityRecent li{padding:4px 0}
+.ovm-activityMore{margin-top:4px;border:1px solid var(--dsw-alias-border-l2,#dce1e6);border-radius:6px;background:transparent;color:var(--dsw-alias-label-secondary,#59636e);padding:3px 9px;font:inherit;font-size:12px;line-height:1.5;cursor:pointer}
+.ovm-activityMore:hover{background:var(--dsw-alias-bg-layer-1,#f6f8fa);color:var(--dsw-alias-label-primary,#202124)}
 .ovm-activityRecent li{display:flex;flex-wrap:wrap;gap:4px 12px;align-items:baseline;overflow-wrap:anywhere}
 .ovm-activityRecent time{font-variant-numeric:tabular-nums}
 .ovm-workProofCard :where(button,summary,select):focus-visible{outline:2px solid var(--dsw-focus-ring-color,#1f5d50);outline-offset:2px}

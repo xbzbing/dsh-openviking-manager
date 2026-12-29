@@ -1,7 +1,7 @@
 import { Fragment, useEffect, useState } from "react";
 import type { ActivityEvent, ActivityGroup, ActivityRange, ActivityView } from "../activity-types.js";
 import type { Translation, TranslationKey } from "./i18n.js";
-import { formatStamp, isWorkProofEnvelope, labels, metricText, rowMetric } from "./activity-view.js";
+import { formatStamp, isWorkProofEnvelope, labels, metricText, recentEntries, rowMetric } from "./activity-view.js";
 
 const primary = ["sessions", "sent", "recallHit", "commits"] as const;
 const secondary = ["queued", "recallCache", "recallMiss", "recallError", "commitCompact", "commitEnd", "skip"] as const;
@@ -62,12 +62,25 @@ function Coverage({ view, t }: ContentProps) {
   </div>;
 }
 
+const RECENT_LIMIT = 6;
+
 function Recent({ view, t }: ContentProps) {
+  const [expanded, setExpanded] = useState(false);
   const pageTitles = new Map(view.sessions.map(row => [row.sessionId, row.title]));
-  return <><h3>{t("activityRecent")}</h3>{view.recent.length ? <ul className="ovm-activityRecent" aria-label={t("activityRecent")}>{view.recent.map((event, index) =>
-    <li key={`${event.at}:${index}`}><EventText event={event} t={t} />
-      {event.sessionId && pageTitles.has(event.sessionId) ? <span>{pageTitles.get(event.sessionId) ?? t("workProofUntitled")}</span> : null}</li>)}</ul>
-    : <p className="ovm-hint">{t("activityNoRecent")}</p>}</>;
+  const rows = recentEntries(view.recent);
+  const hidden = Math.max(0, rows.length - RECENT_LIMIT);
+  const visible = expanded ? rows : rows.slice(0, RECENT_LIMIT);
+  return <>
+    <h3>{t("activityRecent")}</h3>
+    <p className="ovm-hint">{t("activityRecentHint")}</p>
+    {rows.length ? <>
+      <ul className="ovm-activityRecent" aria-label={t("activityRecent")}>{visible.map((event, index) =>
+        <li key={`${event.at}:${event.metric}:${event.sessionId ?? ""}:${index}`}><EventText event={event} t={t} />
+          {event.sessionId && pageTitles.has(event.sessionId) ? <span>{pageTitles.get(event.sessionId) ?? t("workProofUntitled")}</span> : null}</li>)}</ul>
+      {hidden > 0 ? <button type="button" className="ovm-activityMore" aria-expanded={expanded}
+        onClick={() => setExpanded(value => !value)}>{expanded ? t("activityRecentCollapse") : t("activityRecentShowAll", { count: hidden })}</button> : null}
+    </> : <p className="ovm-hint">{t("activityNoRecent")}</p>}
+  </>;
 }
 
 export interface WorkProofCardProps { apiPrefix: string; fetchFn: typeof fetch; t: Translation }
