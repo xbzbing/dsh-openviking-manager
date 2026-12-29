@@ -126,12 +126,15 @@ export function Menu(props: {
       const next: CSSProperties = {
         position: "fixed",
         left,
+        // Both edges must be explicit: the stylesheet seeds top/left for the
+        // pre-measurement fallback, and leaving top:0 in place while setting
+        // bottom stretches an upward menu across the whole viewport.
+        top: above ? "auto" : rect.bottom + gap,
+        bottom: above ? viewportHeight - rect.top + gap : "auto",
         maxHeight: Math.min(available, Math.max(0, viewportHeight - margin * 2)),
         visibility: "visible",
         zIndex: 1100,
       };
-      if (above) next.bottom = viewportHeight - rect.top + gap;
-      else next.top = rect.bottom + gap;
       setPosition((previous) => samePlacement(previous, next) ? previous : next);
     };
     update();
