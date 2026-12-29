@@ -598,6 +598,35 @@ test("portals the session menu out of a clipped composer container", async ({ pa
 });
 
 
+test("opens the session menu upward at its natural height near the bottom of the viewport", async ({ page }) => {
+  const fixture = await startManagerFixture({ showInputToggle: true });
+  await page.route("**/session-toggle**", route => route.fulfill({ json: { ok: true, value: {
+    sessionId: "standalone-session", enabled: true, available: true, mode: "full", canRead: true, canWrite: true,
+  } } }));
+  try {
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await page.goto(fixture.url);
+    // Pin the composer pill to the bottom edge so the menu must open upward,
+    // as it does in the real composer.
+    await page.addStyleTag({ content: ".ovm-standaloneToggle{position:fixed;left:0;right:0;bottom:0;background:var(--dsw-alias-bg-layer-2,#fff)}" });
+    const toggle = page.getByRole("button", { name: "Toggle OpenViking memory for this session" });
+    const anchor = await toggle.boundingBox();
+    expect(anchor).not.toBeNull();
+    await toggle.click();
+    const menu = page.getByRole("menu");
+    await expect(menu).toBeVisible();
+    const box = await menu.boundingBox();
+    expect(box).not.toBeNull();
+    // The list keeps its content height and sits just above the trigger; a
+    // leftover top:0 together with bottom would stretch it to the viewport.
+    expect(box.height).toBeLessThan(200);
+    expect(box.y + box.height).toBeLessThanOrEqual(anchor.y);
+    expect(anchor.y - (box.y + box.height)).toBeLessThan(12);
+  } finally {
+    await fixture.close();
+  }
+});
+
 test("hides the composer pill by default and shows it once the setting turns it on", async ({ page }) => {
   const fixture = await startManagerFixture();
   try {

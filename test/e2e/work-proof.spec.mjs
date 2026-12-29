@@ -93,6 +93,44 @@ test("local session totals, breakdowns and management outcomes stay distinct", a
   });
 });
 
+test("recent activity is explained, merges repeated events and reveals the remainder on demand", async ({ page }) => {
+  await fixture({ titles: { [id]: "Local activity" }, data: snapshot({
+    days: [day(26, { sent: 3, skip: 1 }, [session(id, { sent: 3, skip: 1 })])],
+    recent: [
+      { metric: "sent", count: 1, sessionId: id, at: at(26, 5) },
+      { metric: "sent", count: 1, sessionId: id, at: at(26, 5) },
+      { metric: "sent", count: 1, sessionId: id, at: at(26, 5) },
+      { metric: "skip", count: 1, sessionId: id, stage: "prompt", reason: "readOnly", at: at(26, 5) },
+      { metric: "recallHit", count: 1, sessionId: id, at: at(26, 4) },
+      { metric: "recallMiss", count: 1, sessionId: id, at: at(26, 3) },
+      { metric: "configSaved", count: 1, at: at(26, 2) },
+      { metric: "commitEnd", count: 1, sessionId: id, at: at(26, 1) },
+      { metric: "reloadOk", count: 1, at: at(26, 0) },
+    ],
+  }) }, async ({ url }) => {
+    await page.goto(url);
+    const report = card(page);
+    const list = report.getByRole("list", { name: "Recent activity" });
+    await expect(report.getByRole("heading", { name: "Recent activity" })).toBeVisible();
+    await expect(report).toContainText("at most the last 100 activity events; this is not a complete log");
+    // Three sends in the same minute and session become one row with a summed count.
+    await expect(list.locator("li")).toHaveCount(6);
+    await expect(list.locator("li").first()).toContainText("Messages sent: 3");
+    await expect(list.locator("li").first()).toContainText("Local activity");
+    // A skip with different stage/reason at the same minute stays separate.
+    await expect(list.locator("li").nth(1)).toContainText("Read-only");
+    const more = report.getByRole("button", { name: "Show 1 more" });
+    await expect(more).toHaveAttribute("aria-expanded", "false");
+    await more.click();
+    await expect(list.locator("li")).toHaveCount(7);
+    await expect(list.locator("li").last()).toContainText("Successful reloads: 1");
+    const fewer = report.getByRole("button", { name: "Show fewer" });
+    await expect(fewer).toHaveAttribute("aria-expanded", "true");
+    await fewer.click();
+    await expect(list.locator("li")).toHaveCount(6);
+  });
+});
+
 test("range changes reset pagination, reads stay local and missing titles never become IDs", async ({ page }) => {
   const rows = Array.from({ length: 11 }, (_, index) => session(`dsh-local-${index}`, { sent: 1 }, at(26, index)));
   await fixture({ data: snapshot({ days: [day(25, { sent: 5 }, [session(id, { sent: 5 }, at(25))]), day(26, { sent: 11 }, rows)] }) }, async ({ url, reads }) => {
@@ -106,7 +144,15 @@ test("range changes reset pagination, reads stay local and missing titles never 
     await expect(nav).toContainText("Page 2 of 2");
     await expect(next).toBeDisabled();
     await expect(next).toBeFocused();
-    await report.getByRole("combobox", { name: "Period" }).selectOption("7d");
+    const period = report.getByRole("button", { name: "Period: Today" });
+    await expect(period).toHaveAttribute("data-value", "today");
+    await period.click();
+    const menu = page.getByRole("menu");
+    await expect(menu).toBeVisible();
+    await expect(menu.getByRole("menuitem", { name: "Today", exact: true })).toHaveAttribute("aria-current", "true");
+    await menu.getByRole("menuitem", { name: "Last 7 days", exact: true }).click();
+    await expect(menu).toHaveCount(0);
+    await expect(report.getByRole("button", { name: "Period: Last 7 days" })).toHaveAttribute("data-value", "7d");
     await expect(nav).toContainText("Page 1 of 2");
     await expect(metric(report.locator(".ovm-workProofTotals"), "Messages sent")).toHaveText("16");
     await expect(report).not.toContainText("dsh-local-");
@@ -160,7 +206,18 @@ test("empty local history and storage degradation are explained in Chinese", asy
     const report = page.getByRole("region", { name: "调用统计" });
     await expect(report).toContainText("槽位冲突");
     await expect(report).toContainText("本时段没有可显示的会话活动");
-    await expect(report.getByRole("combobox", { name: "时间范围" })).toHaveValue("today");
+    const period = report.getByRole("button", { name: "时间范围: 今天" });
+    await expect(period).toHaveAttribute("data-value", "today");
+    await expect(period).toHaveAccessibleName("时间范围: 今天");
+    await expect(report.getByRole("combobox")).toHaveCount(0);
+    await period.focus();
+    await page.keyboard.press("ArrowDown");
+    await expect(page.getByRole("menu")).toBeVisible();
+    await expect(page.getByRole("menuitem", { name: "今天", exact: true })).toHaveAttribute("aria-current", "true");
+    await expect(page.getByRole("menuitem", { name: "近 7 天", exact: true })).not.toHaveAttribute("aria-current", "true");
+    await page.keyboard.press("Escape");
+    await expect(page.getByRole("menu")).toHaveCount(0);
+    await expect(period).toBeFocused();
     await expect(report.getByRole("button", { name: "刷新报表" })).toBeEnabled();
   });
 });
